@@ -1,0 +1,3 @@
+# Browser source on WPE WebKit with an application-owned WPE Platform
+
+Browser sources use WPE WebKit 2.54 through a minimal WPE Platform implementation (`WPEDisplay`, `WPEToplevel`, `WPEView`) linked into Camerino; WebKit's web process renders offscreen and hands DMA-BUF `WPEBuffer`s to the view, which Camerino imports as EGLImages into its compositor (SHM fallback). WebKitGTK was rejected because it only exposes asynchronous full-view snapshots as `GdkTexture`, unsuitable for continuous frames, and CEF was rejected for its 383 MiB package and multi-process Chromium memory cost. Page audio is routed through a dedicated PipeWire sink captured as one shared Browser audio channel, and page input interaction is out of scope for v1.

@@ -1,0 +1,103 @@
+# Camerino
+
+Application for real-time capture, composition, recording and streaming of video and audio.
+
+## Language
+
+**Camerino**:
+The recording and streaming application described in this repository.
+
+**Canvas**:
+The global composition area, with configurable resolution and frame rate, shared by all scenes. Each output may scale it to its own resolution.
+
+**Scene**:
+An ordered set of sources with their transforms that is composed as a unit and can appear in Preview or Program.
+
+**Source**:
+A visual element inside a scene. Types: Monitor, Window, Camera, Image, Text, Solid Color, Media, Browser.
+_Avoid_: Input, audio source (for visual elements)
+
+**Monitor**:
+A source that captures a whole display output.
+
+**Window**:
+A source that captures a single window.
+
+**Camera**:
+A source that captures a camera device.
+
+**Image**:
+A source that displays a static image file.
+
+**Text**:
+A source that displays editable text.
+
+**Solid Color**:
+A source that fills its area with a single color.
+
+**Media**:
+A source that plays a prerecorded video file, with play, pause, restart and loop controls. Its audio feeds a Media Audio Channel.
+_Avoid_: Video source, clip
+
+**Browser**:
+A source that renders a web page with optional custom CSS and JavaScript. Its audio feeds the shared Browser Audio Channel.
+_Avoid_: Web source, webview
+
+**Preview**:
+In Studio Mode, the scene being prepared or edited that is not yet on Program.
+
+**Program**:
+The composed signal currently being sent to the outputs.
+
+**Studio Mode**:
+Editing mode with separate Preview and Program canvases, where changes move from Preview to Program through an explicit Transition.
+
+**Transition**:
+Animation applied when Program changes from one scene to another. Types: Cut, Fade, Slide, Random, Stinger.
+
+**Cut**:
+An instantaneous Transition with no animation.
+
+**Fade**:
+A Transition that blends the outgoing scene into the incoming one, with configurable duration.
+
+**Slide**:
+A Transition that moves the incoming scene in from one of four directions.
+
+**Random**:
+A Transition that picks at random among the enabled transitions, without repeating the previous one.
+
+**Stinger**:
+Transition played as a video animation with a configurable transition point at which Program switches scenes; its audio is optional.
+
+**Audio Channel**:
+An input of the Audio Mixer coming from system audio, a microphone, a Media source or Browser audio.
+_Avoid_: Audio source, track (for a mixer input)
+
+**Audio Mixer**:
+The part of Camerino that combines audio channels, applies volume, mute and a reorderable chain of audio filters, and produces the mix sent to the outputs.
+
+**Monitoring**:
+Sending a channel's post-filter, post-volume signal to the default audio output for listening.
+
+**Audio Filter**:
+A processing stage inside an Audio Channel. Types: Noise Gate, Noise Suppression, Compressor; each can be enabled and reordered.
+
+**Profile**:
+A named, self-contained configuration: Canvas, Scenes, Sources, Audio Channels, filters, Outputs and their settings. Switching Profiles is only allowed while no Output is active.
+
+**Tray Icon**:
+The system tray entry shown by an instance while its window is hidden; it offers quick actions and disappears while the window is visible. Hidden GUI instances show it in background mode; headless instances show it when enabled in the global settings.
+
+**Output**:
+A destination for the composed signal: a Recording or a Stream.
+
+**Recording**:
+Output that stores the composed signal in a local fragmented MP4 file.
+
+**Stream**:
+Output that sends the composed signal to a remote server over RTMP(S).
+
+**Fragmented MP4**:
+The Recording container format: an MP4 written in fragments so it stays playable if recording is interrupted, and remains fragmented after stopping.
+_Avoid_: Hybrid MP4
