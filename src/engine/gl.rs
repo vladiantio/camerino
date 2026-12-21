@@ -89,6 +89,23 @@ extern "C" {
         texture: u32,
         egl_image: *mut c_void,
     ) -> c_int;
+    fn camerino_gl_texture_update_dmabuf(
+        gl: *mut CamerinoGL,
+        texture: u32,
+        w: c_int,
+        h: c_int,
+        fourcc: u32,
+        modifier: u64,
+        fd: c_int,
+        offset: c_int,
+        stride: c_int,
+    ) -> c_int;
+    fn camerino_gl_query_dmabuf_modifiers(
+        gl: *mut CamerinoGL,
+        fourcc: u32,
+        modifiers: *mut u64,
+        max_modifiers: c_int,
+    ) -> c_int;
     fn camerino_gl_read_target(
         gl: *mut CamerinoGL,
         target: *mut CamerinoTarget,
@@ -279,6 +296,47 @@ impl GlEngine {
 
     pub fn texture_bind_egl_image(&self, texture: u32, egl_image: *mut c_void) -> bool {
         unsafe { camerino_gl_texture_bind_egl_image(self.ptr, texture, egl_image) != 0 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn texture_update_dmabuf(
+        &self,
+        texture: u32,
+        w: u32,
+        h: u32,
+        fourcc: u32,
+        modifier: u64,
+        fd: i32,
+        offset: u32,
+        stride: u32,
+    ) -> bool {
+        unsafe {
+            camerino_gl_texture_update_dmabuf(
+                self.ptr,
+                texture,
+                w as c_int,
+                h as c_int,
+                fourcc,
+                modifier,
+                fd,
+                offset as c_int,
+                stride as c_int,
+            ) != 0
+        }
+    }
+
+    pub fn dmabuf_modifiers(&self, fourcc: u32) -> Vec<u64> {
+        let mut buf = [0u64; 64];
+        let n = unsafe {
+            camerino_gl_query_dmabuf_modifiers(
+                self.ptr,
+                fourcc,
+                buf.as_mut_ptr(),
+                buf.len() as c_int,
+            )
+        };
+        let n = n.clamp(0, buf.len() as c_int) as usize;
+        buf[..n].to_vec()
     }
 
     pub fn read_target(&self, target: &GlTarget, dst: &mut [u8]) -> bool {

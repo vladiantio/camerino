@@ -37,14 +37,24 @@ impl VideoNode {
 }
 
 type CaptureFn = Box<dyn Fn(&[u8], u32, u32, i32, u32) + Send + 'static>;
+type DmaCaptureFn = Box<dyn Fn(i32, u32, u32, i32, u32, u32, u64) + Send + 'static>;
+
+struct CaptureCallbacks {
+    cpu: CaptureFn,
+    dma: DmaCaptureFn,
+}
 
 extern "C" {
     fn camerino_pw_capture_start(
         remote_fd: c_int,
+        target_id: c_int,
         target_object: *const c_char,
+        modifiers: *const u64,
+        n_modifiers: c_int,
         width_hint: c_int,
         height_hint: c_int,
         cb: Option<extern "C" fn(*mut c_void, *const u8, c_int, c_int, c_int, u32)>,
+        dma_cb: Option<extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, u32, u32, u64)>,
         user: *mut c_void,
         errbuf: *mut c_char,
         errbuf_len: c_int,
@@ -65,43 +75,86 @@ extern "C" fn capture_trampoline(
         return;
     }
     unsafe {
-        let cb = &*(user as *const CaptureFn);
+        let callbacks = &*(user as *const CaptureCallbacks);
         let stride_usize = stride.max(width * 4) as usize;
         let len = stride_usize * height as usize;
         let slice = std::slice::from_raw_parts(data, len);
-        cb(slice, width as u32, height as u32, stride, fourcc);
+        (callbacks.cpu)(slice, width as u32, height as u32, stride, fourcc);
+    }
+}
+
+extern "C" fn dma_capture_trampoline(
+    user: *mut c_void,
+    fd: c_int,
+    width: c_int,
+    height: c_int,
+    stride: c_int,
+    offset: u32,
+    drm_fourcc: u32,
+    modifier: u64,
+) {
+    if user.is_null() || fd < 0 || width <= 0 || height <= 0 {
+        return;
+    }
+    unsafe {
+        let callbacks = &*(user as *const CaptureCallbacks);
+        (callbacks.dma)(
+            fd,
+            width as u32,
+            height as u32,
+            stride,
+            offset,
+            drm_fourcc,
+            modifier,
+        );
     }
 }
 
 pub struct PwCapture {
     ptr: *mut CamerinoCapture,
-    user: *mut CaptureFn,
+    user: *mut CaptureCallbacks,
 }
 
 unsafe impl Send for PwCapture {}
 
 impl PwCapture {
-    pub fn start<F>(
+    #[allow(clippy::too_many_arguments)]
+    pub fn start<F, G>(
         remote_fd: Option<i32>,
+        target_id: Option<u32>,
         target_object: &str,
+        modifiers: &[u64],
         width_hint: u32,
         height_hint: u32,
-        callback: F,
+        cpu_callback: F,
+        dma_callback: G,
     ) -> Result<Self, String>
     where
         F: Fn(&[u8], u32, u32, i32, u32) + Send + 'static,
+        G: Fn(i32, u32, u32, i32, u32, u32, u64) + Send + 'static,
     {
-        let boxed: CaptureFn = Box::new(callback);
-        let user = Box::into_raw(Box::new(boxed));
+        let callbacks = CaptureCallbacks {
+            cpu: Box::new(cpu_callback),
+            dma: Box::new(dma_callback),
+        };
+        let user = Box::into_raw(Box::new(callbacks));
         let c_target = std::ffi::CString::new(target_object).map_err(|e| e.to_string())?;
         let mut errbuf = [0u8; 256];
         let ptr = unsafe {
             camerino_pw_capture_start(
                 remote_fd.unwrap_or(-1),
+                target_id.map(|id| id as c_int).unwrap_or(-1),
                 c_target.as_ptr(),
+                if modifiers.is_empty() {
+                    std::ptr::null()
+                } else {
+                    modifiers.as_ptr()
+                },
+                modifiers.len().min(c_int::MAX as usize) as c_int,
                 width_hint as c_int,
                 height_hint as c_int,
                 Some(capture_trampoline),
+                Some(dma_capture_trampoline),
                 user as *mut c_void,
                 errbuf.as_mut_ptr() as *mut c_char,
                 errbuf.len() as c_int,

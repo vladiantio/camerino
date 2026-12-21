@@ -17,6 +17,8 @@
 #include <spa/pod/pod.h>
 
 typedef void (*CamerinoCaptureCb)(void *user, const uint8_t *data, int width, int height, int stride, uint32_t fourcc);
+typedef void (*CamerinoCaptureDmaCb)(void *user, int fd, int width, int height, int stride,
+                                     uint32_t offset, uint32_t drm_fourcc, uint64_t modifier);
 
 struct CamerinoCapture {
     struct pw_main_loop *loop;
@@ -28,9 +30,11 @@ struct CamerinoCapture {
     int width;
     int height;
     uint32_t format;
+    uint64_t modifier;
     int mjpg;
     int have_format;
     CamerinoCaptureCb cb;
+    CamerinoCaptureDmaCb dma_cb;
     void *user;
     int last_error;
 };
@@ -63,7 +67,7 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
     struct CamerinoCapture *c = data;
     if (id != SPA_PARAM_Format || !param)
         return;
-    struct spa_video_info info;
+    struct spa_video_info info = {0};
     if (spa_format_video_parse(param, &info) < 0)
         return;
     if (info.media_type != SPA_MEDIA_TYPE_video)
@@ -72,6 +76,7 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
         c->width = (int)info.info.raw.size.width;
         c->height = (int)info.info.raw.size.height;
         c->format = info.info.raw.format;
+        c->modifier = info.info.raw.modifier;
         c->mjpg = 0;
         c->have_format = 1;
     } else if (info.media_subtype == SPA_MEDIA_SUBTYPE_mjpg) {
@@ -85,6 +90,27 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
     }
 }
 
+static int data_type_is(uint32_t type, uint32_t expected)
+{
+    return type == expected || type == (1u << expected);
+}
+
+static uint32_t spa_format_to_drm(uint32_t format)
+{
+    switch (format) {
+    case SPA_VIDEO_FORMAT_BGRx:
+        return 0x34325258u; /* DRM_FORMAT_XRGB8888 */
+    case SPA_VIDEO_FORMAT_BGRA:
+        return 0x34325241u; /* DRM_FORMAT_ARGB8888 */
+    case SPA_VIDEO_FORMAT_RGBx:
+        return 0x34324258u; /* DRM_FORMAT_XBGR8888 */
+    case SPA_VIDEO_FORMAT_RGBA:
+        return 0x34324241u; /* DRM_FORMAT_ABGR8888 */
+    default:
+        return 0;
+    }
+}
+
 static void on_process(void *data)
 {
     struct CamerinoCapture *c = data;
@@ -93,24 +119,41 @@ static void on_process(void *data)
         if (!b)
             break;
         struct spa_data *d = &b->buffer->datas[0];
-        if (c->mjpg && d->data && c->have_format && c->width > 0 && c->height > 0 && c->cb) {
-            uint32_t size = d->chunk ? d->chunk->size : 0;
-            if (size > 0)
-                c->cb(c->user, (const uint8_t *)d->data, c->width, c->height, (int)size, 2);
-        } else if (d->data && c->have_format && c->width > 0 && c->height > 0 && c->cb) {
-            uint32_t stride = (uint32_t)c->width * 4;
-            uint32_t offset = 0;
-            if (d->chunk) {
-                if (d->chunk->stride > 0)
-                    stride = (uint32_t)d->chunk->stride;
-                offset = d->chunk->offset;
-            }
-            const uint8_t *p = (const uint8_t *)d->data + offset;
-            int max_len = (int)(b->buffer->datas[0].maxsize > offset ? b->buffer->datas[0].maxsize - offset : 0);
-            int min_len = (int)(stride * (uint32_t)(c->height - 1) + (uint32_t)c->width * 4);
-            if (max_len >= min_len && min_len > 0) {
-                uint32_t fmt = (c->format == SPA_VIDEO_FORMAT_RGBA || c->format == SPA_VIDEO_FORMAT_RGBx) ? 1u : 0u;
-                c->cb(c->user, p, c->width, c->height, (int)stride, fmt);
+        if (c->have_format && c->width > 0 && c->height > 0) {
+            if (c->mjpg) {
+                if (d->data && c->cb) {
+                    uint32_t size = d->chunk ? d->chunk->size : 0;
+                    if (size > 0)
+                        c->cb(c->user, (const uint8_t *)d->data, c->width, c->height, (int)size, 2);
+                }
+            } else if (data_type_is(d->type, SPA_DATA_DmaBuf)) {
+                uint32_t drm = spa_format_to_drm(c->format);
+                if (d->fd >= 0 && drm != 0 && c->dma_cb) {
+                    uint32_t stride = (uint32_t)c->width * 4;
+                    uint32_t offset = 0;
+                    if (d->chunk) {
+                        if (d->chunk->stride > 0)
+                            stride = (uint32_t)d->chunk->stride;
+                        offset = d->chunk->offset;
+                    }
+                    c->dma_cb(c->user, (int)d->fd, c->width, c->height, (int)stride,
+                              offset, drm, c->modifier);
+                }
+            } else if (d->data && c->cb) {
+                uint32_t stride = (uint32_t)c->width * 4;
+                uint32_t offset = 0;
+                if (d->chunk) {
+                    if (d->chunk->stride > 0)
+                        stride = (uint32_t)d->chunk->stride;
+                    offset = d->chunk->offset;
+                }
+                const uint8_t *p = (const uint8_t *)d->data + offset;
+                int max_len = (int)(b->buffer->datas[0].maxsize > offset ? b->buffer->datas[0].maxsize - offset : 0);
+                int min_len = (int)(stride * (uint32_t)(c->height - 1) + (uint32_t)c->width * 4);
+                if (max_len >= min_len && min_len > 0) {
+                    uint32_t fmt = (c->format == SPA_VIDEO_FORMAT_RGBA || c->format == SPA_VIDEO_FORMAT_RGBx) ? 1u : 0u;
+                    c->cb(c->user, p, c->width, c->height, (int)stride, fmt);
+                }
             }
         }
         pw_stream_queue_buffer(c->stream, b);
@@ -131,8 +174,44 @@ static void *capture_loop_thread(void *arg)
     return NULL;
 }
 
-struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, const char *target_object, int width_hint, int height_hint,
-                                                  CamerinoCaptureCb cb, void *user, char *errbuf, int errbuf_len)
+static const struct spa_pod *push_raw_format(struct spa_pod_builder *b, uint32_t format,
+                                             const struct spa_rectangle *def_size,
+                                             const struct spa_rectangle *min_size,
+                                             const struct spa_rectangle *max_size,
+                                             const struct spa_fraction *def_fps,
+                                             const struct spa_fraction *min_fps,
+                                             const struct spa_fraction *max_fps,
+                                             const uint64_t *modifiers, int n_modifiers)
+{
+    struct spa_pod_frame f;
+    struct spa_pod_frame cf;
+    spa_pod_builder_push_object(b, &f, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(b,
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_Id(format),
+        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(def_size, min_size, max_size),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(def_fps, min_fps, max_fps),
+        NULL);
+    if (modifiers && n_modifiers > 0) {
+        uint32_t flags = SPA_POD_PROP_FLAG_MANDATORY;
+        if (n_modifiers > 1)
+            flags |= SPA_POD_PROP_FLAG_DONT_FIXATE;
+        spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier, flags);
+        spa_pod_builder_push_choice(b, &cf, SPA_CHOICE_Enum, 0);
+        spa_pod_builder_long(b, (int64_t)modifiers[0]);
+        for (int i = 0; i < n_modifiers; i++)
+            spa_pod_builder_long(b, (int64_t)modifiers[i]);
+        spa_pod_builder_pop(b, &cf);
+    }
+    return spa_pod_builder_pop(b, &f);
+}
+
+struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, int target_id, const char *target_object,
+                                                  const uint64_t *modifiers, int n_modifiers,
+                                                  int width_hint, int height_hint,
+                                                  CamerinoCaptureCb cb, CamerinoCaptureDmaCb dma_cb,
+                                                  void *user, char *errbuf, int errbuf_len)
 {
     pthread_once(&g_pw_once, pw_init_once);
     if (errbuf && errbuf_len > 0)
@@ -146,6 +225,7 @@ struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, const char *tar
     if (!c)
         return NULL;
     c->cb = cb;
+    c->dma_cb = dma_cb;
     c->user = user;
     c->loop = pw_main_loop_new(NULL);
     if (!c->loop) {
@@ -200,10 +280,11 @@ struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, const char *tar
     }
     pw_stream_add_listener(c->stream, &c->stream_listener, &g_stream_events, c);
 
-    uint8_t buffer[2048];
+    uint8_t buffer[8192];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
     struct spa_pod_frame f[2];
-    const struct spa_pod *params[3];
+    const struct spa_pod *params[10];
+    int n_params = 0;
 
     struct spa_rectangle def_size = SPA_RECTANGLE((uint32_t)width_hint, (uint32_t)height_hint);
     struct spa_rectangle min_size = SPA_RECTANGLE(1, 1);
@@ -212,16 +293,22 @@ struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, const char *tar
     struct spa_fraction min_fps = SPA_FRACTION(0, 1);
     struct spa_fraction max_fps = SPA_FRACTION(240, 1);
 
-    spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
-    spa_pod_builder_add(&b,
-        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(4,
-            SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx),
-        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
-        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps),
-        NULL);
-    params[0] = spa_pod_builder_pop(&b, &f[0]);
+    if (modifiers && n_modifiers > 0) {
+        params[n_params++] = push_raw_format(&b, SPA_VIDEO_FORMAT_BGRA,
+            &def_size, &min_size, &max_size, &def_fps, &min_fps, &max_fps,
+            modifiers, n_modifiers);
+        params[n_params++] = push_raw_format(&b, SPA_VIDEO_FORMAT_BGRx,
+            &def_size, &min_size, &max_size, &def_fps, &min_fps, &max_fps,
+            modifiers, n_modifiers);
+    }
+    params[n_params++] = push_raw_format(&b, SPA_VIDEO_FORMAT_BGRA,
+        &def_size, &min_size, &max_size, &def_fps, &min_fps, &max_fps, NULL, 0);
+    params[n_params++] = push_raw_format(&b, SPA_VIDEO_FORMAT_BGRx,
+        &def_size, &min_size, &max_size, &def_fps, &min_fps, &max_fps, NULL, 0);
+    params[n_params++] = push_raw_format(&b, SPA_VIDEO_FORMAT_RGBA,
+        &def_size, &min_size, &max_size, &def_fps, &min_fps, &max_fps, NULL, 0);
+    params[n_params++] = push_raw_format(&b, SPA_VIDEO_FORMAT_RGBx,
+        &def_size, &min_size, &max_size, &def_fps, &min_fps, &max_fps, NULL, 0);
 
     spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
     spa_pod_builder_add(&b,
@@ -230,7 +317,7 @@ struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, const char *tar
         SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps),
         NULL);
-    params[1] = spa_pod_builder_pop(&b, &f[0]);
+    params[n_params++] = spa_pod_builder_pop(&b, &f[0]);
 
     spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
     spa_pod_builder_add(&b,
@@ -238,13 +325,15 @@ struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, const char *tar
         SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
         SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int(0, 0, 2147483647),
         SPA_PARAM_BUFFERS_stride, SPA_POD_CHOICE_RANGE_Int(0, 0, 2147483647),
-        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)),
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(
+            (1 << SPA_DATA_DmaBuf) | (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)),
         NULL);
-    params[2] = spa_pod_builder_pop(&b, &f[0]);
+    params[n_params++] = spa_pod_builder_pop(&b, &f[0]);
 
-    int res = pw_stream_connect(c->stream, PW_DIRECTION_INPUT, PW_ID_ANY,
+    uint32_t connect_target = target_id > 0 ? (uint32_t)target_id : PW_ID_ANY;
+    int res = pw_stream_connect(c->stream, PW_DIRECTION_INPUT, connect_target,
                                 PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
-                                params, 3);
+                                params, (uint32_t)n_params);
     if (res < 0) {
         if (errbuf) snprintf(errbuf, errbuf_len, "pw_stream_connect failed: %s", strerror(-res));
         pw_stream_destroy(c->stream);

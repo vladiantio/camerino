@@ -49,6 +49,11 @@ uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pi
 void camerino_gl_texture_update(CamerinoGL *gl, uint32_t texture, int w, int h, const void *pixels);
 void camerino_gl_texture_destroy(CamerinoGL *gl, uint32_t texture);
 int camerino_gl_texture_bind_egl_image(CamerinoGL *gl, uint32_t texture, void *egl_image);
+int camerino_gl_texture_update_dmabuf(CamerinoGL *gl, uint32_t texture, int w, int h,
+                                      uint32_t fourcc, uint64_t modifier, int fd,
+                                      int offset, int stride);
+int camerino_gl_query_dmabuf_modifiers(CamerinoGL *gl, uint32_t fourcc,
+                                       uint64_t *modifiers, int max_modifiers);
 int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
 
 #ifdef __cplusplus

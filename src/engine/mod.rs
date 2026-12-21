@@ -131,8 +131,27 @@ enum SourceTexture {
     Browser,
 }
 
+struct DmaBufFrame {
+    fd: i32,
+    stride: u32,
+    offset: u32,
+    fourcc: u32,
+    modifier: u64,
+}
+
+impl Drop for DmaBufFrame {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+}
+
 struct CaptureLatest {
     data: Vec<u8>,
+    dma: Option<DmaBufFrame>,
     width: u32,
     height: u32,
     format_code: u32,
@@ -143,6 +162,7 @@ struct CaptureRuntime {
     latest: Arc<Mutex<CaptureLatest>>,
     _capture: PwCapture,
     uploaded_generation: u64,
+    import_error_logged: bool,
 }
 
 struct SourceRuntime {
@@ -309,6 +329,7 @@ fn capture_callback_for(
             if let Some(img) = crate::engine::render_util::decode_image_memory(&data[..size]) {
                 let mut guard = latest.lock().unwrap();
                 guard.data = img.rgba;
+                guard.dma = None;
                 guard.width = img.width;
                 guard.height = img.height;
                 guard.format_code = 1;
@@ -323,6 +344,7 @@ fn capture_callback_for(
             return;
         }
         let mut guard = latest.lock().unwrap();
+        guard.dma = None;
         guard.data.resize(need, 0);
         for y in 0..h as usize {
             let src_off = y * stride_usize;
@@ -332,6 +354,33 @@ fn capture_callback_for(
             guard.data[y * row_bytes..(y + 1) * row_bytes]
                 .copy_from_slice(&data[src_off..src_off + row_bytes]);
         }
+        guard.width = w;
+        guard.height = h;
+        guard.format_code = format_code;
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+}
+
+fn dma_capture_callback_for(
+    latest: Arc<Mutex<CaptureLatest>>,
+) -> impl Fn(i32, u32, u32, i32, u32, u32, u64) + Send + 'static {
+    move |fd: i32, w: u32, h: u32, stride: i32, offset: u32, drm_fourcc: u32, modifier: u64| {
+        let dup_fd = unsafe { libc::dup(fd) };
+        if dup_fd < 0 {
+            return;
+        }
+        // EGL exposes imported DMA-BUF textures with the channel order already
+        // resolved, so no shader swizzle is needed.
+        let format_code = 1;
+        let mut guard = latest.lock().unwrap();
+        guard.data.clear();
+        guard.dma = Some(DmaBufFrame {
+            fd: dup_fd,
+            stride: stride.max(w as i32 * 4) as u32,
+            offset,
+            fourcc: drm_fourcc,
+            modifier,
+        });
         guard.width = w;
         guard.height = h;
         guard.format_code = format_code;
@@ -547,6 +596,27 @@ impl Engine {
                 }
                 let rt = self.create_runtime(src, profile, fp);
                 self.sources.insert(src.id.clone(), rt);
+                match &src.kind {
+                    SourceKind::Monitor { restore_token } => {
+                        if let Some(token) = restore_token.as_ref().filter(|t| !t.is_empty()) {
+                            self.request_portal(
+                                src.id.clone(),
+                                PortalSource::Monitor,
+                                Some(token.clone()),
+                            );
+                        }
+                    }
+                    SourceKind::Window { restore_token } => {
+                        if let Some(token) = restore_token.as_ref().filter(|t| !t.is_empty()) {
+                            self.request_portal(
+                                src.id.clone(),
+                                PortalSource::Window,
+                                Some(token.clone()),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             } else if let Some(rt) = self.sources.get_mut(&src.id) {
                 // Browser mute can change without recreating the view.
                 if let SourceKind::Browser { muted, .. } = &src.kind {
@@ -717,12 +787,12 @@ impl Engine {
                     format!("Starting camera {node_name}...")
                 };
                 if *node_id != 0 || !node_name.is_empty() {
-                    let target = if !node_name.is_empty() {
-                        node_name.clone()
+                    let (target_id, target_object) = if !node_name.is_empty() {
+                        (None, node_name.clone())
                     } else {
-                        node_id.to_string()
+                        (Some(*node_id), String::new())
                     };
-                    match self.create_capture(&target, None) {
+                    match self.create_capture(target_id, &target_object, None) {
                         Ok(capture) => {
                             rt.capture = Some(capture);
                             rt.capture_status = "Capturing".to_string();
@@ -740,16 +810,10 @@ impl Engine {
             SourceKind::Monitor { restore_token } => {
                 rt.token = restore_token.clone();
                 rt.capture_status = "No monitor selected".to_string();
-                if let Some(token) = restore_token.as_ref().filter(|t| !t.is_empty()) {
-                    self.request_portal(src.id.clone(), PortalSource::Monitor, Some(token.clone()));
-                }
             }
             SourceKind::Window { restore_token } => {
                 rt.token = restore_token.clone();
                 rt.capture_status = "No window selected".to_string();
-                if let Some(token) = restore_token.as_ref().filter(|t| !t.is_empty()) {
-                    self.request_portal(src.id.clone(), PortalSource::Window, Some(token.clone()));
-                }
             }
         }
         rt
@@ -790,11 +854,13 @@ impl Engine {
 
     fn create_capture(
         &mut self,
+        target_id: Option<u32>,
         target_object: &str,
         remote_fd: Option<i32>,
     ) -> Result<CaptureRuntime, String> {
         let latest = Arc::new(Mutex::new(CaptureLatest {
             data: Vec::new(),
+            dma: None,
             width: 0,
             height: 0,
             format_code: 0,
@@ -803,27 +869,34 @@ impl Engine {
         let hint_w = self.profile.canvas.width.max(640);
         let hint_h = self.profile.canvas.height.max(360);
         let cb_latest = latest.clone();
+        let dma_latest = latest.clone();
+        let modifiers = self.gl.dmabuf_modifiers(0x34325258); // DRM_FORMAT_XRGB8888 (SPA BGRx)
         let capture = PwCapture::start(
             remote_fd,
+            target_id,
             target_object,
+            &modifiers,
             hint_w,
             hint_h,
             capture_callback_for(cb_latest),
+            dma_capture_callback_for(dma_latest),
         )?;
         Ok(CaptureRuntime {
             latest,
             _capture: capture,
             uploaded_generation: 0,
+            import_error_logged: false,
         })
     }
 
     fn start_capture_for(
         &mut self,
         src: &SourceConfig,
+        target_id: Option<u32>,
         target_object: &str,
         remote_fd: Option<i32>,
     ) {
-        match self.create_capture(target_object, remote_fd) {
+        match self.create_capture(target_id, target_object, remote_fd) {
             Ok(capture) => {
                 if let Some(rt) = self.sources.get_mut(&src.id) {
                     rt.capture = Some(capture);
@@ -898,10 +971,11 @@ impl Engine {
             use std::os::fd::AsRawFd;
             fd.as_raw_fd()
         };
-        let target = serial
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| node_id.to_string());
-        self.start_capture_for(&src, &target, Some(fd_raw));
+        let (target_id, target_object) = match serial {
+            Some(serial) => (None, serial.to_string()),
+            None => (Some(node_id), String::new()),
+        };
+        self.start_capture_for(&src, target_id, &target_object, Some(fd_raw));
         drop(fd);
         if restore_token.is_some() {
             self.events.push(EngineEvent::SourceToken {
@@ -1653,7 +1727,8 @@ impl Engine {
             let cap_info = rt.capture.as_ref().and_then(|cap| {
                 let uploaded = cap.uploaded_generation;
                 let l = cap.latest.lock().unwrap();
-                if l.generation != uploaded && l.width > 0 && l.height > 0 && !l.data.is_empty() {
+                let has_frame = !l.data.is_empty() || l.dma.is_some();
+                if l.generation != uploaded && l.width > 0 && l.height > 0 && has_frame {
                     Some((l.width, l.height, l.format_code, l.generation))
                 } else {
                     None
@@ -1661,6 +1736,7 @@ impl Engine {
             });
             if let Some((w, h, fmt, gen)) = cap_info {
                 let flags = FLAG_OPAQUE | if fmt == 0 { FLAG_SWIZZLE } else { 0 };
+                let mut import_error: Option<String> = None;
                 if let Some(cap) = rt.capture.as_ref() {
                     let l = cap.latest.lock().unwrap();
                     match &mut rt.texture {
@@ -1670,7 +1746,22 @@ impl Engine {
                             height,
                             flags: f,
                         } if *texture != 0 && *width == w && *height == h => {
-                            gl.texture_update(*texture, w, h, &l.data);
+                            if let Some(dma) = l.dma.as_ref() {
+                                if !gl.texture_update_dmabuf(
+                                    *texture,
+                                    w,
+                                    h,
+                                    dma.fourcc,
+                                    dma.modifier,
+                                    dma.fd,
+                                    dma.offset,
+                                    dma.stride,
+                                ) {
+                                    import_error = Some(crate::engine::gl::last_gl_error());
+                                }
+                            } else {
+                                gl.texture_update(*texture, w, h, &l.data);
+                            }
                             *f = flags;
                         }
                         other => {
@@ -1679,7 +1770,24 @@ impl Engine {
                                     gl.texture_destroy(*texture);
                                 }
                             }
-                            let tex = gl.texture_create(w, h, &l.data);
+                            let tex = if let Some(dma) = l.dma.as_ref() {
+                                let tex = gl.texture_create(w, h, &[]);
+                                if !gl.texture_update_dmabuf(
+                                    tex,
+                                    w,
+                                    h,
+                                    dma.fourcc,
+                                    dma.modifier,
+                                    dma.fd,
+                                    dma.offset,
+                                    dma.stride,
+                                ) {
+                                    import_error = Some(crate::engine::gl::last_gl_error());
+                                }
+                                tex
+                            } else {
+                                gl.texture_create(w, h, &l.data)
+                            };
                             *other = SourceTexture::Texture {
                                 texture: tex,
                                 width: w,
@@ -1692,6 +1800,12 @@ impl Engine {
                 uploaded_any = true;
                 if let Some(cap_mut) = rt.capture.as_mut() {
                     cap_mut.uploaded_generation = gen;
+                    if let Some(err) = import_error {
+                        if !cap_mut.import_error_logged {
+                            cap_mut.import_error_logged = true;
+                            eprintln!("camerino: dmabuf texture import failed: {err}");
+                        }
+                    }
                 }
             }
         }
@@ -1713,7 +1827,11 @@ impl Engine {
             if let Some(cap) = rt.capture.as_ref() {
                 let uploaded = cap.uploaded_generation;
                 let l = cap.latest.lock().unwrap();
-                if l.generation != uploaded && l.width > 0 && l.height > 0 && !l.data.is_empty() {
+                if l.generation != uploaded
+                    && l.width > 0
+                    && l.height > 0
+                    && (!l.data.is_empty() || l.dma.is_some())
+                {
                     return true;
                 }
             }

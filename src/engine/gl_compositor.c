@@ -33,6 +33,9 @@ struct CamerinoGL {
     GLint u_opaque;
     GLuint vbo;
     PFNGLIMAGE2D image_target;
+    PFNEGLCREATEIMAGEKHRPROC create_image;
+    PFNEGLDESTROYIMAGEKHRPROC destroy_image;
+    PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_dmabuf_modifiers;
 };
 
 struct CamerinoTarget {
@@ -244,6 +247,10 @@ CamerinoGL *camerino_gl_create(const char *render_node)
         return NULL;
     }
     gl->image_target = (PFNGLIMAGE2D)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    gl->create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+    gl->destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+    gl->query_dmabuf_modifiers =
+        (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
     if (!init_shader(gl)) {
         camerino_gl_destroy(gl);
         return NULL;
@@ -549,6 +556,64 @@ int camerino_gl_texture_bind_egl_image(CamerinoGL *gl, uint32_t texture, void *e
         return 0;
     }
     return 1;
+}
+
+int camerino_gl_texture_update_dmabuf(CamerinoGL *gl, uint32_t texture, int w, int h,
+                                      uint32_t fourcc, uint64_t modifier, int fd,
+                                      int offset, int stride)
+{
+    if (!gl || !texture || fd < 0 || w <= 0 || h <= 0) {
+        set_error("invalid dmabuf texture parameters");
+        return 0;
+    }
+    if (!gl->create_image || !gl->destroy_image || !gl->image_target) {
+        set_error("EGL dmabuf import is not available");
+        return 0;
+    }
+    EGLint attrs[] = {
+        EGL_WIDTH, w,
+        EGL_HEIGHT, h,
+        EGL_LINUX_DRM_FOURCC_EXT, (EGLint)fourcc,
+        EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT, offset,
+        EGL_DMA_BUF_PLANE0_PITCH_EXT, stride,
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)(uint32_t)(modifier & 0xffffffffu),
+        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(uint32_t)(modifier >> 32),
+        EGL_NONE
+    };
+    EGLImageKHR image = gl->create_image(gl->egl, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT,
+                                         NULL, attrs);
+    if (image == EGL_NO_IMAGE_KHR) {
+        set_error("eglCreateImageKHR failed for dmabuf: 0x%x", eglGetError());
+        return 0;
+    }
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl->image_target(GL_TEXTURE_2D, (GLeglImageOES)image);
+    GLenum err = glGetError();
+    gl->destroy_image(gl->egl, image);
+    if (err != GL_NO_ERROR) {
+        set_error("glEGLImageTargetTexture2DOES failed for dmabuf: 0x%x", err);
+        return 0;
+    }
+    return 1;
+}
+
+int camerino_gl_query_dmabuf_modifiers(CamerinoGL *gl, uint32_t fourcc,
+                                       uint64_t *modifiers, int max_modifiers)
+{
+    if (!gl || !gl->query_dmabuf_modifiers || !modifiers || max_modifiers <= 0)
+        return 0;
+    EGLBoolean external_only[64];
+    EGLint max = max_modifiers < 64 ? max_modifiers : 64;
+    EGLint count = 0;
+    if (!gl->query_dmabuf_modifiers(gl->egl, (EGLint)fourcc, max,
+                                    (EGLuint64KHR *)modifiers, external_only, &count))
+        return 0;
+    return count > 0 ? (int)count : 0;
 }
 
 int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst)
