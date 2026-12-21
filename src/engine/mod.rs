@@ -1345,11 +1345,11 @@ impl Engine {
         Ok(())
     }
 
-    pub fn start_stream(&mut self) -> Result<(), String> {
+    pub fn start_stream(&mut self, stream_key: &str) -> Result<(), String> {
         if self.stream.is_some() {
             return Err("Already streaming".to_string());
         }
-        let handle = output::start_stream(&self.profile)?;
+        let handle = output::start_stream(&self.profile, stream_key)?;
         let mixed = handle
             .audio_txs
             .first()

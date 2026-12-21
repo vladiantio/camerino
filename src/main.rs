@@ -6,6 +6,7 @@ mod engine;
 mod gui;
 mod ipc;
 mod notify;
+mod secrets;
 mod tray;
 mod web;
 

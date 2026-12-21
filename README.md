@@ -15,7 +15,7 @@ Design vocabulary and decisions live in [GLOSSARY.md](GLOSSARY.md) and [docs/adr
 
 Measured on the target machine with the release build:
 
-- Binary: ~6.1 MiB (`target/release/camerino`).
+- Binary: ~7.1 MiB (`target/release/camerino`).
 - Idle GUI (no Browser/Media sources): ~70 MB PSS (`/proc/<pid>/smaps_rollup`; RSS is ~165 MB because shared NVIDIA/GTK libraries are counted in full per process).
 - 1080p60 NVENC recording with a static scene: ~7 % of total CPU on the 12-thread i5-11400H (Camerino + ffmpeg).
 
@@ -25,6 +25,7 @@ Runtime and build dependencies (already present on the target CachyOS install):
 
 - Rust/Cargo, C compiler, `pkg-config`
 - GTK4, libadwaita, GLib/GIO
+- A Secret Service provider for the Stream Key (for example `gnome-keyring`, exposing `org.freedesktop.secrets` on the session bus)
 - PipeWire (`libpipewire-0.3`, `libspa-0.2`), `pactl`, `paplay`
 - EGL/GLES2, GBM, NVIDIA driver
 - WPE WebKit 2.54 (`wpe-webkit-2.0`, `wpe-platform-2.0`)
@@ -64,7 +65,15 @@ on_window_close = "background" # "background" or "quit"
 headless = true # show the tray icon for headless instances
 ```
 
-Named profiles live in `~/.config/camerino/profiles/<name>.toml` (created with `0600` permissions). Each profile is self-contained: canvas, Studio Mode, profile-level Sources, scenes with their Source Placements, audio channels and filters, transitions, and output settings. A Source is defined once per profile and can be placed in several scenes; each placement keeps its own position, size, crop, opacity, visibility and layer order (at most one placement per Source and scene), while the Source's content, type settings and runtime are shared. Legacy profiles that stored full sources inline in scenes are migrated automatically on load and saved in the new shape on the next edit. Profiles are saved automatically whenever the GUI edits them.
+Named profiles live in `~/.config/camerino/profiles/<name>.toml` (created with `0600` permissions). Each profile holds its canvas, Studio Mode, profile-level Sources, scenes with their Source Placements, audio channels and filters, transitions, and output settings. A Source is defined once per profile and can be placed in several scenes; each placement keeps its own position, size, crop, opacity, visibility and layer order (at most one placement per Source and scene), while the Source's content, type settings and runtime are shared. Legacy profiles that stored full sources inline in scenes are migrated automatically on load and saved in the new shape on the next edit. Profiles are saved automatically whenever the GUI edits them.
+
+Stream Keys are not part of the profile files: they are stored in the desktop keyring (`org.freedesktop.secrets`, default collection), one item per profile keyed by the profile name.
+
+- Preferences treats the Stream Key as write-only: it shows whether one is stored, a blank field keeps the current key, typing a new value replaces it, and **Remove key** deletes it; all changes commit on **Apply**.
+- Legacy profiles with a plaintext `stream.key` are migrated into the keyring and rewritten without it on load. If the keyring is unavailable or locked, the profile file is left untouched, an error is shown, migration is retried on the next load, and starting a Stream for that profile is refused until migration succeeds.
+- Duplicating a profile copies the key into an independent entry; renaming moves the entry and deleting the profile removes it. Copying a profile TOML to another name outside the app does not carry the key.
+- If the keyring is locked or unavailable, Camerino still starts and only operations that need the key fail with a clear error; there is no unlock prompt and no plaintext fallback.
+- The key is redacted from ffmpeg's stderr and logs, but it still appears in ffmpeg's process arguments as part of the RTMP URL, visible to other processes running as the same user.
 
 - The first run creates the `default` profile with an empty `Scene 1`.
 - Switching profiles is refused while a recording or stream is active (CLI and GUI both report an error).
@@ -127,6 +136,7 @@ WPE WebKit 2.54 does not expose a per-view PCM callback. Page audio from all Bro
 ## Troubleshooting
 
 - **Monitor/Window selection** opens the desktop portal picker; the selection is persisted with a restore token. If a stored token is rejected it is cleared and an error notification is shown; pick the source again.
+- **Stream key / keyring errors**: if starting a Stream or saving the Stream Key reports a locked or unavailable desktop keyring, unlock your login keyring (or make sure a Secret Service provider such as `gnome-keyring` is running on the session bus) and try again. Camerino never prompts to unlock it and never falls back to storing the key in plaintext.
 - **Browser source rendering on NVIDIA**: if WebKit's Skia compositor misbehaves, try `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` or `WEBKIT_USE_SKIA_FOR_COMPOSITION=0`.
 - **Transparent WebM in Browser sources**: GStreamer's VA-API VP9 alpha decoder (`vavp9alphadecodebin`) produces corrupt frames on this machine, so Camerino lowers its rank through `GST_PLUGIN_FEATURE_RANK`; WebKit falls back to the software VP9 alpha decoder (`vp9alphadecodebin`) while any existing `GST_PLUGIN_FEATURE_RANK` entries are preserved.
 - **Renderer / memory**: Camerino selects `GSK_RENDERER=cairo` by default to keep GTK's GL/Vulkan stacks from adding memory on top of the compositor; export another GSK renderer to override.

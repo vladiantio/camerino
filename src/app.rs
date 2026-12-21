@@ -8,6 +8,7 @@ use crate::engine::media::probe_video_size;
 use crate::engine::{Engine, EngineEvent};
 use crate::ipc::{ControlServer, Request, Response};
 use crate::notify::notify;
+use crate::secrets;
 use crate::tray::{TrayAction, TrayManager, TrayState};
 use gio::prelude::*;
 use gtk4::prelude::*;
@@ -49,7 +50,13 @@ pub struct App {
 
 impl App {
     pub fn new(started_headless: bool) -> Result<Rc<RefCell<App>>, String> {
-        let (global, profile) = config::init_config()?;
+        let (global, mut profile) = config::init_config()?;
+        if let Err(e) =
+            config::migrate_legacy_key(&secrets::KeyringStore, &global.active_profile, &mut profile)
+        {
+            eprintln!("camerino: {e}");
+            notify("Camerino error", &e);
+        }
         let server = ControlServer::start()?;
         let browser_sink_module = devices::load_null_sink(BROWSER_SINK);
         std::env::set_var("PULSE_SINK", BROWSER_SINK);
@@ -75,6 +82,14 @@ impl App {
             selected_audio_channel: None,
         };
         Ok(Rc::new(RefCell::new(app)))
+    }
+
+    pub fn migrate_stream_key_if_needed(&mut self) -> Result<(), String> {
+        config::migrate_legacy_key(
+            &secrets::KeyringStore,
+            &self.profile_name,
+            &mut self.profile,
+        )
     }
 
     pub fn commit_profile(&mut self) {
@@ -168,7 +183,9 @@ impl App {
         let action = if action.is_empty() { "toggle" } else { action };
         match action {
             "start" => {
-                self.engine.start_stream()?;
+                self.migrate_stream_key_if_needed()?;
+                let key = secrets::get_stream_key(&self.profile_name)?.unwrap_or_default();
+                self.engine.start_stream(&key)?;
                 notify("Stream started", "Streaming to the configured RTMP server");
                 Ok("Stream started".to_string())
             }
@@ -195,7 +212,10 @@ impl App {
             return Err("Cannot switch profiles while recording or streaming".to_string());
         }
         let name = config::sanitize_profile_name(name)?;
-        let profile = config::load_profile(&name)?;
+        let mut profile = config::load_profile(&name)?;
+        if let Err(e) = config::migrate_legacy_key(&secrets::KeyringStore, &name, &mut profile) {
+            notify("Camerino error", &e);
+        }
         let mut global = self.global.clone();
         global.active_profile = name.clone();
         config::save_global(&global)?;

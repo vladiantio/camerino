@@ -1,3 +1,4 @@
+use crate::secrets::{self, SecretStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -501,8 +502,10 @@ impl Default for RecordingConfig {
 pub struct StreamConfig {
     #[serde(default)]
     pub url: String,
-    #[serde(default)]
-    pub key: String,
+    // Legacy plaintext key read from older profiles. It is only kept until it can be
+    // migrated into the desktop keyring; once empty it is never serialized.
+    #[serde(default, rename = "key", skip_serializing_if = "String::is_empty")]
+    pub legacy_key: String,
     #[serde(default = "default_h264_encoder")]
     pub codec: String,
     #[serde(default)]
@@ -533,7 +536,7 @@ impl Default for StreamConfig {
     fn default() -> Self {
         Self {
             url: String::new(),
-            key: String::new(),
+            legacy_key: String::new(),
             codec: default_h264_encoder(),
             width: 0,
             height: 0,
@@ -942,23 +945,96 @@ pub fn profile_exists(name: &str) -> bool {
     profile_path(name).map(|p| p.exists()).unwrap_or(false)
 }
 
+/// Moves a legacy plaintext stream key from the profile into the secret store and
+/// rewrites the profile without it. On failure the key stays untouched in memory and
+/// on disk so a later load can retry it.
+pub fn migrate_legacy_key(
+    store: &dyn SecretStore,
+    name: &str,
+    profile: &mut Profile,
+) -> Result<(), String> {
+    let key = profile.stream.legacy_key.trim().to_string();
+    if key.is_empty() {
+        return Ok(());
+    }
+    store.set(name, &key).map_err(|e| {
+        format!("Cannot migrate stream key for profile '{name}' to the desktop keyring: {e}")
+    })?;
+    profile.stream.legacy_key.clear();
+    if let Err(e) = save_profile(name, profile) {
+        profile.stream.legacy_key = key;
+        return Err(format!(
+            "Stream key was stored in the desktop keyring, but profile '{name}' could not be saved: {e}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn create_profile(name: &str, profile: &Profile) -> Result<String, String> {
+    create_profile_with_store(&secrets::KeyringStore, name, profile)
+}
+
+fn create_profile_with_store(
+    store: &dyn SecretStore,
+    name: &str,
+    profile: &Profile,
+) -> Result<String, String> {
     let name = sanitize_profile_name(name)?;
     if profile_exists(&name) {
         return Err(format!("Profile '{name}' already exists"));
     }
+    store
+        .delete(&name)
+        .map_err(|e| format!("Cannot create profile '{name}': {e}"))?;
     save_profile(&name, profile)?;
     Ok(name)
 }
 
 pub fn duplicate_profile(from: &str, to: &str) -> Result<String, String> {
+    duplicate_profile_with_store(&secrets::KeyringStore, from, to)
+}
+
+fn duplicate_profile_with_store(
+    store: &dyn SecretStore,
+    from: &str,
+    to: &str,
+) -> Result<String, String> {
     let from = sanitize_profile_name(from)?;
     let to = sanitize_profile_name(to)?;
-    let profile = load_profile(&from)?;
-    create_profile(&to, &profile)
+    if profile_exists(&to) {
+        return Err(format!("Profile '{to}' already exists"));
+    }
+    let mut profile = load_profile(&from)?;
+    migrate_legacy_key(store, &from, &mut profile)?;
+    let key = store
+        .get(&from)
+        .map_err(|e| format!("Cannot read stream key for profile '{from}': {e}"))?;
+    match &key {
+        Some(key) => store
+            .set(&to, key)
+            .map_err(|e| format!("Cannot save stream key for profile '{to}': {e}"))?,
+        None => store
+            .delete(&to)
+            .map_err(|e| format!("Cannot prepare profile '{to}': {e}"))?,
+    }
+    if let Err(e) = save_profile(&to, &profile) {
+        if key.is_some() {
+            let _ = store.delete(&to);
+        }
+        return Err(e);
+    }
+    Ok(to)
 }
 
 pub fn rename_profile(old: &str, new: &str) -> Result<String, String> {
+    rename_profile_with_store(&secrets::KeyringStore, old, new)
+}
+
+fn rename_profile_with_store(
+    store: &dyn SecretStore,
+    old: &str,
+    new: &str,
+) -> Result<String, String> {
     let old = sanitize_profile_name(old)?;
     let new = sanitize_profile_name(new)?;
     if old == new {
@@ -970,10 +1046,41 @@ pub fn rename_profile(old: &str, new: &str) -> Result<String, String> {
     if profile_exists(&new) {
         return Err(format!("Profile '{new}' already exists"));
     }
-    let profile = load_profile(&old)?;
-    save_profile(&new, &profile)?;
+    let mut profile = load_profile(&old)?;
+    migrate_legacy_key(store, &old, &mut profile)?;
+    let key = store
+        .get(&old)
+        .map_err(|e| format!("Cannot read stream key for profile '{old}': {e}"))?;
+    match &key {
+        Some(key) => store
+            .set(&new, key)
+            .map_err(|e| format!("Cannot move stream key for profile '{old}': {e}"))?,
+        None => store
+            .delete(&new)
+            .map_err(|e| format!("Cannot rename profile '{old}': {e}"))?,
+    }
+    if let Err(e) = save_profile(&new, &profile) {
+        if key.is_some() {
+            let _ = store.delete(&new);
+        }
+        return Err(e);
+    }
     let old_path = profile_path(&old)?;
-    let _ = fs::remove_file(old_path);
+    if key.is_some() {
+        if let Err(e) = store.delete(&old) {
+            let _ = fs::remove_file(profile_path(&new)?);
+            let _ = store.delete(&new);
+            return Err(format!("Cannot move stream key for profile '{old}': {e}"));
+        }
+    }
+    if let Err(e) = fs::remove_file(&old_path) {
+        if let Some(key) = &key {
+            let _ = store.set(&old, key);
+            let _ = store.delete(&new);
+        }
+        let _ = fs::remove_file(profile_path(&new)?);
+        return Err(format!("Failed to remove old profile file: {e}"));
+    }
     if load_global().active_profile == old {
         let mut global = load_global();
         global.active_profile = new.clone();
@@ -983,6 +1090,10 @@ pub fn rename_profile(old: &str, new: &str) -> Result<String, String> {
 }
 
 pub fn delete_profile(name: &str) -> Result<(), String> {
+    delete_profile_with_store(&secrets::KeyringStore, name)
+}
+
+fn delete_profile_with_store(store: &dyn SecretStore, name: &str) -> Result<(), String> {
     let name = sanitize_profile_name(name)?;
     if profiles_dir().join(format!("{name}.toml")).exists() {
         if load_global().active_profile == name {
@@ -991,6 +1102,9 @@ pub fn delete_profile(name: &str) -> Result<(), String> {
         if list_profiles().len() <= 1 {
             return Err("Cannot delete the last profile".to_string());
         }
+        store
+            .delete(&name)
+            .map_err(|e| format!("Cannot delete stream key for profile '{name}': {e}"))?;
         fs::remove_file(profile_path(&name)?).map_err(|e| e.to_string())?;
         Ok(())
     } else {
@@ -1326,5 +1440,185 @@ source_id = "src-2"
         assert!(sanitize_profile_name("").is_err());
         assert!(sanitize_profile_name("../evil").is_err());
         assert!(sanitize_profile_name("a/b").is_err());
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct TempConfigDir {
+        previous: Option<std::ffi::OsString>,
+        path: PathBuf,
+    }
+
+    impl TempConfigDir {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "camerino-test-{}-{}-{}",
+                std::process::id(),
+                tag,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let path = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&path).unwrap();
+            let previous = std::env::var_os("CAMERINO_CONFIG_DIR");
+            std::env::set_var("CAMERINO_CONFIG_DIR", &path);
+            Self { previous, path }
+        }
+    }
+
+    impl Drop for TempConfigDir {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(prev) => std::env::set_var("CAMERINO_CONFIG_DIR", prev),
+                None => std::env::remove_var("CAMERINO_CONFIG_DIR"),
+            }
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_legacy_profile(name: &str, key: &str) {
+        fs::create_dir_all(profiles_dir()).unwrap();
+        let text = format!("[stream]\nurl = \"rtmp://example.invalid/app\"\nkey = \"{key}\"\n");
+        fs::write(profile_path(name).unwrap(), text).unwrap();
+    }
+
+    #[test]
+    fn default_profile_toml_has_no_stream_key_field() {
+        let text = toml::to_string_pretty(&Profile::default()).unwrap();
+        assert!(!text.lines().any(|l| l.trim_start().starts_with("key =")));
+        assert!(!text.contains("\"key\""));
+    }
+
+    #[test]
+    fn legacy_stream_key_is_migrated_out_of_profile() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dir = TempConfigDir::new("migrate");
+        let store = crate::secrets::MemoryStore::default();
+        write_legacy_profile("work", "top-secret-key");
+        let mut profile = load_profile("work").unwrap();
+        assert_eq!(profile.stream.legacy_key, "top-secret-key");
+
+        // Saving while migration is pending must not lose the plaintext key.
+        save_profile("work", &profile).unwrap();
+        assert!(fs::read_to_string(profile_path("work").unwrap())
+            .unwrap()
+            .contains("top-secret-key"));
+
+        migrate_legacy_key(&store, "work", &mut profile).unwrap();
+        assert_eq!(
+            store.get("work").unwrap().as_deref(),
+            Some("top-secret-key")
+        );
+        assert!(profile.stream.legacy_key.is_empty());
+        let text = fs::read_to_string(profile_path("work").unwrap()).unwrap();
+        assert!(!text.contains("top-secret-key"));
+        assert!(!text.lines().any(|l| l.trim_start().starts_with("key =")));
+        let reloaded = load_profile("work").unwrap();
+        assert!(reloaded.stream.legacy_key.is_empty());
+    }
+
+    #[test]
+    fn failed_migration_keeps_plaintext_for_retry() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dir = TempConfigDir::new("migrate-fail");
+        let store = crate::secrets::MemoryStore::default();
+        store.fail.set(true);
+        write_legacy_profile("work", "top-secret-key");
+        let mut profile = load_profile("work").unwrap();
+        let err = migrate_legacy_key(&store, "work", &mut profile).unwrap_err();
+        assert!(err.contains("keyring unavailable"));
+        assert_eq!(profile.stream.legacy_key, "top-secret-key");
+        assert!(fs::read_to_string(profile_path("work").unwrap())
+            .unwrap()
+            .contains("top-secret-key"));
+
+        save_profile("work", &profile).unwrap();
+        assert!(fs::read_to_string(profile_path("work").unwrap())
+            .unwrap()
+            .contains("top-secret-key"));
+
+        store.fail.set(false);
+        migrate_legacy_key(&store, "work", &mut profile).unwrap();
+        assert_eq!(
+            store.get("work").unwrap().as_deref(),
+            Some("top-secret-key")
+        );
+        assert!(!fs::read_to_string(profile_path("work").unwrap())
+            .unwrap()
+            .contains("top-secret-key"));
+    }
+
+    #[test]
+    fn profile_secret_lifecycle_duplicate_rename_delete() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dir = TempConfigDir::new("lifecycle");
+        let store = crate::secrets::MemoryStore::default();
+        write_legacy_profile("source", "source-key");
+        let mut source = load_profile("source").unwrap();
+        migrate_legacy_key(&store, "source", &mut source).unwrap();
+
+        store.set("copy", "stale-key").unwrap();
+        duplicate_profile_with_store(&store, "source", "copy").unwrap();
+        assert_eq!(store.get("copy").unwrap().as_deref(), Some("source-key"));
+        store.set("copy", "copy-key").unwrap();
+        assert_eq!(store.get("source").unwrap().as_deref(), Some("source-key"));
+
+        rename_profile_with_store(&store, "copy", "renamed").unwrap();
+        assert!(store.get("copy").unwrap().is_none());
+        assert_eq!(store.get("renamed").unwrap().as_deref(), Some("copy-key"));
+        assert!(!profile_exists("copy"));
+        assert!(profile_exists("renamed"));
+
+        delete_profile_with_store(&store, "renamed").unwrap();
+        assert!(store.get("renamed").unwrap().is_none());
+        assert!(!profile_exists("renamed"));
+
+        create_profile_with_store(&store, "empty", &Profile::default()).unwrap();
+        store.set("fresh", "stale-key").unwrap();
+        duplicate_profile_with_store(&store, "empty", "fresh").unwrap();
+        assert!(store.get("fresh").unwrap().is_none());
+
+        store.set("new-profile", "stale-key").unwrap();
+        create_profile_with_store(&store, "new-profile", &Profile::default()).unwrap();
+        assert!(store.get("new-profile").unwrap().is_none());
+    }
+
+    #[test]
+    fn profile_secret_operation_fails_when_keyring_unavailable() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dir = TempConfigDir::new("unavailable");
+        let store = crate::secrets::MemoryStore::default();
+        write_legacy_profile("legacy", "legacy-key");
+        store.fail.set(true);
+
+        let err = duplicate_profile_with_store(&store, "legacy", "copy").unwrap_err();
+        assert!(err.contains("keyring unavailable"));
+        assert!(!profile_exists("copy"));
+        assert!(fs::read_to_string(profile_path("legacy").unwrap())
+            .unwrap()
+            .contains("legacy-key"));
+
+        create_profile_with_store(&store, "base", &Profile::default()).unwrap_err();
+        assert!(!profile_exists("base"));
+    }
+
+    #[test]
+    #[ignore = "requires a running desktop keyring"]
+    fn real_keyring_migration_roundtrip() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dir = TempConfigDir::new("real-keyring");
+        let name = format!("camerino-selftest-{}", std::process::id());
+        let store = secrets::KeyringStore;
+        let _ = store.delete(&name);
+        write_legacy_profile(&name, "legacy-secret");
+        let mut profile = load_profile(&name).unwrap();
+        migrate_legacy_key(&store, &name, &mut profile).unwrap();
+        assert_eq!(store.get(&name).unwrap().as_deref(), Some("legacy-secret"));
+        let text = fs::read_to_string(profile_path(&name).unwrap()).unwrap();
+        assert!(!text.contains("legacy-secret"));
+        store.delete(&name).unwrap();
+        assert!(!store.exists(&name).unwrap());
     }
 }

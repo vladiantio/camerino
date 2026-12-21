@@ -88,7 +88,7 @@ Sending a channel's post-filter, post-volume signal to the default audio output 
 A processing stage inside an Audio Channel. Types: Noise Gate, Noise Suppression, Compressor; each can be enabled and reordered.
 
 **Profile**:
-A named, self-contained configuration: Canvas, Scenes, Sources, Audio Channels, filters, Outputs and their settings. Switching Profiles is only allowed while no Output is active.
+A named configuration: Canvas, Scenes, Sources, Audio Channels, filters, Outputs and their settings. A Profile does not contain its Stream Keys. Switching Profiles is only allowed while no Output is active.
 
 **Tray Icon**:
 The system tray entry shown by an instance while its window is hidden; it offers quick actions and disappears while the window is visible. Hidden GUI instances show it in background mode; headless instances show it when enabled in the global settings.
@@ -101,6 +101,10 @@ Output that stores the composed signal in a local fragmented MP4 file.
 
 **Stream**:
 Output that sends the composed signal to a remote server over RTMP(S).
+
+**Stream Key**:
+Secret credential that authorizes publishing to a Stream's remote server.
+_Avoid_: Stream token, broadcast key
 
 **Fragmented MP4**:
 The Recording container format: an MP4 written in fragments so it stays playable if recording is interrupted, and remains fragmented after stopping.

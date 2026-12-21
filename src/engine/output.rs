@@ -1,10 +1,10 @@
 use crate::config::{recording_directory, Profile, RecordingConfig};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender};
 use std::sync::Arc;
@@ -132,7 +132,38 @@ fn write_f32_block(file: &mut File, block: &[f32]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
-fn spawn_ffmpeg(args: &[String], pipe_count: usize) -> Result<SpawnOutput, String> {
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "***")
+    }
+}
+
+fn pump_redacted_stderr(mut stderr: ChildStderr, secret: String) {
+    let mut reader = BufReader::new(&mut stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                let redacted = redact_secret(&text, &secret);
+                let mut err = io::stderr().lock();
+                let _ = err.write_all(redacted.as_bytes());
+                let _ = err.flush();
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn spawn_ffmpeg(
+    args: &[String],
+    pipe_count: usize,
+    redact: Option<&str>,
+) -> Result<SpawnOutput, String> {
     let mut read_ends: Vec<OwnedFd> = Vec::new();
     let mut write_ends: Vec<File> = Vec::new();
     for _ in 0..pipe_count {
@@ -141,11 +172,15 @@ fn spawn_ffmpeg(args: &[String], pipe_count: usize) -> Result<SpawnOutput, Strin
         write_ends.push(w);
     }
     let raw_fds: Vec<RawFd> = read_ends.iter().map(|fd| fd.as_raw_fd()).collect();
+    let redact = redact.filter(|s| !s.is_empty()).map(|s| s.to_string());
     let mut cmd = Command::new("ffmpeg");
     cmd.args(args);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+    if redact.is_some() {
+        cmd.stderr(Stdio::piped());
+    } else {
+        cmd.stderr(Stdio::inherit());
+    }
     unsafe {
         cmd.pre_exec(move || {
             let mut saved: Vec<RawFd> = Vec::with_capacity(raw_fds.len());
@@ -174,7 +209,15 @@ fn spawn_ffmpeg(args: &[String], pipe_count: usize) -> Result<SpawnOutput, Strin
         .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
     drop(read_ends);
     let stdin = child.stdin.take();
-    Ok((child, stdin, write_ends, Vec::new()))
+    let mut log_threads = Vec::new();
+    if let (Some(secret), Some(stderr)) = (redact, child.stderr.take()) {
+        let handle = thread::Builder::new()
+            .name("camerino-ffmpeg-stderr".into())
+            .spawn(move || pump_redacted_stderr(stderr, secret))
+            .map_err(|e| format!("thread spawn failed: {e}"))?;
+        log_threads.push(handle);
+    }
+    Ok((child, stdin, write_ends, log_threads))
 }
 
 fn append_video_codec_args(
@@ -478,7 +521,7 @@ pub fn start_recording(
         path.to_string_lossy().into_owned(),
     ]);
 
-    let (mut child, stdin, write_ends, _) = spawn_ffmpeg(&args, audio_inputs)?;
+    let (mut child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, audio_inputs, None)?;
     let paused_flag = Arc::new(AtomicBool::new(false));
     let (video_tx, video_rx): VideoChannel = sync_channel(2);
     let mut threads = Vec::new();
@@ -518,6 +561,7 @@ pub fn start_recording(
                 .map_err(|e| format!("thread spawn failed: {e}"))?,
         );
     }
+    threads.extend(log_threads);
     if let Ok(Some(status)) = child.try_wait() {
         return Err(format!("ffmpeg exited immediately with status {status}"));
     }
@@ -537,14 +581,14 @@ pub fn start_recording(
     })
 }
 
-pub fn start_stream(profile: &Profile) -> Result<OutputHandle, String> {
+pub fn start_stream(profile: &Profile, stream_key: &str) -> Result<OutputHandle, String> {
     let stream = &profile.stream;
     let canvas = &profile.canvas;
     let url = stream.url.trim();
     if url.is_empty() {
         return Err("Stream URL is not configured".to_string());
     }
-    let key = stream.key.trim();
+    let key = stream_key.trim();
     let target = if key.is_empty() {
         url.to_string()
     } else {
@@ -611,7 +655,8 @@ pub fn start_stream(profile: &Profile) -> Result<OutputHandle, String> {
         target,
     ]);
 
-    let (mut child, stdin, write_ends, _) = spawn_ffmpeg(&args, 1)?;
+    let redact = if key.is_empty() { None } else { Some(key) };
+    let (mut child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, 1, redact)?;
     let paused_flag = Arc::new(AtomicBool::new(false));
     let (video_tx, video_rx): VideoChannel = sync_channel(2);
     let mut threads = Vec::new();
@@ -647,6 +692,7 @@ pub fn start_stream(profile: &Profile) -> Result<OutputHandle, String> {
                 .map_err(|e| format!("thread spawn failed: {e}"))?,
         );
     }
+    threads.extend(log_threads);
     if let Ok(Some(status)) = child.try_wait() {
         return Err(format!("ffmpeg exited immediately with status {status}"));
     }
@@ -711,6 +757,15 @@ mod tests {
         assert_eq!(resolve_output_dimension(720, 1080, MIN_OUTPUT_HEIGHT), 720);
         // Tiny canvases are clamped to the encoder minimum and padded to a multiple of four.
         assert_eq!(resolve_output_dimension(0, 2, MIN_OUTPUT_HEIGHT), 92);
+    }
+
+    #[test]
+    fn ffmpeg_stderr_redacts_stream_key() {
+        let line = "Error opening output rtmp://host/app/super-secret-key: Connection refused";
+        let redacted = redact_secret(line, "super-secret-key");
+        assert!(!redacted.contains("super-secret-key"));
+        assert!(redacted.contains("rtmp://host/app/***"));
+        assert_eq!(redact_secret("plain line", ""), "plain line");
     }
 
     #[test]

@@ -3,6 +3,7 @@ use crate::config::{
     self, AudioChannelKind, FilterConfig, GlobalConfig, SourceKind, SourcePlacement, WindowClose,
 };
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
+use crate::secrets;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -1602,12 +1603,20 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     let Some(parent) = parent_window(app_rc) else {
         return;
     };
-    let app = app_rc.borrow();
-    let profile = app.profile.clone();
-    let global = app.global.clone();
-    let profile_name = app.profile_name.clone();
-    let profiles = config::list_profiles();
-    drop(app);
+    let (profile, global, profile_name, profiles, key_status) = {
+        let mut app = app_rc.borrow_mut();
+        let key_status = match app.migrate_stream_key_if_needed() {
+            Ok(()) => secrets::exists_stream_key(&app.profile_name),
+            Err(e) => Err(e),
+        };
+        (
+            app.profile.clone(),
+            app.global.clone(),
+            app.profile_name.clone(),
+            config::list_profiles(),
+            key_status,
+        )
+    };
 
     let window = gtk4::Window::builder()
         .title("Camerino Preferences")
@@ -1736,9 +1745,44 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     url_entry.set_placeholder_text(Some("rtmp://server/app"));
     attach_row(&st_grid, 0, "Server URL", &url_entry);
     let key_entry = gtk4::Entry::new();
-    key_entry.set_text(&profile.stream.key);
     key_entry.set_visibility(false);
-    attach_row(&st_grid, 1, "Stream key", &key_entry);
+    let key_stored = matches!(key_status, Ok(true));
+    key_entry.set_placeholder_text(Some(if key_stored {
+        "Leave empty to keep the stored key"
+    } else {
+        "Enter stream key"
+    }));
+    let key_status_text = match &key_status {
+        Ok(true) => "Stored in the desktop keyring".to_string(),
+        Ok(false) => "No stream key stored".to_string(),
+        Err(e) => e.clone(),
+    };
+    let key_status_label = gtk4::Label::new(Some(&key_status_text));
+    key_status_label.set_xalign(0.0);
+    key_status_label.set_hexpand(true);
+    key_status_label.set_wrap(true);
+    key_status_label.add_css_class("dim-label");
+    let key_remove_btn = gtk4::Button::with_label("Remove key");
+    key_remove_btn.set_sensitive(key_stored);
+    let key_status_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    key_status_row.append(&key_status_label);
+    key_status_row.append(&key_remove_btn);
+    let key_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    key_box.append(&key_entry);
+    key_box.append(&key_status_row);
+    attach_row(&st_grid, 1, "Stream key", &key_box);
+    let key_remove_requested = Rc::new(Cell::new(false));
+    {
+        let key_entry = key_entry.clone();
+        let key_status_label = key_status_label.clone();
+        let key_remove_requested = key_remove_requested.clone();
+        key_remove_btn.connect_clicked(move |btn| {
+            key_entry.set_text("");
+            key_remove_requested.set(true);
+            key_status_label.set_text("Stored key will be removed when Apply is pressed");
+            btn.set_sensitive(false);
+        });
+    }
     let st_codec = gtk4::DropDown::from_strings(&codec_names);
     let st_codec_idx = codec_ids
         .iter()
@@ -1947,6 +1991,8 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let app_rc = app_rc.clone();
         let window = window.clone();
         let msg_label = msg_label.clone();
+        let key_entry = key_entry.clone();
+        let key_remove_requested = key_remove_requested.clone();
         apply_btn.connect_clicked(move |_| {
             let active = outputs_active(&app_rc);
             let new_canvas = (cw.value() as u32, ch.value() as u32, cfps.value() as u32);
@@ -1961,6 +2007,21 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             {
                 msg_label.set_text("Canvas settings cannot change while recording or streaming.");
                 return;
+            }
+            let new_stream_key = key_entry.text().trim().to_string();
+            let remove_stream_key = key_remove_requested.get() && new_stream_key.is_empty();
+            if !new_stream_key.is_empty() {
+                if let Err(e) = secrets::set_stream_key(&app.profile_name, &new_stream_key) {
+                    msg_label.set_text(&format!("Failed to save stream key: {e}"));
+                    return;
+                }
+                app.profile.stream.legacy_key.clear();
+            } else if remove_stream_key {
+                if let Err(e) = secrets::delete_stream_key(&app.profile_name) {
+                    msg_label.set_text(&format!("Failed to remove stream key: {e}"));
+                    return;
+                }
+                app.profile.stream.legacy_key.clear();
             }
             app.profile.canvas.width = new_canvas.0.max(160);
             app.profile.canvas.height = new_canvas.1.max(90);
@@ -1986,7 +2047,6 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.profile.recording.audio_bitrate_kbps = rec_ab.value() as u32;
             app.profile.recording.separate_audio_tracks = rec_tracks.is_active();
             app.profile.stream.url = url_entry.text().to_string();
-            app.profile.stream.key = key_entry.text().to_string();
             app.profile.stream.codec =
                 codec_ids[st_codec.selected() as usize % codec_ids.len()].to_string();
             let st_w_val = st_w.value() as u32;
