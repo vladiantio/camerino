@@ -55,6 +55,7 @@ fn print_response(resp: Response, json: bool) -> i32 {
 }
 
 fn run_server(show_gui: bool, started_headless: bool) -> i32 {
+    crate::web::configure_gstreamer_ranks();
     let app_rc = match App::new(started_headless) {
         Ok(a) => a,
         Err(e) => {

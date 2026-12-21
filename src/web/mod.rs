@@ -18,6 +18,21 @@ pub type WebFrameCallback = extern "C" fn(
 
 type GlPrepareCallback = extern "C" fn(*mut c_void);
 
+/// WebKit's GStreamer media backend picks the VA-API VP9 alpha decoder
+/// (`vavp9alphadecodebin`), which outputs corrupt frames for transparent WebM
+/// videos on this machine. Lower its rank so decodebin uses the libvpx software
+/// alpha decoder (`vp9alphadecodebin`) instead, while other hardware decoders
+/// keep their ranks.
+pub fn configure_gstreamer_ranks() {
+    const FEATURE: &str = "vavp9alphadecodebin:0";
+    let mut value = std::env::var_os("GST_PLUGIN_FEATURE_RANK").unwrap_or_default();
+    if !value.is_empty() {
+        value.push(",");
+    }
+    value.push(FEATURE);
+    std::env::set_var("GST_PLUGIN_FEATURE_RANK", value);
+}
+
 extern "C" {
     fn camerino_web_init(
         egl_display: *mut c_void,
