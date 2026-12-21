@@ -1,5 +1,7 @@
 use crate::app::{outputs_active, App};
-use crate::config::{self, AudioChannelKind, FilterConfig, GlobalConfig, SourceKind, WindowClose};
+use crate::config::{
+    self, AudioChannelKind, FilterConfig, GlobalConfig, SourceKind, SourcePlacement, WindowClose,
+};
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -229,26 +231,36 @@ fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     }
     *ui.scene_ids.borrow_mut() = scene_ids;
 
-    // Sources list (reverse order: topmost layer first)
+    // Sources list: placements of the edited scene (topmost layer first)
     ui.sources_list.remove_all();
     let mut source_ids = Vec::new();
     if let Some(scene) = profile.scene(&editor_scene_id) {
-        for src in scene.sources.iter().rev() {
+        for placement in scene.placements.iter().rev() {
+            let Some(src) = profile.source(&placement.source_id) else {
+                continue;
+            };
             let row = gtk4::ListBoxRow::new();
+            let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            row_box.set_margin_top(6);
+            row_box.set_margin_bottom(6);
+            row_box.set_margin_start(8);
+            row_box.set_margin_end(8);
             let label = gtk4::Label::new(Some(&src.name));
             label.set_xalign(0.0);
-            label.set_margin_top(6);
-            label.set_margin_bottom(6);
-            label.set_margin_start(8);
-            label.set_margin_end(8);
-            row.set_child(Some(&label));
+            label.set_hexpand(true);
+            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            row_box.append(&label);
+            let used = profile.source_scene_count(&src.id);
+            if used > 1 {
+                let shared = gtk4::Label::new(Some(&format!("Used in {used} scenes")));
+                shared.add_css_class("dim-label");
+                shared.add_css_class("caption");
+                row_box.append(&shared);
+            }
+            row.set_child(Some(&row_box));
             ui.sources_list.append(&row);
             source_ids.push(src.id.clone());
-            let selected = selected_source_now
-                .as_ref()
-                .map(|s| s == &src.id)
-                .unwrap_or(false);
-            if selected {
+            if selected_source_now.as_deref() == Some(src.id.as_str()) {
                 ui.sources_list.select_row(Some(&row));
             }
         }
@@ -469,18 +481,49 @@ fn spin_new(min: f64, max: f64, step: f64, digits: u32) -> gtk4::SpinButton {
     s
 }
 
+fn update_placement(app: &mut App, source_id: &str, f: impl FnOnce(&mut SourcePlacement)) -> bool {
+    let scene_id = app.editor_scene_id();
+    let mut changed = false;
+    if let Some(scene) = app.profile.scene_mut(&scene_id) {
+        if let Some(placement) = scene
+            .placements
+            .iter_mut()
+            .find(|p| p.source_id == source_id)
+        {
+            f(placement);
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     clear_box(&ui.inspector_box);
     *ui.inspector_status.borrow_mut() = None;
-    let (source, canvas_w, canvas_h, cameras) = {
+    let (source, placement, canvas_w, canvas_h, cameras, used_count) = {
         let app = app_rc.borrow();
-        let src = app
+        let scene_id = app.editor_scene_id();
+        let source = app
             .selected_source_id
             .as_ref()
             .and_then(|id| app.profile.source(id))
             .cloned();
+        let placement = app
+            .selected_source_id
+            .as_ref()
+            .and_then(|id| {
+                app.profile
+                    .scene(&scene_id)
+                    .and_then(|scene| scene.placements.iter().find(|p| &p.source_id == id))
+            })
+            .cloned();
+        let used_count = app
+            .selected_source_id
+            .as_ref()
+            .map(|id| app.profile.source_scene_count(id))
+            .unwrap_or(0);
         let cameras = if matches!(
-            src.as_ref().map(|s| &s.kind),
+            source.as_ref().map(|s| &s.kind),
             Some(SourceKind::Camera { .. })
         ) {
             app.list_cameras()
@@ -488,13 +531,15 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             Vec::new()
         };
         (
-            src,
+            source,
+            placement,
             app.profile.canvas.width,
             app.profile.canvas.height,
             cameras,
+            used_count,
         )
     };
-    let Some(src) = source else {
+    let (Some(src), Some(placement)) = (source, placement) else {
         let hint = gtk4::Label::new(Some("Select a source to edit its properties."));
         hint.set_wrap(true);
         hint.add_css_class("dim-label");
@@ -507,6 +552,13 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     title.add_css_class("heading");
     title.set_xalign(0.0);
     ui.inspector_box.append(&title);
+    if used_count > 1 {
+        let shared = gtk4::Label::new(Some(&format!("Used in {used_count} scenes")));
+        shared.add_css_class("dim-label");
+        shared.add_css_class("caption");
+        shared.set_xalign(0.0);
+        ui.inspector_box.append(&shared);
+    }
 
     let name_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let name_entry = gtk4::Entry::new();
@@ -519,12 +571,8 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             let name = e.text().to_string();
             {
                 let mut app = app_rc.borrow_mut();
-                for scene in &mut app.profile.scenes {
-                    for s in &mut scene.sources {
-                        if s.id == id {
-                            s.name = name.clone();
-                        }
-                    }
+                if let Some(src) = app.profile.source_mut(&id) {
+                    src.name = name;
                 }
                 app.apply_live();
             }
@@ -538,19 +586,13 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     vis_label.set_xalign(0.0);
     vis_label.set_hexpand(true);
     let vis_switch = gtk4::Switch::new();
-    vis_switch.set_active(src.visible);
+    vis_switch.set_active(placement.visible);
     {
         let app_rc = app_rc.clone();
         let id = id.clone();
         vis_switch.connect_state_set(move |_, active| {
             let mut app = app_rc.borrow_mut();
-            for scene in &mut app.profile.scenes {
-                for s in &mut scene.sources {
-                    if s.id == id {
-                        s.visible = active;
-                    }
-                }
-            }
+            update_placement(&mut app, &id, |p| p.visible = active);
             app.apply_live();
             glib::Propagation::Proceed
         });
@@ -566,20 +608,14 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     ui.inspector_box.append(&op_label);
     let op_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.0, 0.01);
     op_scale.set_draw_value(false);
-    op_scale.set_value(src.opacity as f64);
+    op_scale.set_value(placement.opacity as f64);
     {
         let app_rc = app_rc.clone();
         let id = id.clone();
         op_scale.connect_value_changed(move |s| {
             let v = s.value() as f32;
             let mut app = app_rc.borrow_mut();
-            for scene in &mut app.profile.scenes {
-                for src in &mut scene.sources {
-                    if src.id == id {
-                        src.opacity = v;
-                    }
-                }
-            }
+            update_placement(&mut app, &id, |p| p.opacity = v);
             app.apply_live();
         });
     }
@@ -595,10 +631,10 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     let y_spin = spin_new(-10000.0, 20000.0, 1.0, 0);
     let w_spin = spin_new(1.0, 20000.0, 1.0, 0);
     let h_spin = spin_new(1.0, 20000.0, 1.0, 0);
-    x_spin.set_value(src.x as f64);
-    y_spin.set_value(src.y as f64);
-    w_spin.set_value(src.w as f64);
-    h_spin.set_value(src.h as f64);
+    x_spin.set_value(placement.x as f64);
+    y_spin.set_value(placement.y as f64);
+    w_spin.set_value(placement.w as f64);
+    h_spin.set_value(placement.h as f64);
     for (row, label, spin, field) in [
         (0, "X", &x_spin, 0),
         (1, "Y", &y_spin, 1),
@@ -611,18 +647,12 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         spin.connect_value_changed(move |s| {
             let v = s.value() as f32;
             let mut app = app_rc.borrow_mut();
-            for scene in &mut app.profile.scenes {
-                for src in &mut scene.sources {
-                    if src.id == id {
-                        match field {
-                            0 => src.x = v,
-                            1 => src.y = v,
-                            2 => src.w = v.max(1.0),
-                            _ => src.h = v.max(1.0),
-                        }
-                    }
-                }
-            }
+            update_placement(&mut app, &id, |p| match field {
+                0 => p.x = v,
+                1 => p.y = v,
+                2 => p.w = v.max(1.0),
+                _ => p.h = v.max(1.0),
+            });
             app.apply_live();
         });
     }
@@ -638,10 +668,10 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     let ct = spin_new(0.0, 10000.0, 1.0, 0);
     let cr = spin_new(0.0, 10000.0, 1.0, 0);
     let cb = spin_new(0.0, 10000.0, 1.0, 0);
-    cl.set_value(src.crop_left as f64);
-    ct.set_value(src.crop_top as f64);
-    cr.set_value(src.crop_right as f64);
-    cb.set_value(src.crop_bottom as f64);
+    cl.set_value(placement.crop_left as f64);
+    ct.set_value(placement.crop_top as f64);
+    cr.set_value(placement.crop_right as f64);
+    cb.set_value(placement.crop_bottom as f64);
     for (row, label, spin, field) in [
         (0, "Left", &cl, 0),
         (1, "Top", &ct, 1),
@@ -654,18 +684,12 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         spin.connect_value_changed(move |s| {
             let v = s.value() as f32;
             let mut app = app_rc.borrow_mut();
-            for scene in &mut app.profile.scenes {
-                for src in &mut scene.sources {
-                    if src.id == id {
-                        match field {
-                            0 => src.crop_left = v,
-                            1 => src.crop_top = v,
-                            2 => src.crop_right = v,
-                            _ => src.crop_bottom = v,
-                        }
-                    }
-                }
-            }
+            update_placement(&mut app, &id, |p| match field {
+                0 => p.crop_left = v,
+                1 => p.crop_top = v,
+                2 => p.crop_right = v,
+                _ => p.crop_bottom = v,
+            });
             app.apply_live();
         });
     }
@@ -688,13 +712,9 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 entry.connect_changed(move |e| {
                     let c = e.text().to_string();
                     let mut app = app_rc.borrow_mut();
-                    for scene in &mut app.profile.scenes {
-                        for src in &mut scene.sources {
-                            if src.id == id {
-                                if let SourceKind::SolidColor { color } = &mut src.kind {
-                                    *color = c.clone();
-                                }
-                            }
+                    if let Some(src) = app.profile.source_mut(&id) {
+                        if let SourceKind::SolidColor { color } = &mut src.kind {
+                            *color = c.clone();
                         }
                     }
                     app.apply_live();
@@ -738,13 +758,9 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                         text_entry.connect_changed(move |e| {
                             let v = e.text().to_string();
                             let mut app = app_rc.borrow_mut();
-                            for scene in &mut app.profile.scenes {
-                                for src in &mut scene.sources {
-                                    if src.id == id {
-                                        if let SourceKind::Text { text, .. } = &mut src.kind {
-                                            *text = v.clone();
-                                        }
-                                    }
+                            if let Some(src) = app.profile.source_mut(&id) {
+                                if let SourceKind::Text { text, .. } = &mut src.kind {
+                                    *text = v.clone();
                                 }
                             }
                             app.apply_live();
@@ -754,14 +770,9 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                         fam_entry.connect_changed(move |e| {
                             let v = e.text().to_string();
                             let mut app = app_rc.borrow_mut();
-                            for scene in &mut app.profile.scenes {
-                                for src in &mut scene.sources {
-                                    if src.id == id {
-                                        if let SourceKind::Text { font_family, .. } = &mut src.kind
-                                        {
-                                            *font_family = v.clone();
-                                        }
-                                    }
+                            if let Some(src) = app.profile.source_mut(&id) {
+                                if let SourceKind::Text { font_family, .. } = &mut src.kind {
+                                    *font_family = v.clone();
                                 }
                             }
                             app.apply_live();
@@ -771,13 +782,9 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                         color_entry.connect_changed(move |e| {
                             let v = e.text().to_string();
                             let mut app = app_rc.borrow_mut();
-                            for scene in &mut app.profile.scenes {
-                                for src in &mut scene.sources {
-                                    if src.id == id {
-                                        if let SourceKind::Text { color, .. } = &mut src.kind {
-                                            *color = v.clone();
-                                        }
-                                    }
+                            if let Some(src) = app.profile.source_mut(&id) {
+                                if let SourceKind::Text { color, .. } = &mut src.kind {
+                                    *color = v.clone();
                                 }
                             }
                             app.apply_live();
@@ -791,13 +798,9 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 size_spin.connect_value_changed(move |s| {
                     let v = s.value() as f32;
                     let mut app = app_rc.borrow_mut();
-                    for scene in &mut app.profile.scenes {
-                        for src in &mut scene.sources {
-                            if src.id == id {
-                                if let SourceKind::Text { font_size, .. } = &mut src.kind {
-                                    *font_size = v;
-                                }
-                            }
+                    if let Some(src) = app.profile.source_mut(&id) {
+                        if let SourceKind::Text { font_size, .. } = &mut src.kind {
+                            *font_size = v;
                         }
                     }
                     app.apply_live();
@@ -809,13 +812,9 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 wrap_spin.connect_value_changed(move |s| {
                     let v = s.value() as f32;
                     let mut app = app_rc.borrow_mut();
-                    for scene in &mut app.profile.scenes {
-                        for src in &mut scene.sources {
-                            if src.id == id {
-                                if let SourceKind::Text { max_width, .. } = &mut src.kind {
-                                    *max_width = v;
-                                }
-                            }
+                    if let Some(src) = app.profile.source_mut(&id) {
+                        if let SourceKind::Text { max_width, .. } = &mut src.kind {
+                            *max_width = v;
                         }
                     }
                     app.apply_live();
@@ -846,23 +845,20 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                         let mut app = app_rc2.borrow_mut();
                         let cw = app.profile.canvas.width as f32;
                         let ch = app.profile.canvas.height as f32;
-                        for scene in &mut app.profile.scenes {
-                            for src in &mut scene.sources {
-                                if src.id == id2 {
-                                    if let SourceKind::Image { path } = &mut src.kind {
-                                        *path = path_str.clone();
-                                    }
-                                    if let Some((iw, ih)) = dims {
-                                        let scale = (cw * 0.8 / iw as f32)
-                                            .min(ch * 0.8 / ih as f32)
-                                            .min(1.0);
-                                        src.w = (iw as f32 * scale).max(16.0);
-                                        src.h = (ih as f32 * scale).max(16.0);
-                                        src.x = ((cw - src.w) / 2.0).max(0.0);
-                                        src.y = ((ch - src.h) / 2.0).max(0.0);
-                                    }
-                                }
+                        if let Some(src) = app.profile.source_mut(&id2) {
+                            if let SourceKind::Image { path } = &mut src.kind {
+                                *path = path_str.clone();
                             }
+                        }
+                        if let Some((iw, ih)) = dims {
+                            update_placement(&mut app, &id2, |p| {
+                                let scale =
+                                    (cw * 0.8 / iw as f32).min(ch * 0.8 / ih as f32).min(1.0);
+                                p.w = (iw as f32 * scale).max(16.0);
+                                p.h = (ih as f32 * scale).max(16.0);
+                                p.x = ((cw - p.w) / 2.0).max(0.0);
+                                p.y = ((ch - p.h) / 2.0).max(0.0);
+                            });
                         }
                         app.commit_profile();
                     });
@@ -895,23 +891,20 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                         let mut app = app_rc2.borrow_mut();
                         let cw = app.profile.canvas.width as f32;
                         let ch = app.profile.canvas.height as f32;
-                        for scene in &mut app.profile.scenes {
-                            for src in &mut scene.sources {
-                                if src.id == id2 {
-                                    if let SourceKind::Media { path, .. } = &mut src.kind {
-                                        *path = path_str.clone();
-                                    }
-                                    if let Some((iw, ih)) = dims {
-                                        let scale = (cw * 0.8 / iw as f32)
-                                            .min(ch * 0.8 / ih as f32)
-                                            .min(1.0);
-                                        src.w = (iw as f32 * scale).max(16.0);
-                                        src.h = (ih as f32 * scale).max(16.0);
-                                        src.x = ((cw - src.w) / 2.0).max(0.0);
-                                        src.y = ((ch - src.h) / 2.0).max(0.0);
-                                    }
-                                }
+                        if let Some(src) = app.profile.source_mut(&id2) {
+                            if let SourceKind::Media { path, .. } = &mut src.kind {
+                                *path = path_str.clone();
                             }
+                        }
+                        if let Some((iw, ih)) = dims {
+                            update_placement(&mut app, &id2, |p| {
+                                let scale =
+                                    (cw * 0.8 / iw as f32).min(ch * 0.8 / ih as f32).min(1.0);
+                                p.w = (iw as f32 * scale).max(16.0);
+                                p.h = (ih as f32 * scale).max(16.0);
+                                p.x = ((cw - p.w) / 2.0).max(0.0);
+                                p.y = ((ch - p.h) / 2.0).max(0.0);
+                            });
                         }
                         app.commit_profile();
                     });
@@ -929,13 +922,9 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 let id = id.clone();
                 loop_switch.connect_state_set(move |_, active| {
                     let mut app = app_rc.borrow_mut();
-                    for scene in &mut app.profile.scenes {
-                        for src in &mut scene.sources {
-                            if src.id == id {
-                                if let SourceKind::Media { loop_playback, .. } = &mut src.kind {
-                                    *loop_playback = active;
-                                }
-                            }
+                    if let Some(src) = app.profile.source_mut(&id) {
+                        if let SourceKind::Media { loop_playback, .. } = &mut src.kind {
+                            *loop_playback = active;
                         }
                     }
                     app.commit_profile();
@@ -1061,20 +1050,16 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                     let transparent = trans_switch.is_active();
                     let muted = mute_switch.is_active();
                     let mut app = app_rc.borrow_mut();
-                    for scene in &mut app.profile.scenes {
-                        for src in &mut scene.sources {
-                            if src.id == id {
-                                src.kind = SourceKind::Browser {
-                                    url: url.clone(),
-                                    css: css.clone(),
-                                    js: js.clone(),
-                                    transparent,
-                                    muted,
-                                    base_width: bw.max(16),
-                                    base_height: bh.max(16),
-                                };
-                            }
-                        }
+                    if let Some(src) = app.profile.source_mut(&id) {
+                        src.kind = SourceKind::Browser {
+                            url: url.clone(),
+                            css: css.clone(),
+                            js: js.clone(),
+                            transparent,
+                            muted,
+                            base_width: bw.max(16),
+                            base_height: bh.max(16),
+                        };
                     }
                     app.profile.ensure_browser_channel();
                     app.commit_profile();
@@ -1173,18 +1158,14 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                             return;
                         };
                         let mut app = app_rc.borrow_mut();
-                        for scene in &mut app.profile.scenes {
-                            for src in &mut scene.sources {
-                                if src.id == id {
-                                    if let SourceKind::Camera {
-                                        node_id: nid,
-                                        node_name: nname,
-                                    } = &mut src.kind
-                                    {
-                                        *nid = node_id;
-                                        *nname = node_name.clone();
-                                    }
-                                }
+                        if let Some(src) = app.profile.source_mut(&id) {
+                            if let SourceKind::Camera {
+                                node_id: nid,
+                                node_name: nname,
+                            } = &mut src.kind
+                            {
+                                *nid = node_id;
+                                *nname = node_name.clone();
                             }
                         }
                         app.commit_profile();
@@ -2043,6 +2024,92 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     window.present();
 }
 
+fn populate_source_popover(
+    popover: &gtk4::Popover,
+    app_rc: &Rc<RefCell<App>>,
+    overlay: &adw::ToastOverlay,
+) {
+    let source_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    source_pop_box.set_margin_top(6);
+    source_pop_box.set_margin_bottom(6);
+    source_pop_box.set_margin_start(6);
+    source_pop_box.set_margin_end(6);
+    for (idx, name) in [
+        "Monitor",
+        "Window",
+        "Camera",
+        "Image",
+        "Text",
+        "Solid Color",
+        "Media",
+        "Browser",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let btn = gtk4::Button::with_label(name);
+        btn.add_css_class("flat");
+        let app_rc = app_rc.clone();
+        let overlay = overlay.clone();
+        let popover = popover.clone();
+        btn.connect_clicked(move |_| {
+            let res = add_source_by_index(&app_rc, idx);
+            if let Err(e) = res {
+                toast(&overlay, &e);
+            }
+            popover.popdown();
+        });
+        source_pop_box.append(&btn);
+    }
+
+    let existing: Vec<(String, String)> = {
+        let app = app_rc.borrow();
+        let scene_id = app.editor_scene_id();
+        app.profile
+            .sources
+            .iter()
+            .filter(|s| !app.profile.scene_has_source(&scene_id, &s.id))
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .collect()
+    };
+    source_pop_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    let existing_title = gtk4::Label::new(Some("Existing sources"));
+    existing_title.set_xalign(0.0);
+    existing_title.add_css_class("dim-label");
+    existing_title.add_css_class("caption");
+    existing_title.set_margin_top(6);
+    existing_title.set_margin_start(6);
+    source_pop_box.append(&existing_title);
+    if existing.is_empty() {
+        let empty = gtk4::Label::new(Some("No other sources in this profile"));
+        empty.set_xalign(0.0);
+        empty.add_css_class("dim-label");
+        empty.set_margin_top(4);
+        empty.set_margin_bottom(4);
+        empty.set_margin_start(6);
+        source_pop_box.append(&empty);
+    } else {
+        for (id, name) in existing {
+            let btn = gtk4::Button::with_label(&name);
+            btn.add_css_class("flat");
+            let app_rc = app_rc.clone();
+            let overlay = overlay.clone();
+            let popover = popover.clone();
+            btn.connect_clicked(move |_| {
+                let res = app_rc
+                    .borrow_mut()
+                    .add_existing_source_to_preview_scene(&id);
+                if let Err(e) = res {
+                    toast(&overlay, &e);
+                }
+                popover.popdown();
+            });
+            source_pop_box.append(&btn);
+        }
+    }
+    popover.set_child(Some(&source_pop_box));
+}
+
 pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     let (application, initial_studio, profile_name) = {
         let app = app_rc.borrow();
@@ -2138,7 +2205,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     add_source_btn.set_icon_name("list-add-symbolic");
     add_source_btn.set_tooltip_text(Some("Add source"));
     let remove_source_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
-    remove_source_btn.set_tooltip_text(Some("Remove selected source"));
+    remove_source_btn.set_tooltip_text(Some("Remove selected source from this scene"));
     let up_source_btn = gtk4::Button::from_icon_name("go-up-symbolic");
     up_source_btn.set_tooltip_text(Some("Move source up a layer"));
     let down_source_btn = gtk4::Button::from_icon_name("go-down-symbolic");
@@ -2150,41 +2217,16 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     sources_header.append(&down_source_btn);
     left.append(&sources_header);
 
-    // Add source popover
+    // Add source popover (rebuilt on open so the existing-sources list is current)
     let source_popover = gtk4::Popover::new();
-    let source_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    source_pop_box.set_margin_top(6);
-    source_pop_box.set_margin_bottom(6);
-    source_pop_box.set_margin_start(6);
-    source_pop_box.set_margin_end(6);
-    for (idx, name) in [
-        "Monitor",
-        "Window",
-        "Camera",
-        "Image",
-        "Text",
-        "Solid Color",
-        "Media",
-        "Browser",
-    ]
-    .iter()
-    .enumerate()
+    populate_source_popover(&source_popover, app_rc, &toast_overlay);
     {
-        let btn = gtk4::Button::with_label(name);
-        btn.add_css_class("flat");
         let app_rc = app_rc.clone();
         let overlay = toast_overlay.clone();
-        let popover_close = source_popover.clone();
-        btn.connect_clicked(move |_| {
-            let res = add_source_by_index(&app_rc, idx);
-            if let Err(e) = res {
-                toast(&overlay, &e);
-            }
-            popover_close.popdown();
+        source_popover.connect_show(move |popover| {
+            populate_source_popover(popover, &app_rc, &overlay);
         });
-        source_pop_box.append(&btn);
     }
-    source_popover.set_child(Some(&source_pop_box));
     add_source_btn.set_popover(Some(&source_popover));
 
     let sources_list = gtk4::ListBox::new();
@@ -2648,15 +2690,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let Some(id) = app.selected_source_id.clone() else {
                 return;
             };
-            let editor_scene = if app.profile.studio_mode {
-                app.engine.preview_scene_id.clone()
-            } else {
-                app.engine.program_scene_id.clone()
-            };
+            let editor_scene = app.editor_scene_id();
             if let Some(scene) = app.profile.scene_mut(&editor_scene) {
-                if let Some(pos) = scene.sources.iter().position(|s| s.id == id) {
-                    if pos + 1 < scene.sources.len() {
-                        scene.sources.swap(pos, pos + 1);
+                if let Some(pos) = scene.placements.iter().position(|p| p.source_id == id) {
+                    if pos + 1 < scene.placements.len() {
+                        scene.placements.swap(pos, pos + 1);
                         drop(app);
                         app_rc.borrow_mut().commit_profile();
                     }
@@ -2671,15 +2709,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let Some(id) = app.selected_source_id.clone() else {
                 return;
             };
-            let editor_scene = if app.profile.studio_mode {
-                app.engine.preview_scene_id.clone()
-            } else {
-                app.engine.program_scene_id.clone()
-            };
+            let editor_scene = app.editor_scene_id();
             if let Some(scene) = app.profile.scene_mut(&editor_scene) {
-                if let Some(pos) = scene.sources.iter().position(|s| s.id == id) {
+                if let Some(pos) = scene.placements.iter().position(|p| p.source_id == id) {
                     if pos > 0 {
-                        scene.sources.swap(pos, pos - 1);
+                        scene.placements.swap(pos, pos - 1);
                         drop(app);
                         app_rc.borrow_mut().commit_profile();
                     }
@@ -2753,29 +2787,25 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     {
         let app_rc = app_rc.clone();
         editor_overlay.set_draw_func(move |_, cr, w, h| {
-            let (source, canvas_w, canvas_h) = {
+            let (placement, canvas_w, canvas_h) = {
                 let app = app_rc.borrow();
-                let editor_scene = if app.profile.studio_mode {
-                    app.engine.preview_scene_id.clone()
-                } else {
-                    app.engine.program_scene_id.clone()
-                };
-                let source = app
+                let editor_scene = app.editor_scene_id();
+                let placement = app
                     .selected_source_id
                     .as_ref()
                     .and_then(|id| {
                         app.profile
                             .scene(&editor_scene)
-                            .and_then(|s| s.sources.iter().find(|x| &x.id == id))
+                            .and_then(|s| s.placements.iter().find(|p| &p.source_id == id))
                     })
                     .cloned();
                 (
-                    source,
+                    placement,
                     app.profile.canvas.width as f64,
                     app.profile.canvas.height as f64,
                 )
             };
-            let Some(src) = source else { return };
+            let Some(src) = placement else { return };
             let aw = w as f64;
             let ah = h as f64;
             let scale = (aw / canvas_w).min(ah / canvas_h).max(1e-6);
@@ -2822,16 +2852,16 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 let cy = (py - off_y) / scale;
                 let mut hit: Option<(String, f32, f32, f32, f32)> = None;
                 if let Some(scene) = app.profile.scene(&editor_scene) {
-                    for s in scene.sources.iter().rev() {
-                        if !s.visible {
+                    for p in scene.placements.iter().rev() {
+                        if !p.visible {
                             continue;
                         }
-                        if cx >= s.x as f64
-                            && cx <= (s.x + s.w) as f64
-                            && cy >= s.y as f64
-                            && cy <= (s.y + s.h) as f64
+                        if cx >= p.x as f64
+                            && cx <= (p.x + p.w) as f64
+                            && cy >= p.y as f64
+                            && cy <= (p.y + p.h) as f64
                         {
-                            hit = Some((s.id.clone(), s.x, s.y, s.w, s.h));
+                            hit = Some((p.source_id.clone(), p.x, p.y, p.w, p.h));
                             break;
                         }
                     }
@@ -2906,25 +2936,17 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let dx = cx as f32 - start_canvas.0;
             let dy = cy as f32 - start_canvas.1;
             let mut app = app_rc.borrow_mut();
-            let mut changed = false;
-            for scene in &mut app.profile.scenes {
-                for src in &mut scene.sources {
-                    if src.id == id {
-                        match mode {
-                            DragMode::Move => {
-                                src.x = orig.0 + dx;
-                                src.y = orig.1 + dy;
-                            }
-                            DragMode::Resize => {
-                                src.w = (orig.2 + dx).max(16.0);
-                                src.h = (orig.3 + dy).max(16.0);
-                            }
-                            DragMode::None => {}
-                        }
-                        changed = true;
-                    }
+            let changed = update_placement(&mut app, &id, |p| match mode {
+                DragMode::Move => {
+                    p.x = orig.0 + dx;
+                    p.y = orig.1 + dy;
                 }
-            }
+                DragMode::Resize => {
+                    p.w = (orig.2 + dx).max(16.0);
+                    p.h = (orig.3 + dy).max(16.0);
+                }
+                DragMode::None => {}
+            });
             drop(app);
             if changed {
                 let mut app = app_rc.borrow_mut();
@@ -3080,7 +3102,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     };
     let editor_sources: Vec<String> = profile_snapshot
         .scene(&editor_scene_id)
-        .map(|s| s.sources.iter().map(|x| x.id.clone()).collect())
+        .map(|s| s.placements.iter().map(|p| p.source_id.clone()).collect())
         .unwrap_or_default();
 
     let rev_changed = rev != ui.last_rev;

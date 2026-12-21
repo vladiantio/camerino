@@ -564,12 +564,7 @@ impl Engine {
 
     fn sync_sources(&mut self, profile: &Profile) {
         self.gl.make_current();
-        let mut all_sources: Vec<&SourceConfig> = Vec::new();
-        for scene in &profile.scenes {
-            for src in &scene.sources {
-                all_sources.push(src);
-            }
-        }
+        let all_sources: Vec<&SourceConfig> = profile.sources.iter().collect();
         let wanted: HashSet<String> = all_sources.iter().map(|s| s.id.clone()).collect();
 
         let stale: Vec<String> = self
@@ -2148,11 +2143,11 @@ impl Engine {
     fn render_scene(&self, scene: &SceneConfig, target: &GlTarget, scale: f32) {
         self.gl.bind_target(Some(target));
         self.gl.clear(0.0, 0.0, 0.0, 1.0);
-        for src in &scene.sources {
-            if !src.visible || src.opacity <= 0.0 {
+        for placement in &scene.placements {
+            if !placement.visible || placement.opacity <= 0.0 {
                 continue;
             }
-            let Some(rt) = self.sources.get(&src.id) else {
+            let Some(rt) = self.sources.get(&placement.source_id) else {
                 continue;
             };
             match &rt.texture {
@@ -2169,15 +2164,15 @@ impl Engine {
                             *texture,
                             *width as f32,
                             *height as f32,
-                            src.x,
-                            src.y,
-                            src.w,
-                            src.h,
-                            src.crop_left,
-                            src.crop_top,
-                            src.crop_right,
-                            src.crop_bottom,
-                            src.opacity.clamp(0.0, 1.0),
+                            placement.x,
+                            placement.y,
+                            placement.w,
+                            placement.h,
+                            placement.crop_left,
+                            placement.crop_top,
+                            placement.crop_right,
+                            placement.crop_bottom,
+                            placement.opacity.clamp(0.0, 1.0),
                             *flags,
                             scale,
                         );
@@ -2189,15 +2184,15 @@ impl Engine {
                             self.gl.draw_target_ex(
                                 target,
                                 &gpu.target,
-                                src.x,
-                                src.y,
-                                src.w,
-                                src.h,
-                                src.crop_left,
-                                src.crop_top,
-                                src.crop_right,
-                                src.crop_bottom,
-                                src.opacity.clamp(0.0, 1.0),
+                                placement.x,
+                                placement.y,
+                                placement.w,
+                                placement.h,
+                                placement.crop_left,
+                                placement.crop_top,
+                                placement.crop_right,
+                                placement.crop_bottom,
+                                placement.opacity.clamp(0.0, 1.0),
                                 FLAG_FLIP | FLAG_PREMULT,
                                 scale,
                             );

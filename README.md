@@ -64,7 +64,7 @@ on_window_close = "background" # "background" or "quit"
 headless = true # show the tray icon for headless instances
 ```
 
-Named profiles live in `~/.config/camerino/profiles/<name>.toml` (created with `0600` permissions). Each profile is self-contained: canvas, Studio Mode, scenes and sources, audio channels and filters, transitions, and output settings. Profiles are saved automatically whenever the GUI edits them.
+Named profiles live in `~/.config/camerino/profiles/<name>.toml` (created with `0600` permissions). Each profile is self-contained: canvas, Studio Mode, profile-level Sources, scenes with their Source Placements, audio channels and filters, transitions, and output settings. A Source is defined once per profile and can be placed in several scenes; each placement keeps its own position, size, crop, opacity, visibility and layer order (at most one placement per Source and scene), while the Source's content, type settings and runtime are shared. Legacy profiles that stored full sources inline in scenes are migrated automatically on load and saved in the new shape on the next edit. Profiles are saved automatically whenever the GUI edits them.
 
 - The first run creates the `default` profile with an empty `Scene 1`.
 - Switching profiles is refused while a recording or stream is active (CLI and GUI both report an error).
@@ -106,9 +106,9 @@ binds {
 ## GUI
 
 - Header: Record/Stop, Pause/Resume, Stream/Stop, elapsed timers, Studio Mode toggle, Preferences and Quit.
-- Left: scenes list and source list (topmost layer first) with add/remove and layer up/down buttons.
+- Left: scenes list and the current scene's source placements (topmost layer first) with add/remove and layer up/down buttons. The add menu offers source types plus **Existing sources** to place a profile Source in the current scene; placements in more than one scene show **Used in N scenes**.
 - Center: in Studio Mode, **Preview** (editable) and **Program** (live output) panes; without Studio Mode a single canvas. Sources can be selected, dragged and resized on the Preview canvas; crop/opacity/geometry are in the inspector.
-- Sources: Monitor, Window, Camera, Image, Text, Solid Color, Media (video + audio; play/pause, restart, loop) and Browser (URL, page size, custom CSS/JS, transparent background, mute, reload).
+- Sources: Monitor, Window, Camera, Image, Text, Solid Color, Media (video + audio; play/pause, restart, loop) and Browser (URL, page size, custom CSS/JS, transparent background, mute, reload). Editing a shared Source's name or type settings applies live to every scene where it appears (including Program); transform, crop, opacity and visibility belong to the placement in the edited scene. Removing a placement leaves the Source available in its other scenes; removing its last placement deletes the Source and its Media audio channel.
 - Transitions (Studio Mode): Cut, Fade, Slide (left/right/up/down), Random (no immediate repeat) and Stinger (video with or without alpha, transition point in ms, optional audio). Use **Transition** or **Cut** to move Preview to Program; `camerino scene … [--cut]` does the same from the CLI.
 - Inspector: source transform, crop, opacity, visibility, type-specific settings, portal picker for Monitor/Window, camera selector, media controls and browser Apply/Reload.
 - Mixer: per-channel VU, volume, Mute, Mon (monitor), Filters, and remove; master VU/volume/mute. `Add Channel` lists system audio monitors, microphones and Browser audio.

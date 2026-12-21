@@ -2,7 +2,7 @@ use crate::audio::devices::{self, AudioDevice};
 use crate::audio::mixer::{BROWSER_MONITOR_SOURCE, BROWSER_SINK};
 use crate::config::{
     self, AudioChannelConfig, AudioChannelKind, FilterConfig, GlobalConfig, Profile, SceneConfig,
-    SourceConfig, SourceKind, WindowClose,
+    SourceConfig, SourceKind, SourcePlacement, WindowClose,
 };
 use crate::engine::media::probe_video_size;
 use crate::engine::{Engine, EngineEvent};
@@ -108,18 +108,13 @@ impl App {
                 }
                 EngineEvent::SourceToken { source_id, token } => {
                     let mut changed = false;
-                    for scene in &mut self.profile.scenes {
-                        for src in &mut scene.sources {
-                            if src.id != source_id {
-                                continue;
-                            }
-                            if let SourceKind::Monitor { restore_token }
-                            | SourceKind::Window { restore_token } = &mut src.kind
-                            {
-                                if *restore_token != token {
-                                    *restore_token = token.clone();
-                                    changed = true;
-                                }
+                    if let Some(src) = self.profile.source_mut(&source_id) {
+                        if let SourceKind::Monitor { restore_token }
+                        | SourceKind::Window { restore_token } = &mut src.kind
+                        {
+                            if *restore_token != token {
+                                *restore_token = token.clone();
+                                changed = true;
                             }
                         }
                     }
@@ -277,6 +272,7 @@ impl App {
             return Err("Scene not found".to_string());
         }
         self.profile.scenes.retain(|s| s.id != id);
+        self.profile.prune_orphan_sources();
         if self.engine.preview_scene_id == id {
             if let Some(first) = self.profile.scenes.first() {
                 self.engine.preview_scene_id = first.id.clone();
@@ -291,33 +287,42 @@ impl App {
         Ok(())
     }
 
+    pub fn editor_scene_id(&self) -> String {
+        if self.profile.studio_mode {
+            self.engine.preview_scene_id.clone()
+        } else {
+            self.engine.program_scene_id.clone()
+        }
+    }
+
+    fn resolve_editor_scene(&self) -> Result<String, String> {
+        let scene_id = self.editor_scene_id();
+        if self.profile.scene(&scene_id).is_some() {
+            Ok(scene_id)
+        } else if let Some(first) = self.profile.scenes.first() {
+            Ok(first.id.clone())
+        } else {
+            Err("No scene available".to_string())
+        }
+    }
+
     pub fn add_source_to_preview_scene(
         &mut self,
         kind: SourceKind,
         name: &str,
     ) -> Result<String, String> {
-        let scene_id = if self.profile.studio_mode {
-            self.engine.preview_scene_id.clone()
-        } else {
-            self.engine.program_scene_id.clone()
-        };
-        let scene_id = if self.profile.scene(&scene_id).is_some() {
-            scene_id
-        } else if let Some(first) = self.profile.scenes.first() {
-            first.id.clone()
-        } else {
-            return Err("No scene available".to_string());
-        };
+        let scene_id = self.resolve_editor_scene()?;
         let id = next_id("src");
-        let cfg = SourceConfig::new(
+        let source = SourceConfig::new(id.clone(), name.to_string(), kind.clone());
+        let placement = SourcePlacement::new(
             id.clone(),
-            name.to_string(),
-            kind.clone(),
+            &kind,
             self.profile.canvas.width,
             self.profile.canvas.height,
         );
+        self.profile.sources.push(source);
         if let Some(scene) = self.profile.scene_mut(&scene_id) {
-            scene.sources.push(cfg);
+            scene.placements.push(placement);
         }
         match &kind {
             SourceKind::Media { .. } => {
@@ -338,8 +343,31 @@ impl App {
         Ok(id)
     }
 
+    pub fn add_existing_source_to_preview_scene(&mut self, source_id: &str) -> Result<(), String> {
+        let scene_id = self.resolve_editor_scene()?;
+        let Some(source) = self.profile.source(source_id).cloned() else {
+            return Err("Source not found".to_string());
+        };
+        if self.profile.scene_has_source(&scene_id, source_id) {
+            return Err("Source is already in this scene".to_string());
+        }
+        let placement = SourcePlacement::new(
+            source.id,
+            &source.kind,
+            self.profile.canvas.width,
+            self.profile.canvas.height,
+        );
+        if let Some(scene) = self.profile.scene_mut(&scene_id) {
+            scene.placements.push(placement);
+        }
+        self.selected_source_id = Some(source_id.to_string());
+        self.commit_profile();
+        Ok(())
+    }
+
     pub fn remove_source(&mut self, source_id: &str) {
-        self.profile.remove_source(source_id);
+        let scene_id = self.editor_scene_id();
+        self.profile.remove_placement(&scene_id, source_id);
         if self.selected_source_id.as_deref() == Some(source_id) {
             self.selected_source_id = None;
         }

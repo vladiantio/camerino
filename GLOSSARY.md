@@ -11,11 +11,15 @@ The recording and streaming application described in this repository.
 The global composition area, with configurable resolution and frame rate, shared by all scenes. Each output may scale it to its own resolution.
 
 **Scene**:
-An ordered set of sources with their transforms that is composed as a unit and can appear in Preview or Program.
+An ordered set of Source Placements that is composed as a unit and can appear in Preview or Program.
 
 **Source**:
-A visual element inside a scene. Types: Monitor, Window, Camera, Image, Text, Solid Color, Media, Browser.
+A reusable visual element defined in a Profile, shared by every Source Placement that references it. Types: Monitor, Window, Camera, Image, Text, Solid Color, Media, Browser.
 _Avoid_: Input, audio source (for visual elements)
+
+**Source Placement**:
+The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility and layer order.
+_Avoid_: Scene item, source instance, clone
 
 **Monitor**:
 A source that captures a whole display output.

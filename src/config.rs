@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -86,12 +87,11 @@ impl Default for CanvasConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SceneConfig {
     pub id: String,
     pub name: String,
-    #[serde(default)]
-    pub sources: Vec<SourceConfig>,
+    pub placements: Vec<SourcePlacement>,
 }
 
 impl SceneConfig {
@@ -99,7 +99,7 @@ impl SceneConfig {
         Self {
             id: id.into(),
             name: name.into(),
-            sources: Vec::new(),
+            placements: Vec::new(),
         }
     }
 }
@@ -191,6 +191,23 @@ fn default_opacity() -> f32 {
 pub struct SourceConfig {
     pub id: String,
     pub name: String,
+    #[serde(flatten)]
+    pub kind: SourceKind,
+}
+
+impl SourceConfig {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, kind: SourceKind) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SourcePlacement {
+    pub source_id: String,
     #[serde(default = "default_true")]
     pub visible: bool,
     #[serde(default)]
@@ -211,13 +228,16 @@ pub struct SourceConfig {
     pub crop_bottom: f32,
     #[serde(default = "default_opacity")]
     pub opacity: f32,
-    #[serde(flatten)]
-    pub kind: SourceKind,
 }
 
-impl SourceConfig {
-    pub fn new(id: String, name: String, kind: SourceKind, canvas_w: u32, canvas_h: u32) -> Self {
-        let (w, h) = match &kind {
+impl SourcePlacement {
+    pub fn new(
+        source_id: impl Into<String>,
+        kind: &SourceKind,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> Self {
+        let (w, h) = match kind {
             SourceKind::Monitor { .. } | SourceKind::Window { .. } | SourceKind::Camera { .. } => {
                 (canvas_w as f32, canvas_h as f32)
             }
@@ -232,8 +252,7 @@ impl SourceConfig {
             } => (*base_width as f32, *base_height as f32),
         };
         Self {
-            id,
-            name,
+            source_id: source_id.into(),
             visible: true,
             x: ((canvas_w as f32 - w) / 2.0).max(0.0),
             y: ((canvas_h as f32 - h) / 2.0).max(0.0),
@@ -244,7 +263,6 @@ impl SourceConfig {
             crop_right: 0.0,
             crop_bottom: 0.0,
             opacity: 1.0,
-            kind,
         }
     }
 }
@@ -528,7 +546,10 @@ impl Default for StreamConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(from = "ProfileDe")]
 pub struct Profile {
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
     #[serde(default)]
     pub canvas: CanvasConfig,
     #[serde(default = "default_true")]
@@ -556,6 +577,7 @@ fn default_scenes() -> Vec<SceneConfig> {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            sources: Vec::new(),
             canvas: CanvasConfig::default(),
             studio_mode: true,
             scenes: default_scenes(),
@@ -569,6 +591,137 @@ impl Default for Profile {
     }
 }
 
+#[derive(Deserialize)]
+struct ProfileDe {
+    #[serde(default)]
+    canvas: CanvasConfig,
+    #[serde(default = "default_true")]
+    studio_mode: bool,
+    #[serde(default)]
+    sources: Vec<SourceConfig>,
+    #[serde(default = "default_scene_de_list")]
+    scenes: Vec<SceneDe>,
+    #[serde(default)]
+    audio_channels: Vec<AudioChannelConfig>,
+    #[serde(default = "default_volume")]
+    master_volume: f32,
+    #[serde(default)]
+    master_muted: bool,
+    #[serde(default)]
+    transitions: TransitionsConfig,
+    #[serde(default)]
+    recording: RecordingConfig,
+    #[serde(default)]
+    stream: StreamConfig,
+}
+
+#[derive(Deserialize)]
+struct SceneDe {
+    id: String,
+    name: String,
+    #[serde(default)]
+    placements: Vec<SourcePlacement>,
+    #[serde(default)]
+    sources: Vec<LegacySourceConfig>,
+}
+
+#[derive(Deserialize)]
+struct LegacySourceConfig {
+    id: String,
+    name: String,
+    #[serde(default = "default_true")]
+    visible: bool,
+    #[serde(default)]
+    x: f32,
+    #[serde(default)]
+    y: f32,
+    #[serde(default)]
+    w: f32,
+    #[serde(default)]
+    h: f32,
+    #[serde(default)]
+    crop_left: f32,
+    #[serde(default)]
+    crop_top: f32,
+    #[serde(default)]
+    crop_right: f32,
+    #[serde(default)]
+    crop_bottom: f32,
+    #[serde(default = "default_opacity")]
+    opacity: f32,
+    #[serde(flatten)]
+    kind: SourceKind,
+}
+
+fn default_scene_de_list() -> Vec<SceneDe> {
+    vec![SceneDe {
+        id: "scene-1".to_string(),
+        name: "Scene 1".to_string(),
+        placements: Vec::new(),
+        sources: Vec::new(),
+    }]
+}
+
+impl From<ProfileDe> for Profile {
+    fn from(de: ProfileDe) -> Self {
+        let mut sources: Vec<SourceConfig> = Vec::new();
+        let mut known_sources: HashSet<String> = HashSet::new();
+        for src in de.sources {
+            if known_sources.insert(src.id.clone()) {
+                sources.push(src);
+            }
+        }
+        let mut scenes = Vec::with_capacity(de.scenes.len());
+        for scene in de.scenes {
+            let mut placements = scene.placements;
+            // Legacy profiles stored each source inline in its scene. Promote the
+            // first definition of each source id to the profile and keep a placement.
+            for legacy in scene.sources {
+                let source_id = legacy.id;
+                if known_sources.insert(source_id.clone()) {
+                    sources.push(SourceConfig::new(
+                        source_id.clone(),
+                        legacy.name,
+                        legacy.kind,
+                    ));
+                }
+                placements.push(SourcePlacement {
+                    source_id,
+                    visible: legacy.visible,
+                    x: legacy.x,
+                    y: legacy.y,
+                    w: legacy.w,
+                    h: legacy.h,
+                    crop_left: legacy.crop_left,
+                    crop_top: legacy.crop_top,
+                    crop_right: legacy.crop_right,
+                    crop_bottom: legacy.crop_bottom,
+                    opacity: legacy.opacity,
+                });
+            }
+            scenes.push(SceneConfig {
+                id: scene.id,
+                name: scene.name,
+                placements,
+            });
+        }
+        let mut profile = Self {
+            sources,
+            canvas: de.canvas,
+            studio_mode: de.studio_mode,
+            scenes,
+            audio_channels: de.audio_channels,
+            master_volume: de.master_volume,
+            master_muted: de.master_muted,
+            transitions: de.transitions,
+            recording: de.recording,
+            stream: de.stream,
+        };
+        profile.normalize();
+        profile
+    }
+}
+
 impl Profile {
     pub fn scene(&self, id: &str) -> Option<&SceneConfig> {
         self.scenes.iter().find(|s| s.id == id)
@@ -579,25 +732,77 @@ impl Profile {
     }
 
     pub fn source(&self, id: &str) -> Option<&SourceConfig> {
-        self.scenes
-            .iter()
-            .flat_map(|s| s.sources.iter())
-            .find(|s| s.id == id)
+        self.sources.iter().find(|s| s.id == id)
     }
 
-    pub fn remove_source(&mut self, id: &str) -> Option<SourceConfig> {
-        for scene in &mut self.scenes {
-            if let Some(pos) = scene.sources.iter().position(|s| s.id == id) {
-                let src = scene.sources.remove(pos);
-                // Drop audio channels tied to a removed Media source.
-                if matches!(src.kind, SourceKind::Media { .. }) {
-                    self.audio_channels
-                        .retain(|c| c.source_id.as_deref() != Some(id));
-                }
-                return Some(src);
-            }
+    pub fn source_mut(&mut self, id: &str) -> Option<&mut SourceConfig> {
+        self.sources.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn source_scene_count(&self, source_id: &str) -> usize {
+        self.scenes
+            .iter()
+            .filter(|scene| scene.placements.iter().any(|p| p.source_id == source_id))
+            .count()
+    }
+
+    pub fn scene_has_source(&self, scene_id: &str, source_id: &str) -> bool {
+        self.scene(scene_id)
+            .map(|scene| scene.placements.iter().any(|p| p.source_id == source_id))
+            .unwrap_or(false)
+    }
+
+    /// Removes a Source Placement from one scene. When it was the last
+    /// placement of that Source, deletes the Source and its audio channels.
+    /// Returns true when the Source itself was deleted.
+    pub fn remove_placement(&mut self, scene_id: &str, source_id: &str) -> bool {
+        if let Some(scene) = self.scene_mut(scene_id) {
+            scene.placements.retain(|p| p.source_id != source_id);
         }
-        None
+        let still_used = self
+            .scenes
+            .iter()
+            .any(|scene| scene.placements.iter().any(|p| p.source_id == source_id));
+        if still_used || self.source(source_id).is_none() {
+            return false;
+        }
+        self.sources.retain(|s| s.id != source_id);
+        self.audio_channels
+            .retain(|c| c.source_id.as_deref() != Some(source_id));
+        true
+    }
+
+    /// Drops Sources without any placement, along with their audio channels.
+    pub fn prune_orphan_sources(&mut self) {
+        let used: HashSet<String> = self
+            .scenes
+            .iter()
+            .flat_map(|scene| scene.placements.iter().map(|p| p.source_id.clone()))
+            .collect();
+        self.sources.retain(|s| used.contains(&s.id));
+        let remaining: HashSet<String> = self.sources.iter().map(|s| s.id.clone()).collect();
+        self.audio_channels.retain(|c| {
+            c.source_id
+                .as_ref()
+                .map(|id| remaining.contains(id))
+                .unwrap_or(true)
+        });
+    }
+
+    /// Enforces uniqueness invariants on a loaded profile: unique source ids,
+    /// at most one placement per Source and Scene, no orphan Sources, and no
+    /// audio channels referencing missing Sources.
+    pub fn normalize(&mut self) {
+        let mut seen_sources = HashSet::new();
+        self.sources.retain(|s| seen_sources.insert(s.id.clone()));
+        let source_ids: HashSet<String> = self.sources.iter().map(|s| s.id.clone()).collect();
+        for scene in &mut self.scenes {
+            let mut seen_in_scene = HashSet::new();
+            scene.placements.retain(|p| {
+                source_ids.contains(&p.source_id) && seen_in_scene.insert(p.source_id.clone())
+            });
+        }
+        self.prune_orphan_sources();
     }
 
     pub fn ensure_browser_channel(&mut self) {
@@ -891,32 +1096,34 @@ mod tests {
     #[test]
     fn sources_and_filters_roundtrip() {
         let mut profile = Profile::default();
-        let mut color = SourceConfig::new(
-            "src-1".into(),
-            "Background".into(),
-            SourceKind::SolidColor {
-                color: "#112233".into(),
-            },
-            1920,
-            1080,
-        );
-        color.opacity = 0.5;
-        profile.scenes[0].sources.push(color);
-        profile.scenes[0].sources.push(SourceConfig::new(
-            "src-2".into(),
-            "Browser".into(),
-            SourceKind::Browser {
-                url: "https://example.com".into(),
-                css: "body { background: transparent; }".into(),
-                js: "console.log('hi')".into(),
-                transparent: true,
-                muted: true,
-                base_width: 1280,
-                base_height: 720,
-            },
-            1920,
-            1080,
-        ));
+        let color_kind = SourceKind::SolidColor {
+            color: "#112233".into(),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Background", color_kind.clone()));
+        let mut color_placement = SourcePlacement::new("src-1", &color_kind, 1920, 1080);
+        color_placement.opacity = 0.5;
+        profile.scenes[0].placements.push(color_placement);
+        profile.scenes.push(SceneConfig::new("scene-2", "Scene 2"));
+        profile.scenes[1]
+            .placements
+            .push(SourcePlacement::new("src-1", &color_kind, 1920, 1080));
+        let browser_kind = SourceKind::Browser {
+            url: "https://example.com".into(),
+            css: "body { background: transparent; }".into(),
+            js: "console.log('hi')".into(),
+            transparent: true,
+            muted: true,
+            base_width: 1280,
+            base_height: 720,
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-2", "Browser", browser_kind.clone()));
+        profile.scenes[0]
+            .placements
+            .push(SourcePlacement::new("src-2", &browser_kind, 1920, 1080));
         profile.audio_channels.push(AudioChannelConfig::new(
             "mic".into(),
             "Microphone".into(),
@@ -934,8 +1141,183 @@ mod tests {
             .filters
             .push(FilterConfig::new_compressor());
         let text = toml::to_string_pretty(&profile).unwrap();
+        assert!(text.contains("[[sources]]"));
+        assert!(text.contains("[[scenes.placements]]"));
+        assert!(!text.contains("[[scenes.sources]]"));
         let parsed: Profile = toml::from_str(&text).unwrap();
         assert_eq!(profile, parsed);
+    }
+
+    #[test]
+    fn default_placement_matches_source_type() {
+        let text_kind = SourceKind::Text {
+            text: "Camerino".into(),
+            font_family: "Sans".into(),
+            font_size: 72.0,
+            color: "#ffffff".into(),
+            max_width: 0.0,
+        };
+        let placement = SourcePlacement::new("src-text", &text_kind, 1920, 1080);
+        assert_eq!((placement.w, placement.h), (640.0, 120.0));
+        assert_eq!((placement.x, placement.y), (640.0, 480.0));
+        assert!(placement.visible);
+        assert_eq!(placement.opacity, 1.0);
+        assert_eq!(placement.crop_left, 0.0);
+    }
+
+    #[test]
+    fn legacy_inline_sources_migrate_to_profile_sources_and_placements() {
+        let legacy = r##"
+canvas = { width = 1280, height = 720, fps = 30 }
+studio_mode = true
+
+[[scenes]]
+id = "scene-1"
+name = "Scene 1"
+
+[[scenes.sources]]
+id = "src-1"
+name = "Backdrop"
+visible = true
+x = 10.0
+y = 20.0
+w = 1280.0
+h = 720.0
+opacity = 0.5
+type = "solid_color"
+color = "#112233"
+
+[[scenes]]
+id = "scene-2"
+name = "Scene 2"
+
+[[scenes.sources]]
+id = "src-1"
+name = "Duplicate definition"
+x = 100.0
+y = 50.0
+w = 640.0
+h = 360.0
+type = "solid_color"
+color = "#445566"
+
+[[scenes.sources]]
+id = "src-2"
+name = "Clip"
+x = 0.0
+y = 0.0
+w = 960.0
+h = 540.0
+type = "media"
+path = "/tmp/clip.mp4"
+
+[[audio_channels]]
+id = "audio-1"
+name = "Clip"
+type = "media"
+source_id = "src-2"
+"##;
+        let parsed: Profile = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.sources.len(), 2);
+        let backdrop = parsed.source("src-1").unwrap();
+        assert_eq!(backdrop.name, "Backdrop");
+        assert_eq!(
+            backdrop.kind,
+            SourceKind::SolidColor {
+                color: "#112233".into()
+            }
+        );
+        assert_eq!(parsed.scenes[0].placements.len(), 1);
+        assert_eq!(parsed.scenes[0].placements[0].x, 10.0);
+        assert_eq!(parsed.scenes[0].placements[0].opacity, 0.5);
+        assert_eq!(parsed.scenes[1].placements.len(), 2);
+        assert_eq!(parsed.scenes[1].placements[0].source_id, "src-1");
+        assert_eq!(parsed.scenes[1].placements[0].x, 100.0);
+        assert_eq!(parsed.scenes[1].placements[0].w, 640.0);
+        assert_eq!(parsed.scenes[1].placements[1].source_id, "src-2");
+        assert_eq!(parsed.source_scene_count("src-2"), 1);
+        assert_eq!(parsed.audio_channels.len(), 1);
+
+        let migrated = toml::to_string_pretty(&parsed).unwrap();
+        assert!(migrated.contains("[[sources]]"));
+        assert!(migrated.contains("[[scenes.placements]]"));
+        assert!(!migrated.contains("[[scenes.sources]]"));
+        let reparsed: Profile = toml::from_str(&migrated).unwrap();
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn removing_placement_keeps_shared_source_until_last_scene() {
+        let mut profile = Profile::default();
+        profile.scenes.push(SceneConfig::new("scene-2", "Scene 2"));
+        let media_kind = SourceKind::Media {
+            path: "/tmp/clip.mp4".into(),
+            loop_playback: true,
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-media", "Clip", media_kind.clone()));
+        profile.audio_channels.push(AudioChannelConfig::new(
+            "audio-1".into(),
+            "Clip".to_string(),
+            AudioChannelKind::Media,
+            None,
+            Some("src-media".to_string()),
+        ));
+        profile.scenes[0].placements.push(SourcePlacement::new(
+            "src-media",
+            &media_kind,
+            1920,
+            1080,
+        ));
+        profile.scenes[1].placements.push(SourcePlacement::new(
+            "src-media",
+            &media_kind,
+            1920,
+            1080,
+        ));
+        assert_eq!(profile.source_scene_count("src-media"), 2);
+
+        assert!(!profile.remove_placement("scene-1", "src-media"));
+        assert!(profile.source("src-media").is_some());
+        assert!(profile.scene_has_source("scene-2", "src-media"));
+        assert_eq!(profile.source_scene_count("src-media"), 1);
+        assert_eq!(profile.audio_channels.len(), 1);
+
+        assert!(profile.remove_placement("scene-2", "src-media"));
+        assert!(profile.source("src-media").is_none());
+        assert!(profile.audio_channels.is_empty());
+    }
+
+    #[test]
+    fn prune_orphan_sources_drops_unused_source_and_channel() {
+        let mut profile = Profile::default();
+        profile.scenes.push(SceneConfig::new("scene-2", "Scene 2"));
+        let media_kind = SourceKind::Media {
+            path: "/tmp/clip.mp4".into(),
+            loop_playback: false,
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-media", "Clip", media_kind.clone()));
+        profile.audio_channels.push(AudioChannelConfig::new(
+            "audio-1".into(),
+            "Clip".to_string(),
+            AudioChannelKind::Media,
+            None,
+            Some("src-media".to_string()),
+        ));
+        profile.scenes[1].placements.push(SourcePlacement::new(
+            "src-media",
+            &media_kind,
+            1920,
+            1080,
+        ));
+
+        profile.scenes.retain(|scene| scene.id != "scene-2");
+        profile.prune_orphan_sources();
+        assert!(profile.source("src-media").is_none());
+        assert!(profile.audio_channels.is_empty());
     }
 
     #[test]
