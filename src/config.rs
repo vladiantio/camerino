@@ -209,6 +209,52 @@ impl SourceConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundsMode {
+    #[default]
+    Auto,
+    Stretch,
+    Fit,
+    Cover,
+    FillWidth,
+    FillHeight,
+    MaxOnly,
+}
+
+impl BoundsMode {
+    pub fn is_active(self) -> bool {
+        !matches!(self, BoundsMode::Auto)
+    }
+
+    /// Whether `Crop to Bounds` has any effect in this mode, matching OBS:
+    /// only Cover, Fill Width and Fill Height can overflow the bounds box.
+    pub fn can_crop_to_bounds(self) -> bool {
+        matches!(
+            self,
+            BoundsMode::Cover | BoundsMode::FillWidth | BoundsMode::FillHeight
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HorizontalAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerticalAlign {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SourcePlacement {
     pub source_id: String,
@@ -232,6 +278,18 @@ pub struct SourcePlacement {
     pub crop_bottom: f32,
     #[serde(default = "default_opacity")]
     pub opacity: f32,
+    #[serde(default)]
+    pub bounds_mode: BoundsMode,
+    #[serde(default)]
+    pub bounds_align_x: HorizontalAlign,
+    #[serde(default)]
+    pub bounds_align_y: VerticalAlign,
+    #[serde(default)]
+    pub bounds_w: f32,
+    #[serde(default)]
+    pub bounds_h: f32,
+    #[serde(default)]
+    pub crop_to_bounds: bool,
 }
 
 impl SourcePlacement {
@@ -267,6 +325,12 @@ impl SourcePlacement {
             crop_right: 0.0,
             crop_bottom: 0.0,
             opacity: 1.0,
+            bounds_mode: BoundsMode::Auto,
+            bounds_align_x: HorizontalAlign::Center,
+            bounds_align_y: VerticalAlign::Center,
+            bounds_w: 0.0,
+            bounds_h: 0.0,
+            crop_to_bounds: false,
         }
     }
 }
@@ -706,6 +770,12 @@ impl From<ProfileDe> for Profile {
                     crop_right: legacy.crop_right,
                     crop_bottom: legacy.crop_bottom,
                     opacity: legacy.opacity,
+                    bounds_mode: BoundsMode::Auto,
+                    bounds_align_x: HorizontalAlign::Center,
+                    bounds_align_y: VerticalAlign::Center,
+                    bounds_w: 0.0,
+                    bounds_h: 0.0,
+                    crop_to_bounds: false,
                 });
             }
             scenes.push(SceneConfig {
@@ -810,6 +880,24 @@ impl Profile {
             scene.placements.retain(|p| {
                 source_ids.contains(&p.source_id) && seen_in_scene.insert(p.source_id.clone())
             });
+            for placement in &mut scene.placements {
+                if placement.bounds_mode.is_active() {
+                    if !(placement.bounds_w.is_finite() && placement.bounds_w > 0.0) {
+                        placement.bounds_w = if placement.w.is_finite() && placement.w > 0.0 {
+                            placement.w
+                        } else {
+                            1.0
+                        };
+                    }
+                    if !(placement.bounds_h.is_finite() && placement.bounds_h > 0.0) {
+                        placement.bounds_h = if placement.h.is_finite() && placement.h > 0.0 {
+                            placement.h
+                        } else {
+                            1.0
+                        };
+                    }
+                }
+            }
         }
         self.prune_orphan_sources();
     }
@@ -1310,6 +1398,10 @@ mod tests {
         assert!(placement.visible);
         assert_eq!(placement.opacity, 1.0);
         assert_eq!(placement.crop_left, 0.0);
+        assert_eq!(placement.bounds_mode, BoundsMode::Auto);
+        assert_eq!(placement.bounds_align_x, HorizontalAlign::Center);
+        assert_eq!(placement.bounds_align_y, VerticalAlign::Center);
+        assert!(!placement.crop_to_bounds);
     }
 
     #[test]

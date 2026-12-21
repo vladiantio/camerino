@@ -1,0 +1,751 @@
+use crate::config::{BoundsMode, HorizontalAlign, SourceKind, SourcePlacement, VerticalAlign};
+
+/// Axis-aligned canvas rectangle in canvas pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Geometry of a Source Placement for one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacementGeometry {
+    /// Scaled image before `Crop to Bounds` clipping. For `Auto` this is the
+    /// direct `x/y/w/h` transform rectangle.
+    pub content: Rect,
+    /// Rectangle actually drawn: the content clipped to the bounds box when
+    /// `Crop to Bounds` applies. Equals `content` otherwise.
+    pub visible: Rect,
+    /// Source-pixel crop handed to the renderer: manual crop plus any bounds
+    /// clipping, so `visible` maps onto the remaining source region.
+    pub crop_left: f32,
+    pub crop_top: f32,
+    pub crop_right: f32,
+    pub crop_bottom: f32,
+}
+
+fn positive_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else if fallback.is_finite() && fallback > 0.0 {
+        fallback
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_crop(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Bounds box size, falling back to the direct transform size when a hand-edited
+/// profile enables Bounds without valid dimensions.
+pub fn effective_bounds_size(placement: &SourcePlacement) -> (f32, f32) {
+    (
+        positive_or(placement.bounds_w, placement.w),
+        positive_or(placement.bounds_h, placement.h),
+    )
+}
+
+/// Rectangle used for the canvas overlay, hit-testing and canvas resizing:
+/// the Bounds box when a bounds mode is active, the direct transform otherwise.
+pub fn placement_box(placement: &SourcePlacement) -> Rect {
+    if placement.bounds_mode == BoundsMode::Auto {
+        Rect {
+            x: placement.x,
+            y: placement.y,
+            w: placement.w,
+            h: placement.h,
+        }
+    } else {
+        let (w, h) = effective_bounds_size(placement);
+        Rect {
+            x: placement.x,
+            y: placement.y,
+            w,
+            h,
+        }
+    }
+}
+
+/// Intrinsic source size used by Bounds, after runtime lookup. Solid Color has
+/// no intrinsic size of its own, so its stored `Auto` width/height define the
+/// reference aspect.
+pub fn intrinsic_size(
+    kind: &SourceKind,
+    placement: &SourcePlacement,
+    runtime_dims: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    if matches!(kind, SourceKind::SolidColor { .. }) {
+        return Some((positive_or(placement.w, 1.0), positive_or(placement.h, 1.0)));
+    }
+    runtime_dims.filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+}
+
+fn horizontal_offset(align: HorizontalAlign, box_w: f32, content_w: f32) -> f32 {
+    match align {
+        HorizontalAlign::Left => 0.0,
+        HorizontalAlign::Center => (box_w - content_w) / 2.0,
+        HorizontalAlign::Right => box_w - content_w,
+    }
+}
+
+fn vertical_offset(align: VerticalAlign, box_h: f32, content_h: f32) -> f32 {
+    match align {
+        VerticalAlign::Top => 0.0,
+        VerticalAlign::Center => (box_h - content_h) / 2.0,
+        VerticalAlign::Bottom => box_h - content_h,
+    }
+}
+
+/// Computes the placement geometry for `placement`.
+///
+/// `Auto` needs no intrinsic size. Bounds modes need `intrinsic` to be the
+/// source dimensions in pixels before the manual crop.
+pub fn placement_geometry(
+    placement: &SourcePlacement,
+    intrinsic: Option<(f32, f32)>,
+) -> Option<PlacementGeometry> {
+    if placement.bounds_mode == BoundsMode::Auto {
+        let rect = Rect {
+            x: placement.x,
+            y: placement.y,
+            w: placement.w,
+            h: placement.h,
+        };
+        return Some(PlacementGeometry {
+            content: rect,
+            visible: rect,
+            crop_left: placement.crop_left,
+            crop_top: placement.crop_top,
+            crop_right: placement.crop_right,
+            crop_bottom: placement.crop_bottom,
+        });
+    }
+
+    let (src_w, src_h) = intrinsic?;
+    if !(src_w.is_finite() && src_h.is_finite() && src_w > 0.0 && src_h > 0.0) {
+        return None;
+    }
+
+    let manual_left = sanitize_crop(placement.crop_left);
+    let manual_top = sanitize_crop(placement.crop_top);
+    let manual_right = sanitize_crop(placement.crop_right);
+    let manual_bottom = sanitize_crop(placement.crop_bottom);
+    let src_crop_w = src_w - manual_left - manual_right;
+    let src_crop_h = src_h - manual_top - manual_bottom;
+    if src_crop_w <= 0.0 || src_crop_h <= 0.0 {
+        return None;
+    }
+
+    let (box_w, box_h) = effective_bounds_size(placement);
+    let mode = placement.bounds_mode;
+    let (content_w, content_h) = match mode {
+        BoundsMode::Stretch => (box_w, box_h),
+        BoundsMode::Fit => {
+            let scale = (box_w / src_crop_w).min(box_h / src_crop_h);
+            (src_crop_w * scale, src_crop_h * scale)
+        }
+        BoundsMode::Cover => {
+            let scale = (box_w / src_crop_w).max(box_h / src_crop_h);
+            (src_crop_w * scale, src_crop_h * scale)
+        }
+        BoundsMode::FillWidth => {
+            let scale = box_w / src_crop_w;
+            (box_w, src_crop_h * scale)
+        }
+        BoundsMode::FillHeight => {
+            let scale = box_h / src_crop_h;
+            (src_crop_w * scale, box_h)
+        }
+        BoundsMode::MaxOnly => {
+            let scale = (box_w / src_crop_w).min(box_h / src_crop_h).min(1.0);
+            (src_crop_w * scale, src_crop_h * scale)
+        }
+        BoundsMode::Auto => unreachable!("handled above"),
+    };
+
+    let (offset_x, offset_y) = if mode == BoundsMode::Stretch {
+        (0.0, 0.0)
+    } else {
+        (
+            horizontal_offset(placement.bounds_align_x, box_w, content_w),
+            vertical_offset(placement.bounds_align_y, box_h, content_h),
+        )
+    };
+    let content = Rect {
+        x: placement.x + offset_x,
+        y: placement.y + offset_y,
+        w: content_w,
+        h: content_h,
+    };
+
+    let mut crop_left = manual_left;
+    let mut crop_top = manual_top;
+    let mut crop_right = manual_right;
+    let mut crop_bottom = manual_bottom;
+    let mut visible = content;
+
+    if placement.crop_to_bounds && mode.can_crop_to_bounds() {
+        let x0 = content.x.max(placement.x);
+        let y0 = content.y.max(placement.y);
+        let x1 = (content.x + content.w).min(placement.x + box_w);
+        let y1 = (content.y + content.h).min(placement.y + box_h);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        if content.w > 0.0 {
+            let source_per_dest = src_crop_w / content.w;
+            crop_left += (x0 - content.x) * source_per_dest;
+            crop_right += ((content.x + content.w) - x1) * source_per_dest;
+        }
+        if content.h > 0.0 {
+            let source_per_dest = src_crop_h / content.h;
+            crop_top += (y0 - content.y) * source_per_dest;
+            crop_bottom += ((content.y + content.h) - y1) * source_per_dest;
+        }
+        visible = Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        };
+    }
+
+    Some(PlacementGeometry {
+        content,
+        visible,
+        crop_left: sanitize_crop(crop_left),
+        crop_top: sanitize_crop(crop_top),
+        crop_right: sanitize_crop(crop_right),
+        crop_bottom: sanitize_crop(crop_bottom),
+    })
+}
+
+/// Visible rendered size for the inspector, if it can be computed.
+pub fn rendered_size(
+    placement: &SourcePlacement,
+    kind: &SourceKind,
+    runtime_dims: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    let intrinsic = intrinsic_size(kind, placement, runtime_dims);
+    placement_geometry(placement, intrinsic).map(|g| (g.visible.w, g.visible.h))
+}
+
+/// Applies a mode change from the inspector.
+///
+/// Entering Bounds seeds its dimensions from the current direct transform size;
+/// leaving Bounds bakes the visible result (including effective bounds clipping)
+/// into the direct `x/y/w/h` transform and manual crop so nothing jumps. Moving
+/// between Bounds modes keeps the bounds box and alignment.
+pub fn set_bounds_mode(
+    placement: &mut SourcePlacement,
+    new_mode: BoundsMode,
+    kind: &SourceKind,
+    runtime_dims: Option<(f32, f32)>,
+) -> bool {
+    if placement.bounds_mode == new_mode {
+        return false;
+    }
+    if !placement.bounds_mode.is_active() {
+        placement.bounds_w = positive_or(placement.w, 1.0);
+        placement.bounds_h = positive_or(placement.h, 1.0);
+        placement.bounds_mode = new_mode;
+        return true;
+    }
+    if !new_mode.is_active() {
+        let intrinsic = intrinsic_size(kind, placement, runtime_dims);
+        match placement_geometry(placement, intrinsic) {
+            Some(geometry) => {
+                placement.x = geometry.visible.x;
+                placement.y = geometry.visible.y;
+                placement.w = positive_or(geometry.visible.w, 1.0);
+                placement.h = positive_or(geometry.visible.h, 1.0);
+                placement.crop_left = geometry.crop_left;
+                placement.crop_top = geometry.crop_top;
+                placement.crop_right = geometry.crop_right;
+                placement.crop_bottom = geometry.crop_bottom;
+            }
+            None => {
+                let (box_w, box_h) = effective_bounds_size(placement);
+                placement.w = box_w;
+                placement.h = box_h;
+            }
+        }
+        placement.bounds_mode = BoundsMode::Auto;
+        return true;
+    }
+    placement.bounds_mode = new_mode;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Profile;
+
+    fn approx(a: f32, b: f32) {
+        assert!(
+            (a - b).abs() <= 1e-2,
+            "expected {b}, got {a} (difference {})",
+            (a - b).abs()
+        );
+    }
+
+    fn placement() -> SourcePlacement {
+        let kind = SourceKind::Image {
+            path: String::new(),
+        };
+        let mut p = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        p.x = 100.0;
+        p.y = 50.0;
+        p.w = 800.0;
+        p.h = 600.0;
+        p
+    }
+
+    fn image_kind() -> SourceKind {
+        SourceKind::Image {
+            path: String::new(),
+        }
+    }
+
+    #[test]
+    fn auto_uses_direct_transform_and_manual_crop() {
+        let mut p = placement();
+        p.crop_left = 12.0;
+        p.crop_bottom = 4.0;
+        let g = placement_geometry(&p, None).unwrap();
+        assert_eq!(
+            g.visible,
+            Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 800.0,
+                h: 600.0
+            }
+        );
+        assert_eq!(g.content, g.visible);
+        assert_eq!((g.crop_left, g.crop_bottom), (12.0, 4.0));
+        assert_eq!(placement_box(&p), g.visible);
+    }
+
+    #[test]
+    fn entering_bounds_seeds_dimensions_from_direct_transform() {
+        let mut p = placement();
+        let kind = image_kind();
+        assert!(set_bounds_mode(
+            &mut p,
+            BoundsMode::Fit,
+            &kind,
+            Some((1920.0, 1080.0))
+        ));
+        assert_eq!(p.bounds_mode, BoundsMode::Fit);
+        approx(p.bounds_w, 800.0);
+        approx(p.bounds_h, 600.0);
+        assert_eq!(
+            placement_box(&p),
+            Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 800.0,
+                h: 600.0
+            }
+        );
+    }
+
+    #[test]
+    fn fit_preserves_aspect_and_centers_within_the_box() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Fit;
+        p.bounds_w = 1000.0;
+        p.bounds_h = 1000.0;
+        let g = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        approx(g.content.w, 1000.0);
+        approx(g.content.h, 562.5);
+        approx(g.content.x, 100.0);
+        approx(g.content.y, 50.0 + (1000.0 - 562.5) / 2.0);
+        assert_eq!(g.visible, g.content);
+    }
+
+    #[test]
+    fn fit_alignment_moves_content_inside_the_box() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Fit;
+        p.bounds_w = 1000.0;
+        p.bounds_h = 1000.0;
+        p.bounds_align_x = HorizontalAlign::Right;
+        p.bounds_align_y = VerticalAlign::Bottom;
+        let g = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        approx(g.content.w, 1000.0);
+        approx(g.content.h, 562.5);
+        assert_eq!(g.visible, g.content);
+        approx(g.content.x, 100.0);
+        approx(g.content.y, 50.0 + 1000.0 - 562.5);
+    }
+
+    #[test]
+    fn stretch_fills_the_box_ignoring_alignment_and_crop_to_bounds() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Stretch;
+        p.bounds_w = 1000.0;
+        p.bounds_h = 400.0;
+        p.bounds_align_x = HorizontalAlign::Right;
+        p.bounds_align_y = VerticalAlign::Bottom;
+        p.crop_to_bounds = true;
+        let g = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        assert_eq!(
+            g.visible,
+            Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 1000.0,
+                h: 400.0
+            }
+        );
+        assert_eq!(g.visible, g.content);
+        assert_eq!(
+            (g.crop_left, g.crop_top, g.crop_right, g.crop_bottom),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn cover_overflows_the_box_until_crop_to_bounds_is_enabled() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Cover;
+        p.bounds_w = 1000.0;
+        p.bounds_h = 1000.0;
+        let g = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        approx(g.content.w, 1000.0 * 1920.0 / 1080.0);
+        approx(g.content.h, 1000.0);
+        approx(g.content.x, 100.0 + (1000.0 - g.content.w) / 2.0);
+        approx(g.content.y, 50.0);
+        assert_eq!(g.visible, g.content);
+        assert_eq!((g.crop_left, g.crop_right), (0.0, 0.0));
+
+        p.crop_to_bounds = true;
+        let clipped = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        assert_eq!(
+            clipped.visible,
+            Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 1000.0,
+                h: 1000.0
+            }
+        );
+        approx(clipped.crop_left, 420.0);
+        approx(clipped.crop_right, 420.0);
+        approx(clipped.crop_top, 0.0);
+        approx(clipped.crop_bottom, 0.0);
+    }
+
+    #[test]
+    fn cover_crop_to_bounds_respects_alignment() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Cover;
+        p.bounds_w = 1000.0;
+        p.bounds_h = 1000.0;
+        p.crop_to_bounds = true;
+        p.bounds_align_x = HorizontalAlign::Left;
+        p.bounds_align_y = VerticalAlign::Top;
+        let g = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        assert_eq!(g.content.x, 100.0);
+        assert_eq!(
+            g.visible,
+            Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 1000.0,
+                h: 1000.0
+            }
+        );
+        approx(g.crop_left, 0.0);
+        approx(g.crop_right, 840.0);
+
+        p.bounds_align_x = HorizontalAlign::Right;
+        let right = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        approx(right.crop_left, 840.0);
+        approx(right.crop_right, 0.0);
+    }
+
+    #[test]
+    fn fill_width_scales_by_box_width_and_aligns_vertically() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::FillWidth;
+        p.bounds_w = 1000.0;
+        p.bounds_h = 1000.0;
+        p.bounds_align_y = VerticalAlign::Bottom;
+        let g = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        approx(g.content.w, 1000.0);
+        approx(g.content.h, 562.5);
+        approx(g.content.x, 100.0);
+        approx(g.content.y, 50.0 + 1000.0 - 562.5);
+        assert_eq!(g.visible, g.content);
+
+        p.bounds_h = 400.0;
+        p.bounds_align_y = VerticalAlign::Top;
+        p.crop_to_bounds = true;
+        let clipped = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        assert_eq!(
+            clipped.visible,
+            Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 1000.0,
+                h: 400.0
+            }
+        );
+        approx(clipped.crop_top, 0.0);
+        approx(clipped.crop_bottom, 312.0);
+    }
+
+    #[test]
+    fn fill_height_scales_by_box_height_and_aligns_horizontally() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::FillHeight;
+        p.bounds_w = 1000.0;
+        p.bounds_h = 1000.0;
+        p.bounds_align_x = HorizontalAlign::Left;
+        p.crop_to_bounds = true;
+        let g = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        approx(g.content.w, 1000.0 * 1920.0 / 1080.0);
+        approx(g.content.h, 1000.0);
+        approx(g.content.x, 100.0);
+        assert_eq!(
+            g.visible,
+            Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 1000.0,
+                h: 1000.0
+            }
+        );
+        approx(g.crop_left, 0.0);
+        approx(g.crop_right, 840.0);
+    }
+
+    #[test]
+    fn max_only_caps_at_native_size_and_falls_back_to_fit() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::MaxOnly;
+        p.bounds_w = 1000.0;
+        p.bounds_h = 1000.0;
+        let small = placement_geometry(&p, Some((800.0, 600.0))).unwrap();
+        approx(small.content.w, 800.0);
+        approx(small.content.h, 600.0);
+        approx(small.content.x, 100.0 + 100.0);
+        approx(small.content.y, 50.0 + 200.0);
+
+        let large = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        approx(large.content.w, 1000.0);
+        approx(large.content.h, 562.5);
+        approx(large.content.x, 100.0);
+        approx(large.content.y, 50.0 + (1000.0 - 562.5) / 2.0);
+    }
+
+    #[test]
+    fn manual_crop_is_applied_before_bounds_calculation() {
+        let mut p = placement();
+        p.crop_left = 100.0;
+        p.crop_top = 90.0;
+        p.crop_right = 100.0;
+        p.crop_bottom = 90.0;
+        p.bounds_mode = BoundsMode::Fit;
+        p.bounds_w = 860.0;
+        p.bounds_h = 450.0;
+        let g = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        approx(g.content.w, 860.0);
+        approx(g.content.h, 450.0);
+        approx(g.visible.x, 100.0);
+        approx(g.visible.y, 50.0);
+        approx(g.crop_left, 100.0);
+        approx(g.crop_top, 90.0);
+        approx(g.crop_right, 100.0);
+        approx(g.crop_bottom, 90.0);
+    }
+
+    #[test]
+    fn solid_color_uses_stored_auto_size_as_reference_aspect() {
+        let kind = SourceKind::SolidColor {
+            color: "#000000".into(),
+        };
+        let mut p = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        p.bounds_mode = BoundsMode::Fit;
+        p.bounds_w = 960.0;
+        p.bounds_h = 540.0;
+        assert_eq!(
+            intrinsic_size(&kind, &p, Some((1.0, 1.0))),
+            Some((1920.0, 1080.0))
+        );
+        let g = placement_geometry(&p, intrinsic_size(&kind, &p, Some((1.0, 1.0)))).unwrap();
+        approx(g.visible.w, 960.0);
+        approx(g.visible.h, 540.0);
+
+        p.bounds_w = 800.0;
+        p.bounds_h = 800.0;
+        let g = placement_geometry(&p, intrinsic_size(&kind, &p, None)).unwrap();
+        approx(g.visible.w, 800.0);
+        approx(g.visible.h, 450.0);
+        approx(g.visible.y, (800.0 - 450.0) / 2.0);
+    }
+
+    #[test]
+    fn returning_to_auto_bakes_visible_rect_and_effective_crop() {
+        let kind = image_kind();
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Cover;
+        p.bounds_w = 500.0;
+        p.bounds_h = 500.0;
+        p.crop_to_bounds = true;
+        assert!(set_bounds_mode(
+            &mut p,
+            BoundsMode::Auto,
+            &kind,
+            Some((1920.0, 1080.0))
+        ));
+        assert_eq!(p.bounds_mode, BoundsMode::Auto);
+        approx(p.x, 100.0);
+        approx(p.y, 50.0);
+        approx(p.w, 500.0);
+        approx(p.h, 500.0);
+        approx(p.crop_left, 420.0);
+        approx(p.crop_right, 420.0);
+        approx(p.crop_top, 0.0);
+        approx(p.crop_bottom, 0.0);
+        let g = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        approx(g.visible.w, 500.0);
+        approx(g.visible.h, 500.0);
+    }
+
+    #[test]
+    fn returning_to_auto_from_centered_fit_preserves_position_and_size() {
+        let kind = image_kind();
+        let mut p = placement();
+        assert!(set_bounds_mode(
+            &mut p,
+            BoundsMode::Fit,
+            &kind,
+            Some((1920.0, 1080.0))
+        ));
+        let before = placement_geometry(&p, Some((1920.0, 1080.0)))
+            .unwrap()
+            .visible;
+        assert!(set_bounds_mode(
+            &mut p,
+            BoundsMode::Auto,
+            &kind,
+            Some((1920.0, 1080.0))
+        ));
+        approx(p.x, before.x);
+        approx(p.y, before.y);
+        approx(p.w, before.w);
+        approx(p.h, before.h);
+        // The baked direct transform draws at exactly the previous visible rect.
+        let after = placement_geometry(&p, Some((1920.0, 1080.0)))
+            .unwrap()
+            .visible;
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn switching_between_bounds_modes_keeps_box_and_alignment() {
+        let kind = image_kind();
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Fit;
+        p.bounds_w = 640.0;
+        p.bounds_h = 360.0;
+        p.bounds_align_x = HorizontalAlign::Right;
+        p.bounds_align_y = VerticalAlign::Bottom;
+        assert!(set_bounds_mode(
+            &mut p,
+            BoundsMode::Cover,
+            &kind,
+            Some((1920.0, 1080.0))
+        ));
+        assert_eq!(p.bounds_mode, BoundsMode::Cover);
+        approx(p.bounds_w, 640.0);
+        approx(p.bounds_h, 360.0);
+        assert_eq!(p.bounds_align_x, HorizontalAlign::Right);
+        assert_eq!(p.bounds_align_y, VerticalAlign::Bottom);
+    }
+
+    #[test]
+    fn bounds_fields_are_optional_in_existing_profiles() {
+        let legacy = r#"
+[[sources]]
+id = "src-1"
+name = "Image"
+type = "image"
+path = ""
+
+[[scenes]]
+id = "scene-1"
+name = "Scene 1"
+
+[[scenes.placements]]
+source_id = "src-1"
+x = 10.0
+y = 20.0
+w = 300.0
+h = 200.0
+"#;
+        let mut profile: Profile = toml::from_str(legacy).unwrap();
+        let p = &profile.scenes[0].placements[0];
+        assert_eq!(p.bounds_mode, BoundsMode::Auto);
+        assert_eq!(p.bounds_align_x, HorizontalAlign::Center);
+        assert_eq!(p.bounds_align_y, VerticalAlign::Center);
+        assert!(!p.crop_to_bounds);
+        assert_eq!((p.x, p.y, p.w, p.h), (10.0, 20.0, 300.0, 200.0));
+        profile.normalize();
+        assert_eq!(
+            profile.scenes[0].placements[0].bounds_mode,
+            BoundsMode::Auto
+        );
+    }
+
+    #[test]
+    fn bounds_fields_roundtrip_and_normalize_invalid_sizes() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::FillHeight;
+        p.bounds_align_x = HorizontalAlign::Right;
+        p.bounds_align_y = VerticalAlign::Top;
+        p.bounds_w = 640.0;
+        p.bounds_h = 360.0;
+        p.crop_to_bounds = true;
+        let mut profile = Profile::default();
+        profile.sources.push(crate::config::SourceConfig::new(
+            "src-1",
+            "Image",
+            image_kind(),
+        ));
+        profile.scenes[0].placements.push(p.clone());
+        let text = toml::to_string_pretty(&profile).unwrap();
+        let parsed: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, profile);
+        assert_eq!(parsed.scenes[0].placements[0], p);
+
+        let hand_edited = text.replace("bounds_w = 640.0", "bounds_w = 0.0");
+        let normalized: Profile = toml::from_str(&hand_edited).unwrap();
+        approx(normalized.scenes[0].placements[0].bounds_w, p.w);
+        assert!(normalized.scenes[0].placements[0].bounds_h > 0.0);
+    }
+
+    #[test]
+    fn invalid_crop_yields_no_bounds_geometry() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Fit;
+        p.bounds_w = 400.0;
+        p.bounds_h = 400.0;
+        p.crop_left = 1000.0;
+        p.crop_right = 1000.0;
+        assert!(placement_geometry(&p, Some((1920.0, 1080.0))).is_none());
+    }
+}

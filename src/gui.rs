@@ -1,6 +1,8 @@
 use crate::app::{outputs_active, App};
+use crate::bounds;
 use crate::config::{
-    self, AudioChannelKind, FilterConfig, GlobalConfig, SourceKind, SourcePlacement, WindowClose,
+    self, AudioChannelKind, BoundsMode, FilterConfig, GlobalConfig, HorizontalAlign, SourceKind,
+    SourcePlacement, VerticalAlign, WindowClose,
 };
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use crate::secrets;
@@ -104,6 +106,58 @@ const TRANSITION_IDS: [&str; 8] = [
     "random",
     "stinger",
 ];
+const BOUNDS_MODE_NAMES: [&str; 7] = [
+    "Auto",
+    "Stretch",
+    "Fit",
+    "Cover",
+    "Fill Width",
+    "Fill Height",
+    "Maximum size only",
+];
+const BOUNDS_MODES: [BoundsMode; 7] = [
+    BoundsMode::Auto,
+    BoundsMode::Stretch,
+    BoundsMode::Fit,
+    BoundsMode::Cover,
+    BoundsMode::FillWidth,
+    BoundsMode::FillHeight,
+    BoundsMode::MaxOnly,
+];
+const BOUNDS_ALIGN_GLYPHS: [[&str; 3]; 3] = [["↖", "↑", "↗"], ["←", "•", "→"], ["↙", "↓", "↘"]];
+const BOUNDS_ALIGN_TIPS: [[&str; 3]; 3] = [
+    ["Top left", "Top center", "Top right"],
+    ["Center left", "Center", "Center right"],
+    ["Bottom left", "Bottom center", "Bottom right"],
+];
+
+fn bounds_align_indices(x: HorizontalAlign, y: VerticalAlign) -> (usize, usize) {
+    let col = match x {
+        HorizontalAlign::Left => 0,
+        HorizontalAlign::Center => 1,
+        HorizontalAlign::Right => 2,
+    };
+    let row = match y {
+        VerticalAlign::Top => 0,
+        VerticalAlign::Center => 1,
+        VerticalAlign::Bottom => 2,
+    };
+    (row, col)
+}
+
+fn bounds_align_from_indices(row: usize, col: usize) -> (HorizontalAlign, VerticalAlign) {
+    let x = match col {
+        0 => HorizontalAlign::Left,
+        1 => HorizontalAlign::Center,
+        _ => HorizontalAlign::Right,
+    };
+    let y = match row {
+        0 => VerticalAlign::Top,
+        1 => VerticalAlign::Center,
+        _ => VerticalAlign::Bottom,
+    };
+    (x, y)
+}
 
 fn toast(overlay: &adw::ToastOverlay, msg: &str) {
     overlay.add_toast(adw::Toast::new(msg));
@@ -482,6 +536,35 @@ fn spin_new(min: f64, max: f64, step: f64, digits: u32) -> gtk4::SpinButton {
     s
 }
 
+fn refresh_rendered_size_spins(
+    app_rc: &Rc<RefCell<App>>,
+    source_id: &str,
+    kind: &SourceKind,
+    w_spin: &gtk4::SpinButton,
+    h_spin: &gtk4::SpinButton,
+) {
+    let size = {
+        let app = app_rc.borrow();
+        let scene_id = app.editor_scene_id();
+        let Some(placement) = app
+            .profile
+            .scene(&scene_id)
+            .and_then(|scene| scene.placements.iter().find(|p| p.source_id == source_id))
+        else {
+            return;
+        };
+        if !placement.bounds_mode.is_active() {
+            return;
+        }
+        let runtime = app.engine.source_dimensions(source_id);
+        bounds::rendered_size(placement, kind, runtime)
+    };
+    if let Some((w, h)) = size {
+        w_spin.set_value(w as f64);
+        h_spin.set_value(h as f64);
+    }
+}
+
 fn update_placement(app: &mut App, source_id: &str, f: impl FnOnce(&mut SourcePlacement)) -> bool {
     let scene_id = app.editor_scene_id();
     let mut changed = false;
@@ -549,6 +632,13 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         return;
     };
     let id = src.id.clone();
+    let rendered_dims = if placement.bounds_mode.is_active() {
+        let app = app_rc.borrow();
+        let runtime = app.engine.source_dimensions(&src.id);
+        bounds::rendered_size(&placement, &src.kind, runtime)
+    } else {
+        None
+    };
     let title = gtk4::Label::new(Some(&src.name));
     title.add_css_class("heading");
     title.set_xalign(0.0);
@@ -627,6 +717,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     geo_title.set_xalign(0.0);
     geo_title.add_css_class("dim-label");
     ui.inspector_box.append(&geo_title);
+    let bounds_active = placement.bounds_mode.is_active();
     let grid = helper_grid();
     let x_spin = spin_new(-10000.0, 20000.0, 1.0, 0);
     let y_spin = spin_new(-10000.0, 20000.0, 1.0, 0);
@@ -634,30 +725,217 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     let h_spin = spin_new(1.0, 20000.0, 1.0, 0);
     x_spin.set_value(placement.x as f64);
     y_spin.set_value(placement.y as f64);
-    w_spin.set_value(placement.w as f64);
-    h_spin.set_value(placement.h as f64);
-    for (row, label, spin, field) in [
-        (0, "X", &x_spin, 0),
-        (1, "Y", &y_spin, 1),
-        (2, "Width", &w_spin, 2),
-        (3, "Height", &h_spin, 3),
-    ] {
+    if bounds_active {
+        let (display_w, display_h) =
+            rendered_dims.unwrap_or_else(|| bounds::effective_bounds_size(&placement));
+        w_spin.set_value(display_w as f64);
+        h_spin.set_value(display_h as f64);
+        w_spin.set_sensitive(false);
+        h_spin.set_sensitive(false);
+        w_spin.set_tooltip_text(Some("Rendered size (edit Bounds width and height)"));
+        h_spin.set_tooltip_text(Some("Rendered size (edit Bounds width and height)"));
+    } else {
+        w_spin.set_value(placement.w as f64);
+        h_spin.set_value(placement.h as f64);
+    }
+    for (row, label, spin, field) in [(0, "X", &x_spin, 0), (1, "Y", &y_spin, 1)] {
         attach_row(&grid, row, label, spin);
         let app_rc = app_rc.clone();
         let id = id.clone();
         spin.connect_value_changed(move |s| {
             let v = s.value() as f32;
             let mut app = app_rc.borrow_mut();
-            update_placement(&mut app, &id, |p| match field {
-                0 => p.x = v,
-                1 => p.y = v,
-                2 => p.w = v.max(1.0),
-                _ => p.h = v.max(1.0),
+            update_placement(&mut app, &id, |p| {
+                if field == 0 {
+                    p.x = v;
+                } else {
+                    p.y = v;
+                }
             });
             app.apply_live();
         });
     }
+    for (row, label, spin, field) in [(2, "Width", &w_spin, 2), (3, "Height", &h_spin, 3)] {
+        attach_row(&grid, row, label, spin);
+        if !bounds_active {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            spin.connect_value_changed(move |s| {
+                let v = (s.value() as f32).max(1.0);
+                let mut app = app_rc.borrow_mut();
+                update_placement(&mut app, &id, |p| {
+                    if field == 2 {
+                        p.w = v;
+                    } else {
+                        p.h = v;
+                    }
+                });
+                app.apply_live();
+            });
+        }
+    }
     ui.inspector_box.append(&grid);
+
+    // Bounds
+    let bounds_title = gtk4::Label::new(Some("Bounds"));
+    bounds_title.set_xalign(0.0);
+    bounds_title.add_css_class("dim-label");
+    ui.inspector_box.append(&bounds_title);
+    let bounds_grid = helper_grid();
+    let mode_dropdown = gtk4::DropDown::from_strings(&BOUNDS_MODE_NAMES);
+    let mode_idx = BOUNDS_MODES
+        .iter()
+        .position(|mode| *mode == placement.bounds_mode)
+        .unwrap_or(0) as u32;
+    mode_dropdown.set_selected(mode_idx);
+    mode_dropdown.set_tooltip_text(Some("How the source is scaled relative to the bounds box"));
+    attach_row(&bounds_grid, 0, "Mode", &mode_dropdown);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        mode_dropdown.connect_selected_notify(move |dropdown| {
+            let Some(new_mode) = BOUNDS_MODES.get(dropdown.selected() as usize).copied() else {
+                return;
+            };
+            let mut app = app_rc.borrow_mut();
+            let scene_id = app.editor_scene_id();
+            let runtime = app.engine.source_dimensions(&id);
+            let kind = app.profile.source(&id).map(|source| source.kind.clone());
+            let mut changed = false;
+            if let Some(kind) = kind.as_ref() {
+                if let Some(scene) = app.profile.scene_mut(&scene_id) {
+                    if let Some(placement) = scene
+                        .placements
+                        .iter_mut()
+                        .find(|placement| placement.source_id == id)
+                    {
+                        changed = bounds::set_bounds_mode(placement, new_mode, kind, runtime);
+                    }
+                }
+            }
+            if changed {
+                app.apply_live();
+                app.profile_rev = app.profile_rev.wrapping_add(1);
+            }
+        });
+    }
+
+    let align_label = gtk4::Label::new(Some("Alignment"));
+    align_label.set_xalign(0.0);
+    align_label.set_valign(gtk4::Align::Start);
+    align_label.add_css_class("dim-label");
+    let align_grid = gtk4::Grid::new();
+    align_grid.set_row_spacing(4);
+    align_grid.set_column_spacing(4);
+    align_grid.set_halign(gtk4::Align::Start);
+    align_grid.set_sensitive(bounds_active);
+    let (active_row, active_col) =
+        bounds_align_indices(placement.bounds_align_x, placement.bounds_align_y);
+    let mut align_buttons: Vec<gtk4::ToggleButton> = Vec::with_capacity(9);
+    let mut group_leader: Option<gtk4::ToggleButton> = None;
+    for row in 0..3 {
+        for col in 0..3 {
+            let button = gtk4::ToggleButton::with_label(BOUNDS_ALIGN_GLYPHS[row][col]);
+            button.set_tooltip_text(Some(BOUNDS_ALIGN_TIPS[row][col]));
+            button.set_size_request(34, -1);
+            if let Some(leader) = group_leader.as_ref() {
+                button.set_group(Some(leader));
+            } else {
+                group_leader = Some(button.clone());
+            }
+            if row == active_row && col == active_col {
+                button.set_active(true);
+            }
+            align_grid.attach(&button, col as i32, row as i32, 1, 1);
+            align_buttons.push(button);
+        }
+    }
+    for (index, button) in align_buttons.iter().enumerate() {
+        let row = index / 3;
+        let col = index % 3;
+        let (align_x, align_y) = bounds_align_from_indices(row, col);
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        button.connect_toggled(move |button| {
+            if !button.is_active() {
+                return;
+            }
+            let mut app = app_rc.borrow_mut();
+            let changed = update_placement(&mut app, &id, |placement| {
+                placement.bounds_align_x = align_x;
+                placement.bounds_align_y = align_y;
+            });
+            if changed {
+                app.apply_live();
+            }
+        });
+    }
+    bounds_grid.attach(&align_label, 0, 1, 1, 1);
+    bounds_grid.attach(&align_grid, 1, 1, 1, 1);
+
+    let (seed_bw, seed_bh) = if bounds_active {
+        bounds::effective_bounds_size(&placement)
+    } else {
+        (placement.w, placement.h)
+    };
+    let bw_spin = spin_new(1.0, 20000.0, 1.0, 0);
+    let bh_spin = spin_new(1.0, 20000.0, 1.0, 0);
+    bw_spin.set_value(seed_bw as f64);
+    bh_spin.set_value(seed_bh as f64);
+    bw_spin.set_sensitive(bounds_active);
+    bh_spin.set_sensitive(bounds_active);
+    attach_row(&bounds_grid, 2, "Width", &bw_spin);
+    attach_row(&bounds_grid, 3, "Height", &bh_spin);
+    for (spin, is_width) in [(&bw_spin, true), (&bh_spin, false)] {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        let kind = src.kind.clone();
+        let w_spin_ref = w_spin.clone();
+        let h_spin_ref = h_spin.clone();
+        spin.connect_value_changed(move |spin| {
+            let v = (spin.value() as f32).max(1.0);
+            let mut app = app_rc.borrow_mut();
+            let changed = update_placement(&mut app, &id, |placement| {
+                if is_width {
+                    placement.bounds_w = v;
+                } else {
+                    placement.bounds_h = v;
+                }
+            });
+            if changed {
+                app.apply_live();
+                drop(app);
+                refresh_rendered_size_spins(&app_rc, &id, &kind, &w_spin_ref, &h_spin_ref);
+            }
+        });
+    }
+    let crop_bounds_check = gtk4::CheckButton::with_label("Crop to bounds");
+    crop_bounds_check.set_active(placement.crop_to_bounds);
+    crop_bounds_check.set_sensitive(placement.bounds_mode.can_crop_to_bounds());
+    crop_bounds_check.set_tooltip_text(Some(
+        "Clip overflow to the bounds box in Cover, Fill Width and Fill Height",
+    ));
+    bounds_grid.attach(&crop_bounds_check, 1, 4, 1, 1);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        let kind = src.kind.clone();
+        let w_spin_ref = w_spin.clone();
+        let h_spin_ref = h_spin.clone();
+        crop_bounds_check.connect_toggled(move |check| {
+            let active = check.is_active();
+            let mut app = app_rc.borrow_mut();
+            let changed = update_placement(&mut app, &id, |placement| {
+                placement.crop_to_bounds = active;
+            });
+            if changed {
+                app.apply_live();
+                drop(app);
+                refresh_rendered_size_spins(&app_rc, &id, &kind, &w_spin_ref, &h_spin_ref);
+            }
+        });
+    }
+    ui.inspector_box.append(&bounds_grid);
 
     // Crop grid
     let crop_title = gtk4::Label::new(Some("Crop (px)"));
@@ -682,16 +960,23 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         attach_row(&crop_grid, row, label, spin);
         let app_rc = app_rc.clone();
         let id = id.clone();
+        let kind = src.kind.clone();
+        let w_spin_ref = w_spin.clone();
+        let h_spin_ref = h_spin.clone();
         spin.connect_value_changed(move |s| {
             let v = s.value() as f32;
             let mut app = app_rc.borrow_mut();
-            update_placement(&mut app, &id, |p| match field {
+            let changed = update_placement(&mut app, &id, |p| match field {
                 0 => p.crop_left = v,
                 1 => p.crop_top = v,
                 2 => p.crop_right = v,
                 _ => p.crop_bottom = v,
             });
-            app.apply_live();
+            if changed {
+                app.apply_live();
+                drop(app);
+                refresh_rendered_size_spins(&app_rc, &id, &kind, &w_spin_ref, &h_spin_ref);
+            }
         });
     }
     ui.inspector_box.append(&crop_grid);
@@ -2900,10 +3185,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let scale = (aw / canvas_w).min(ah / canvas_h).max(1e-6);
             let off_x = (aw - canvas_w * scale) / 2.0;
             let off_y = (ah - canvas_h * scale) / 2.0;
-            let x = off_x + src.x as f64 * scale;
-            let y = off_y + src.y as f64 * scale;
-            let sw = src.w as f64 * scale;
-            let sh = src.h as f64 * scale;
+            let rect = bounds::placement_box(&src);
+            let x = off_x + rect.x as f64 * scale;
+            let y = off_y + rect.y as f64 * scale;
+            let sw = rect.w as f64 * scale;
+            let sh = rect.h as f64 * scale;
             cr.set_source_rgba(0.25, 0.65, 0.98, 0.95);
             cr.set_line_width(2.0);
             cr.rectangle(x, y, sw, sh);
@@ -2945,12 +3231,13 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                         if !p.visible {
                             continue;
                         }
-                        if cx >= p.x as f64
-                            && cx <= (p.x + p.w) as f64
-                            && cy >= p.y as f64
-                            && cy <= (p.y + p.h) as f64
+                        let rect = bounds::placement_box(p);
+                        if cx >= rect.x as f64
+                            && cx <= (rect.x + rect.w) as f64
+                            && cy >= rect.y as f64
+                            && cy <= (rect.y + rect.h) as f64
                         {
-                            hit = Some((p.source_id.clone(), p.x, p.y, p.w, p.h));
+                            hit = Some((p.source_id.clone(), rect.x, rect.y, rect.w, rect.h));
                             break;
                         }
                     }
@@ -3031,8 +3318,15 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     p.y = orig.1 + dy;
                 }
                 DragMode::Resize => {
-                    p.w = (orig.2 + dx).max(16.0);
-                    p.h = (orig.3 + dy).max(16.0);
+                    let new_w = (orig.2 + dx).max(16.0);
+                    let new_h = (orig.3 + dy).max(16.0);
+                    if p.bounds_mode.is_active() {
+                        p.bounds_w = new_w;
+                        p.bounds_h = new_h;
+                    } else {
+                        p.w = new_w;
+                        p.h = new_h;
+                    }
                 }
                 DragMode::None => {}
             });

@@ -18,8 +18,11 @@ A reusable visual element defined in a Profile, shared by every Source Placement
 _Avoid_: Input, audio source (for visual elements)
 
 **Source Placement**:
-The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility and layer order.
+The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility, bounds and layer order.
 _Avoid_: Scene item, source instance, clone
+
+**Bounds**:
+The optional bounding box of a Source Placement. Its mode controls how the Source is scaled relative to the box (Auto, Stretch, Fit, Cover, Fill Width, Fill Height, Maximum size only); its alignment positions the scaled content inside the box, and Crop to Bounds optionally clips overflow in Cover, Fill Width and Fill Height. Auto disables Bounds and uses the direct position and size instead.
 
 **Monitor**:
 A source that captures a whole display output.

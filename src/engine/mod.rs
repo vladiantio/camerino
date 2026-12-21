@@ -6,6 +6,7 @@ pub mod stinger;
 
 use crate::audio::filter::SAMPLE_RATE;
 use crate::audio::mixer::{AudioEngine, AudioRing};
+use crate::bounds;
 use crate::capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
 use crate::capture::pw::PwCapture;
 use crate::config::{
@@ -541,6 +542,27 @@ impl Engine {
 
     pub fn emit(&mut self, event: EngineEvent) {
         self.events.push(event);
+    }
+
+    /// Current intrinsic pixel dimensions of a source's texture, when available.
+    /// The GUI uses this to show the rendered size of bounded placements.
+    pub fn source_dimensions(&self, source_id: &str) -> Option<(f32, f32)> {
+        let rt = self.sources.get(source_id)?;
+        match &rt.texture {
+            SourceTexture::Texture { width, height, .. } if *width > 0 && *height > 0 => {
+                Some((*width as f32, *height as f32))
+            }
+            SourceTexture::Browser => rt.browser.as_ref().and_then(|browser| {
+                browser.shared.try_borrow().ok().and_then(|gpu| {
+                    if gpu.target.width > 0 && gpu.target.height > 0 {
+                        Some((gpu.target.width as f32, gpu.target.height as f32))
+                    } else {
+                        None
+                    }
+                })
+            }),
+            _ => None,
+        }
     }
 
     pub fn ensure_web_engine(&mut self) -> Result<(), String> {
@@ -2610,6 +2632,12 @@ impl Engine {
             let Some(rt) = self.sources.get(&placement.source_id) else {
                 continue;
             };
+            let kind = self
+                .profile
+                .source(&placement.source_id)
+                .map(|source| &source.kind);
+            let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
+            let opacity = placement.opacity.clamp(0.0, 1.0);
             match &rt.texture {
                 SourceTexture::None => {}
                 SourceTexture::Texture {
@@ -2618,21 +2646,39 @@ impl Engine {
                     height,
                     flags,
                 } => {
-                    if *texture != 0 {
+                    if *texture == 0 {
+                        continue;
+                    }
+                    let runtime_dims = Some((*width as f32, *height as f32));
+                    let intrinsic =
+                        kind.and_then(|k| bounds::intrinsic_size(k, placement, runtime_dims));
+                    let Some(geometry) = bounds::placement_geometry(placement, intrinsic) else {
+                        continue;
+                    };
+                    let visible = geometry.visible;
+                    if solid && placement.bounds_mode.is_active() {
+                        // Solid Color is a uniform 1x1 texture; bounds geometry uses
+                        // the stored Auto size as its reference aspect, while the draw
+                        // samples the full 1x1 texture into the computed rectangle.
+                        self.gl.draw_texture(
+                            target, *texture, 1.0, 1.0, visible.x, visible.y, visible.w, visible.h,
+                            0.0, 0.0, 0.0, 0.0, opacity, *flags, scale,
+                        );
+                    } else {
                         self.gl.draw_texture(
                             target,
                             *texture,
                             *width as f32,
                             *height as f32,
-                            placement.x,
-                            placement.y,
-                            placement.w,
-                            placement.h,
-                            placement.crop_left,
-                            placement.crop_top,
-                            placement.crop_right,
-                            placement.crop_bottom,
-                            placement.opacity.clamp(0.0, 1.0),
+                            visible.x,
+                            visible.y,
+                            visible.w,
+                            visible.h,
+                            geometry.crop_left,
+                            geometry.crop_top,
+                            geometry.crop_right,
+                            geometry.crop_bottom,
+                            opacity,
                             *flags,
                             scale,
                         );
@@ -2641,18 +2687,27 @@ impl Engine {
                 SourceTexture::Browser => {
                     if let Some(browser) = rt.browser.as_ref() {
                         if let Ok(gpu) = browser.shared.try_borrow() {
+                            let runtime_dims =
+                                Some((gpu.target.width as f32, gpu.target.height as f32));
+                            let intrinsic = kind
+                                .and_then(|k| bounds::intrinsic_size(k, placement, runtime_dims));
+                            let Some(geometry) = bounds::placement_geometry(placement, intrinsic)
+                            else {
+                                continue;
+                            };
+                            let visible = geometry.visible;
                             self.gl.draw_target_ex(
                                 target,
                                 &gpu.target,
-                                placement.x,
-                                placement.y,
-                                placement.w,
-                                placement.h,
-                                placement.crop_left,
-                                placement.crop_top,
-                                placement.crop_right,
-                                placement.crop_bottom,
-                                placement.opacity.clamp(0.0, 1.0),
+                                visible.x,
+                                visible.y,
+                                visible.w,
+                                visible.h,
+                                geometry.crop_left,
+                                geometry.crop_top,
+                                geometry.crop_right,
+                                geometry.crop_bottom,
+                                opacity,
                                 FLAG_FLIP | FLAG_PREMULT,
                                 scale,
                             );

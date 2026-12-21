@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod bounds;
 mod capture;
 mod config;
 mod engine;
