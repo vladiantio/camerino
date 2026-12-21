@@ -3499,11 +3499,14 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     if need_lists {
         // If editor scene changed and selected source is not part of it, clear selection.
         if editor_scene_id != ui.last_editor_scene {
-            if let Some(sel) = app_rc.borrow().selected_source_id.clone() {
-                if !editor_sources.contains(&sel) {
-                    let mut app = app_rc.borrow_mut();
-                    app.selected_source_id = None;
-                }
+            let clear_selection = {
+                let app = app_rc.borrow();
+                app.selected_source_id
+                    .as_ref()
+                    .is_some_and(|sel| !editor_sources.contains(sel))
+            };
+            if clear_selection {
+                app_rc.borrow_mut().selected_source_id = None;
             }
         }
         rebuild_lists(&ui, app_rc);
