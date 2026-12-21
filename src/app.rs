@@ -156,8 +156,28 @@ impl App {
         match action {
             "start" => {
                 let path = self.engine.start_recording()?;
-                let msg = format!("Recording started: {}", path.display());
-                notify("Recording started", &path.display().to_string());
+                let shared = self
+                    .engine
+                    .recording
+                    .as_ref()
+                    .map(|h| h.uses_stream_encoder())
+                    .unwrap_or(false);
+                let msg = if shared {
+                    format!(
+                        "Recording started (using stream encoder): {}",
+                        path.display()
+                    )
+                } else {
+                    format!("Recording started: {}", path.display())
+                };
+                if shared {
+                    notify(
+                        "Recording started",
+                        &format!("{} (using stream encoder)", path.display()),
+                    );
+                } else {
+                    notify("Recording started", &path.display().to_string());
+                }
                 Ok(msg)
             }
             "stop" => {
@@ -180,8 +200,14 @@ impl App {
                 Ok("Recording paused".to_string())
             }
             "resume" => {
-                self.engine.resume_recording()?;
-                Ok("Recording resumed".to_string())
+                let path = self.engine.resume_recording()?;
+                match path {
+                    Some(path) => {
+                        notify("Recording resumed", &path.display().to_string());
+                        Ok(format!("Recording resumed: {}", path.display()))
+                    }
+                    None => Ok("Recording resumed".to_string()),
+                }
             }
             other => Err(format!(
                 "Unknown recording action '{other}' (use start, stop, toggle, pause or resume)"
@@ -490,11 +516,8 @@ impl App {
             .as_ref()
             .map(|h| h.elapsed().as_millis() as u64)
             .unwrap_or(0);
-        let rec_file = self.engine.recording.as_ref().and_then(|h| match &h.kind {
-            crate::engine::output::OutputKind::Recording { path } => {
-                Some(path.display().to_string())
-            }
-            _ => None,
+        let rec_file = self.engine.recording.as_ref().map(|h| match &h.kind {
+            crate::engine::output::OutputKind::Recording { path } => path.display().to_string(),
         });
         let preview_name = self
             .profile

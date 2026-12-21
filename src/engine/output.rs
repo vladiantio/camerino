@@ -1,13 +1,14 @@
 use crate::config::{recording_directory, Profile, RecordingConfig};
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,6 @@ type VideoChannel = (SyncSender<Arc<Vec<u8>>>, Receiver<Arc<Vec<u8>>>);
 #[derive(Clone, Debug)]
 pub enum OutputKind {
     Recording { path: PathBuf },
-    Stream,
 }
 
 pub struct OutputHandle {
@@ -220,6 +220,14 @@ fn spawn_ffmpeg(
     Ok((child, stdin, write_ends, log_threads))
 }
 
+fn normalize_codec(codec: &str) -> &'static str {
+    match codec {
+        "hevc_nvenc" => "hevc_nvenc",
+        "libx264" => "libx264",
+        _ => "h264_nvenc",
+    }
+}
+
 fn append_video_codec_args(
     args: &mut Vec<String>,
     codec: &str,
@@ -230,11 +238,7 @@ fn append_video_codec_args(
     cq: u32,
 ) {
     let gop = fps.max(1) * keyframe_seconds.max(1);
-    let codec = match codec {
-        "hevc_nvenc" => "hevc_nvenc",
-        "libx264" => "libx264",
-        _ => "h264_nvenc",
-    };
+    let codec = normalize_codec(codec);
     if recording {
         match codec {
             "hevc_nvenc" => {
@@ -338,6 +342,8 @@ fn append_video_codec_args(
                         "libx264",
                         "-preset",
                         "veryfast",
+                        "-tune",
+                        "zerolatency",
                         "-b:v",
                         &bitrate,
                         "-maxrate",
@@ -412,6 +418,866 @@ fn resolve_fps(configured: u32, canvas_fps: u32) -> u32 {
     } else {
         configured
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoSpec {
+    pub in_w: u32,
+    pub in_h: u32,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub fps: u32,
+    pub codec: String,
+    pub bitrate_kbps: u32,
+    pub keyframe_seconds: u32,
+}
+
+impl VideoSpec {
+    pub fn for_stream(profile: &Profile) -> Self {
+        let stream = &profile.stream;
+        let canvas = &profile.canvas;
+        let in_w = canvas.width.max(2);
+        let in_h = canvas.height.max(2);
+        Self {
+            in_w,
+            in_h,
+            out_w: resolve_output_dimension(stream.width, in_w, MIN_OUTPUT_WIDTH),
+            out_h: resolve_output_dimension(stream.height, in_h, MIN_OUTPUT_HEIGHT),
+            fps: resolve_fps(stream.fps, canvas.fps),
+            codec: normalize_codec(&stream.codec).to_string(),
+            bitrate_kbps: stream.bitrate_kbps,
+            keyframe_seconds: stream.keyframe_seconds.max(1),
+        }
+    }
+
+    pub fn is_hevc(&self) -> bool {
+        self.codec == "hevc_nvenc"
+    }
+}
+
+pub fn validate_stream_url(profile: &Profile) -> Result<(), String> {
+    if profile.stream.url.trim().is_empty() {
+        Err("Stream URL is not configured".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn build_stream_target(
+    profile: &Profile,
+    stream_key: &str,
+) -> Result<(String, Option<String>), String> {
+    validate_stream_url(profile)?;
+    let url = profile.stream.url.trim();
+    let key = stream_key.trim();
+    let target = if key.is_empty() {
+        url.to_string()
+    } else {
+        format!("{}/{}", url.trim_end_matches('/'), key)
+    };
+    let redact = if key.is_empty() {
+        None
+    } else {
+        Some(key.to_string())
+    };
+    Ok((target, redact))
+}
+
+const TS_CHUNK_QUEUE: usize = 64;
+const TS_SCAN_BYTES: usize = 16384;
+
+struct TsChunk {
+    data: Vec<u8>,
+    keyframe_start: bool,
+}
+
+struct SinkEntry {
+    tx: SyncSender<Arc<TsChunk>>,
+    resync: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    awaiting_keyframe: bool,
+}
+
+struct TsSinkClient {
+    tx: SyncSender<Arc<TsChunk>>,
+    resync: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+}
+
+struct TsSinkWriter {
+    handle: JoinHandle<()>,
+}
+
+impl TsSinkWriter {
+    fn join(self) {
+        let _ = self.handle.join();
+    }
+}
+
+fn spawn_ts_sink(stdin: ChildStdin) -> Result<(TsSinkClient, TsSinkWriter), String> {
+    let (tx, rx) = sync_channel::<Arc<TsChunk>>(TS_CHUNK_QUEUE);
+    let resync = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let writer_resync = resync.clone();
+    let handle = thread::Builder::new()
+        .name("camerino-ts-writer".into())
+        .spawn(move || {
+            let mut stdin = stdin;
+            while let Ok(chunk) = rx.recv() {
+                if writer_resync.load(Ordering::SeqCst) {
+                    if !chunk.keyframe_start {
+                        continue;
+                    }
+                    writer_resync.store(false, Ordering::SeqCst);
+                }
+                if stdin.write_all(&chunk.data).is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
+        })
+        .map_err(|e| format!("thread spawn failed: {e}"))?;
+    Ok((
+        TsSinkClient {
+            tx,
+            resync,
+            started,
+        },
+        TsSinkWriter { handle },
+    ))
+}
+
+fn parse_pat_program_map_pid(payload: &[u8]) -> Option<u16> {
+    let ptr = *payload.first()? as usize;
+    let sec = payload.get(1 + ptr..)?;
+    if sec.len() < 12 || sec[0] != 0x00 {
+        return None;
+    }
+    let section_len = (((sec[1] & 0x0f) as usize) << 8) | sec[2] as usize;
+    let total = 3 + section_len;
+    if total > sec.len() || total < 12 {
+        return None;
+    }
+    let end = total - 4;
+    let mut i = 8;
+    while i + 4 <= end {
+        let program = ((sec[i] as u16) << 8) | sec[i + 1] as u16;
+        let pid = (((sec[i + 2] & 0x1f) as u16) << 8) | sec[i + 3] as u16;
+        if program != 0 {
+            return Some(pid);
+        }
+        i += 4;
+    }
+    None
+}
+
+fn parse_pmt_video_pid(payload: &[u8]) -> Option<u16> {
+    let ptr = *payload.first()? as usize;
+    let sec = payload.get(1 + ptr..)?;
+    if sec.len() < 16 || sec[0] != 0x02 {
+        return None;
+    }
+    let section_len = (((sec[1] & 0x0f) as usize) << 8) | sec[2] as usize;
+    let total = 3 + section_len;
+    if total > sec.len() || total < 16 {
+        return None;
+    }
+    let end = total - 4;
+    let program_info_len = (((sec[10] & 0x0f) as usize) << 8) | sec[11] as usize;
+    let mut i = 12 + program_info_len;
+    while i + 5 <= end {
+        let stream_type = sec[i];
+        let pid = (((sec[i + 1] & 0x1f) as u16) << 8) | sec[i + 2] as u16;
+        let es_info_len = (((sec[i + 3] & 0x0f) as usize) << 8) | sec[i + 4] as usize;
+        if matches!(stream_type, 0x1b | 0x24) {
+            return Some(pid);
+        }
+        i += 5 + es_info_len;
+    }
+    None
+}
+
+fn detect_h264_keyframe(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 4 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let nal_type = data[i + 3] & 0x1f;
+            if nal_type == 5 {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn detect_hevc_keyframe(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 5 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let nal_type = (data[i + 3] >> 1) & 0x3f;
+            if (16..=21).contains(&nal_type) {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+struct TsParser {
+    is_hevc: bool,
+    pmt_pid: Option<u16>,
+    video_pid: Option<u16>,
+    pat_packet: Option<Vec<u8>>,
+    pmt_packet: Option<Vec<u8>>,
+    current_packets: Vec<u8>,
+    current_scan: Vec<u8>,
+    au_started: bool,
+}
+
+impl TsParser {
+    fn new(is_hevc: bool) -> Self {
+        Self {
+            is_hevc,
+            pmt_pid: None,
+            video_pid: None,
+            pat_packet: None,
+            pmt_packet: None,
+            current_packets: Vec::new(),
+            current_scan: Vec::new(),
+            au_started: false,
+        }
+    }
+
+    fn push_packet(&mut self, packet: &[u8; 188], sinks: &Arc<Mutex<HashMap<u64, SinkEntry>>>) {
+        let pid = (((packet[1] & 0x1f) as u16) << 8) | packet[2] as u16;
+        let pusi = (packet[1] & 0x40) != 0;
+        let afc = (packet[3] >> 4) & 0x03;
+        let has_payload = afc == 1 || afc == 3;
+        if !has_payload {
+            return;
+        }
+        let payload_start = if afc == 3 { 5 + packet[4] as usize } else { 4 };
+        if payload_start >= 188 {
+            return;
+        }
+        let payload = &packet[payload_start..];
+        if pid == 0 {
+            if let Some(pmt_pid) = parse_pat_program_map_pid(payload) {
+                self.pmt_pid = Some(pmt_pid);
+            }
+            self.pat_packet = Some(packet.to_vec());
+            return;
+        }
+        if self.pmt_pid == Some(pid) {
+            if let Some(video_pid) = parse_pmt_video_pid(payload) {
+                self.video_pid = Some(video_pid);
+            }
+            self.pmt_packet = Some(packet.to_vec());
+            return;
+        }
+        if self.video_pid != Some(pid) {
+            return;
+        }
+        if pusi {
+            self.flush_au(sinks);
+            self.au_started = true;
+            self.current_packets.clear();
+            self.current_scan.clear();
+            self.current_packets.extend_from_slice(packet);
+            if payload.len() >= 9 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 {
+                let header_len = payload[8] as usize;
+                let data_start = 9 + header_len;
+                if data_start <= payload.len() {
+                    self.append_scan(&payload[data_start..]);
+                }
+            } else {
+                self.append_scan(payload);
+            }
+        } else if self.au_started {
+            self.current_packets.extend_from_slice(packet);
+            self.append_scan(payload);
+        }
+    }
+
+    fn append_scan(&mut self, data: &[u8]) {
+        let remaining = TS_SCAN_BYTES.saturating_sub(self.current_scan.len());
+        if remaining > 0 {
+            let take = remaining.min(data.len());
+            self.current_scan.extend_from_slice(&data[..take]);
+        }
+    }
+
+    fn flush_au(&mut self, sinks: &Arc<Mutex<HashMap<u64, SinkEntry>>>) {
+        if !self.au_started || self.current_packets.is_empty() {
+            self.au_started = false;
+            return;
+        }
+        let is_key = if self.is_hevc {
+            detect_hevc_keyframe(&self.current_scan)
+        } else {
+            detect_h264_keyframe(&self.current_scan)
+        };
+        let mut data = Vec::new();
+        if is_key {
+            if let Some(pat) = &self.pat_packet {
+                data.extend_from_slice(pat);
+            }
+            if let Some(pmt) = &self.pmt_packet {
+                data.extend_from_slice(pmt);
+            }
+        }
+        data.extend_from_slice(&self.current_packets);
+        let chunk = Arc::new(TsChunk {
+            data,
+            keyframe_start: is_key,
+        });
+        send_chunk(sinks, &chunk);
+        self.au_started = false;
+        self.current_packets.clear();
+        self.current_scan.clear();
+    }
+}
+
+fn send_chunk(sinks: &Arc<Mutex<HashMap<u64, SinkEntry>>>, chunk: &Arc<TsChunk>) {
+    let mut map = sinks.lock().unwrap();
+    map.retain(|_, sink| {
+        if sink.awaiting_keyframe && !chunk.keyframe_start {
+            return true;
+        }
+        match sink.tx.try_send(chunk.clone()) {
+            Ok(()) => {
+                if chunk.keyframe_start {
+                    sink.awaiting_keyframe = false;
+                    sink.started.store(true, Ordering::Relaxed);
+                }
+                true
+            }
+            Err(TrySendError::Full(_)) => {
+                sink.awaiting_keyframe = true;
+                sink.resync.store(true, Ordering::SeqCst);
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    });
+}
+
+fn encoder_reader_loop(
+    mut stdout: ChildStdout,
+    sinks: Arc<Mutex<HashMap<u64, SinkEntry>>>,
+    is_hevc: bool,
+) {
+    let mut parser = TsParser::new(is_hevc);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 32768];
+    loop {
+        let n = match stdout.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        pending.extend_from_slice(&buf[..n]);
+        let mut offset = 0;
+        while pending.len() - offset >= 188 {
+            if pending[offset] != 0x47 {
+                if let Some(pos) = pending[offset..].iter().position(|&b| b == 0x47) {
+                    offset += pos;
+                    if pending.len() - offset < 188 {
+                        break;
+                    }
+                } else {
+                    offset = pending.len();
+                    break;
+                }
+            }
+            let packet: [u8; 188] = pending[offset..offset + 188].try_into().unwrap();
+            parser.push_packet(&packet, &sinks);
+            offset += 188;
+        }
+        if offset > 0 {
+            pending.drain(..offset);
+        }
+    }
+    parser.flush_au(&sinks);
+    sinks.lock().unwrap().clear();
+}
+
+fn encoder_args(spec: &VideoSpec) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "warning".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pixel_format".into(),
+        "rgba".into(),
+        "-video_size".into(),
+        format!("{}x{}", spec.in_w, spec.in_h),
+        "-framerate".into(),
+        spec.fps.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
+    if spec.out_w != spec.in_w || spec.out_h != spec.in_h {
+        args.extend([
+            "-vf".into(),
+            format!("scale={}:{}:flags=bicubic", spec.out_w, spec.out_h),
+        ]);
+    }
+    append_video_codec_args(
+        &mut args,
+        &spec.codec,
+        false,
+        spec.fps,
+        spec.keyframe_seconds,
+        spec.bitrate_kbps,
+        0,
+    );
+    args.extend([
+        "-an".into(),
+        "-muxdelay".into(),
+        "0".into(),
+        "-muxpreload".into(),
+        "0".into(),
+        "-flush_packets".into(),
+        "1".into(),
+        "-f".into(),
+        "mpegts".into(),
+        "pipe:1".into(),
+    ]);
+    args
+}
+
+pub struct SharedVideoEncoder {
+    spec: VideoSpec,
+    video_tx: Option<SyncSender<Arc<Vec<u8>>>>,
+    frame_accumulator: f64,
+    sinks: Arc<Mutex<HashMap<u64, SinkEntry>>>,
+    writer_thread: Option<JoinHandle<()>>,
+    reader_thread: Option<JoinHandle<()>>,
+    child: Child,
+}
+
+impl SharedVideoEncoder {
+    pub fn new(spec: VideoSpec) -> Result<Self, String> {
+        let args = encoder_args(&spec);
+        let mut child = Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("ffmpeg exited immediately with status {status}"));
+        }
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Encoder stdin missing".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Encoder stdout missing".to_string())?;
+        let (video_tx, video_rx) = sync_channel::<Arc<Vec<u8>>>(2);
+        let writer_thread = thread::Builder::new()
+            .name("camerino-encoder-video".into())
+            .spawn(move || {
+                while let Ok(frame) = video_rx.recv() {
+                    if stdin.write_all(frame.as_slice()).is_err() {
+                        break;
+                    }
+                }
+                let _ = stdin.flush();
+            })
+            .map_err(|e| format!("thread spawn failed: {e}"))?;
+        let sinks = Arc::new(Mutex::new(HashMap::new()));
+        let reader_sinks = sinks.clone();
+        let is_hevc = spec.is_hevc();
+        let reader_thread = thread::Builder::new()
+            .name("camerino-encoder-fanout".into())
+            .spawn(move || encoder_reader_loop(stdout, reader_sinks, is_hevc))
+            .map_err(|e| format!("thread spawn failed: {e}"))?;
+        Ok(Self {
+            spec,
+            video_tx: Some(video_tx),
+            frame_accumulator: 0.0,
+            sinks,
+            writer_thread: Some(writer_thread),
+            reader_thread: Some(reader_thread),
+            child,
+        })
+    }
+
+    pub fn spec(&self) -> &VideoSpec {
+        &self.spec
+    }
+
+    pub fn should_emit_frame(&mut self, canvas_fps: u32) -> bool {
+        let ratio = self.spec.fps as f64 / canvas_fps.max(1) as f64;
+        if ratio >= 0.999 {
+            return true;
+        }
+        self.frame_accumulator += ratio;
+        if self.frame_accumulator >= 0.999 {
+            self.frame_accumulator -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn send_video(&self, frame: Arc<Vec<u8>>) {
+        if let Some(tx) = &self.video_tx {
+            let _ = tx.try_send(frame);
+        }
+    }
+
+    fn attach_sink(&self, id: u64, client: TsSinkClient) {
+        let mut map = self.sinks.lock().unwrap();
+        map.insert(
+            id,
+            SinkEntry {
+                tx: client.tx,
+                resync: client.resync,
+                started: client.started,
+                awaiting_keyframe: true,
+            },
+        );
+    }
+
+    fn detach_sink(&self, id: u64) {
+        self.sinks.lock().unwrap().remove(&id);
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    pub fn finish(&mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.video_tx.take();
+        if let Some(handle) = self.writer_thread.take() {
+            let _ = handle.join();
+        }
+        wait_child_exit(&mut self.child, Duration::from_secs(5));
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        self.sinks.lock().unwrap().clear();
+    }
+}
+
+impl Drop for SharedVideoEncoder {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn wait_child_exit(child: &mut Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+pub struct StreamSinkHandle {
+    sink_id: u64,
+    pub audio_txs: Vec<Sender<Vec<f32>>>,
+    started_at: Instant,
+    ts_writer: Option<TsSinkWriter>,
+    threads: Vec<JoinHandle<()>>,
+    child: Child,
+}
+
+impl StreamSinkHandle {
+    pub fn elapsed(&self) -> Duration {
+        Instant::now().saturating_duration_since(self.started_at)
+    }
+
+    pub fn stop(mut self, encoder: &SharedVideoEncoder) {
+        encoder.detach_sink(self.sink_id);
+        self.audio_txs.clear();
+        if let Some(writer) = self.ts_writer.take() {
+            writer.join();
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+        wait_child_exit(&mut self.child, Duration::from_secs(5));
+    }
+}
+
+pub fn spawn_stream_sink(
+    profile: &Profile,
+    stream_key: &str,
+    encoder: &SharedVideoEncoder,
+    sink_id: u64,
+) -> Result<StreamSinkHandle, String> {
+    let stream = &profile.stream;
+    let (target, redact) = build_stream_target(profile, stream_key)?;
+    // The TS input starts on a keyframe, so skip ffmpeg's large probe window to keep the sink live.
+    let args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-analyzeduration".into(),
+        "0".into(),
+        "-probesize".into(),
+        "32".into(),
+        "-f".into(),
+        "mpegts".into(),
+        "-i".into(),
+        "pipe:0".into(),
+        "-analyzeduration".into(),
+        "0".into(),
+        "-probesize".into(),
+        "32".into(),
+        "-f".into(),
+        "f32le".into(),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+        "-i".into(),
+        "pipe:3".into(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-c:v".into(),
+        "copy".into(),
+        "-map".into(),
+        "1:a:0".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{}k", stream.audio_bitrate_kbps),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+        "-flush_packets".into(),
+        "1".into(),
+        "-f".into(),
+        "flv".into(),
+        "-flvflags".into(),
+        "no_duration_filesize".into(),
+        "-y".into(),
+        target,
+    ];
+    let (mut child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, 1, redact.as_deref())?;
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!("ffmpeg exited immediately with status {status}"));
+    }
+    let stdin = stdin.ok_or_else(|| "Stream video pipe missing".to_string())?;
+    let (client, writer) = spawn_ts_sink(stdin)?;
+    let gate = client.started.clone();
+    encoder.attach_sink(sink_id, client);
+    let mut threads = Vec::new();
+    let mut audio_txs = Vec::new();
+    for (idx, mut file) in write_ends.into_iter().enumerate() {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        audio_txs.push(tx);
+        let gate = gate.clone();
+        threads.push(
+            thread::Builder::new()
+                .name(format!("camerino-stream-audio-{idx}"))
+                .spawn(move || {
+                    while let Ok(block) = rx.recv() {
+                        if !gate.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if write_f32_block(&mut file, &block).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("thread spawn failed: {e}"))?,
+        );
+    }
+    threads.extend(log_threads);
+    Ok(StreamSinkHandle {
+        sink_id,
+        audio_txs,
+        started_at: Instant::now(),
+        ts_writer: Some(writer),
+        threads,
+        child,
+    })
+}
+
+pub struct SharedRecordingSink {
+    pub path: PathBuf,
+    pub audio_txs: Vec<Sender<Vec<f32>>>,
+    sink_id: u64,
+    ts_writer: Option<TsSinkWriter>,
+    threads: Vec<JoinHandle<()>>,
+    child: Child,
+}
+
+impl SharedRecordingSink {
+    pub fn stop(mut self, encoder: &SharedVideoEncoder) {
+        encoder.detach_sink(self.sink_id);
+        self.audio_txs.clear();
+        if let Some(writer) = self.ts_writer.take() {
+            writer.join();
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+        wait_child_exit(&mut self.child, Duration::from_secs(5));
+    }
+}
+
+pub fn start_shared_recording_sink(
+    rec: &RecordingConfig,
+    track_channels: Vec<(String, String)>,
+    encoder: &SharedVideoEncoder,
+    sink_id: u64,
+) -> Result<SharedRecordingSink, String> {
+    let dir = recording_directory(rec);
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let path = unique_recording_path(&dir, rec);
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    let tracks: Vec<(String, String)> = if rec.separate_audio_tracks {
+        track_channels
+    } else {
+        Vec::new()
+    };
+    let audio_inputs = 1 + tracks.len();
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-analyzeduration".into(),
+        "0".into(),
+        "-probesize".into(),
+        "32".into(),
+        "-f".into(),
+        "mpegts".into(),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
+    for i in 0..audio_inputs {
+        args.extend([
+            "-analyzeduration".into(),
+            "0".into(),
+            "-probesize".into(),
+            "32".into(),
+            "-f".into(),
+            "f32le".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+            "-i".into(),
+            format!("pipe:{}", 3 + i),
+        ]);
+    }
+    args.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
+    if encoder.spec().is_hevc() {
+        args.extend(["-tag:v".into(), "hvc1".into()]);
+    }
+    args.extend([
+        "-map".into(),
+        "1:a:0".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{}k", rec.audio_bitrate_kbps),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+    ]);
+    for (i, (_, name)) in tracks.iter().enumerate() {
+        let input_idx = 2 + i;
+        args.extend([
+            "-map".into(),
+            format!("{input_idx}:a:0"),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", rec.audio_bitrate_kbps),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+            format!("-metadata:s:a:{}", i + 1),
+            format!("title={name}"),
+        ]);
+    }
+    args.extend([
+        "-movflags".into(),
+        "+frag_keyframe+empty_moov+default_base_moof".into(),
+        "-flush_packets".into(),
+        "1".into(),
+        "-f".into(),
+        "mp4".into(),
+        "-y".into(),
+        path.to_string_lossy().into_owned(),
+    ]);
+
+    let (mut child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, audio_inputs, None)?;
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!("ffmpeg exited immediately with status {status}"));
+    }
+    let stdin = stdin.ok_or_else(|| "Recording video pipe missing".to_string())?;
+    let (client, writer) = spawn_ts_sink(stdin)?;
+    let gate = client.started.clone();
+    encoder.attach_sink(sink_id, client);
+    let mut threads = Vec::new();
+    let mut audio_txs = Vec::new();
+    for (idx, mut file) in write_ends.into_iter().enumerate() {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        audio_txs.push(tx);
+        let gate = gate.clone();
+        threads.push(
+            thread::Builder::new()
+                .name(format!("camerino-shared-rec-audio-{idx}"))
+                .spawn(move || {
+                    while let Ok(block) = rx.recv() {
+                        if !gate.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if write_f32_block(&mut file, &block).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("thread spawn failed: {e}"))?,
+        );
+    }
+    threads.extend(log_threads);
+    Ok(SharedRecordingSink {
+        path,
+        audio_txs,
+        sink_id,
+        ts_writer: Some(writer),
+        threads,
+        child,
+    })
 }
 
 pub fn start_recording(
@@ -581,137 +1447,6 @@ pub fn start_recording(
     })
 }
 
-pub fn start_stream(profile: &Profile, stream_key: &str) -> Result<OutputHandle, String> {
-    let stream = &profile.stream;
-    let canvas = &profile.canvas;
-    let url = stream.url.trim();
-    if url.is_empty() {
-        return Err("Stream URL is not configured".to_string());
-    }
-    let key = stream_key.trim();
-    let target = if key.is_empty() {
-        url.to_string()
-    } else {
-        format!("{}/{}", url.trim_end_matches('/'), key)
-    };
-    let in_w = canvas.width.max(2);
-    let in_h = canvas.height.max(2);
-    let out_w = resolve_output_dimension(stream.width, in_w, MIN_OUTPUT_WIDTH);
-    let out_h = resolve_output_dimension(stream.height, in_h, MIN_OUTPUT_HEIGHT);
-    let fps = resolve_fps(stream.fps, canvas.fps);
-
-    let mut args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "warning".into(),
-        "-f".into(),
-        "rawvideo".into(),
-        "-pixel_format".into(),
-        "rgba".into(),
-        "-video_size".into(),
-        format!("{in_w}x{in_h}"),
-        "-framerate".into(),
-        fps.to_string(),
-        "-i".into(),
-        "pipe:0".into(),
-        "-f".into(),
-        "f32le".into(),
-        "-ar".into(),
-        "48000".into(),
-        "-ac".into(),
-        "2".into(),
-        "-i".into(),
-        "pipe:3".into(),
-        "-map".into(),
-        "0:v:0".into(),
-    ];
-    if out_w != in_w || out_h != in_h {
-        args.extend(["-vf".into(), format!("scale={out_w}:{out_h}:flags=bicubic")]);
-    }
-    append_video_codec_args(
-        &mut args,
-        &stream.codec,
-        false,
-        fps,
-        stream.keyframe_seconds,
-        stream.bitrate_kbps,
-        profile.recording.cq,
-    );
-    args.extend([
-        "-map".into(),
-        "1:a:0".into(),
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        format!("{}k", stream.audio_bitrate_kbps),
-        "-ar".into(),
-        "48000".into(),
-        "-ac".into(),
-        "2".into(),
-        "-f".into(),
-        "flv".into(),
-        "-flvflags".into(),
-        "no_duration_filesize".into(),
-        target,
-    ]);
-
-    let redact = if key.is_empty() { None } else { Some(key) };
-    let (mut child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, 1, redact)?;
-    let paused_flag = Arc::new(AtomicBool::new(false));
-    let (video_tx, video_rx): VideoChannel = sync_channel(2);
-    let mut threads = Vec::new();
-    if let Some(mut stdin) = stdin {
-        threads.push(
-            thread::Builder::new()
-                .name("camerino-stream-video".into())
-                .spawn(move || {
-                    while let Ok(frame) = video_rx.recv() {
-                        if stdin.write_all(frame.as_slice()).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = stdin.flush();
-                })
-                .map_err(|e| format!("thread spawn failed: {e}"))?,
-        );
-    }
-    let mut audio_txs = Vec::new();
-    for (idx, mut file) in write_ends.into_iter().enumerate() {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
-        audio_txs.push(tx);
-        threads.push(
-            thread::Builder::new()
-                .name(format!("camerino-stream-audio-{idx}"))
-                .spawn(move || {
-                    while let Ok(block) = rx.recv() {
-                        if write_f32_block(&mut file, &block).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .map_err(|e| format!("thread spawn failed: {e}"))?,
-        );
-    }
-    threads.extend(log_threads);
-    if let Ok(Some(status)) = child.try_wait() {
-        return Err(format!("ffmpeg exited immediately with status {status}"));
-    }
-    Ok(OutputHandle {
-        kind: OutputKind::Stream,
-        paused: false,
-        started_at: Instant::now(),
-        paused_total: Duration::ZERO,
-        paused_since: None,
-        video_tx: Some(video_tx),
-        audio_txs,
-        paused_flag,
-        fps,
-        frame_accumulator: 0.0,
-        threads,
-        child,
-    })
-}
-
 pub fn unique_recording_path(dir: &Path, rec: &RecordingConfig) -> PathBuf {
     let pattern = if rec.filename_pattern.trim().is_empty() {
         "camerino-%Y-%m-%d_%H-%M-%S.mp4"
@@ -790,10 +1525,8 @@ mod tests {
         profile.recording.fps = 30;
         profile.recording.codec = "libx264".to_string();
         let handle = start_recording(&profile, Vec::new()).unwrap();
-        let path = match &handle.kind {
-            OutputKind::Recording { path } => path.clone(),
-            _ => panic!("expected recording output"),
-        };
+        let OutputKind::Recording { path } = &handle.kind;
+        let path = path.clone();
         let frame = Arc::new(vec![128u8; 320 * 180 * 4]);
         let audio = vec![0.0f32; 960 * 2];
         for i in 0..15 {
@@ -813,5 +1546,194 @@ mod tests {
         let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let _ = fs::remove_dir_all(&dir);
         assert!(len > 0, "recording is empty: {}", path.display());
+    }
+
+    fn shared_test_config(dir: &Path) -> RecordingConfig {
+        RecordingConfig {
+            directory: dir.to_string_lossy().into_owned(),
+            filename_pattern: "shared.mp4".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn shared_test_spec() -> VideoSpec {
+        VideoSpec {
+            in_w: 320,
+            in_h: 180,
+            out_w: 320,
+            out_h: 180,
+            fps: 20,
+            codec: "libx264".to_string(),
+            bitrate_kbps: 500,
+            keyframe_seconds: 1,
+        }
+    }
+
+    fn ffprobe_video_frames(path: &Path) -> usize {
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-count_frames",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=nb_read_frames",
+                "-of",
+                "default=nw=1:nk=1",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn shared_encoder_recording_is_not_empty() {
+        let dir = std::env::temp_dir().join(format!("camerino-shared-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rec = shared_test_config(&dir);
+        let encoder = SharedVideoEncoder::new(shared_test_spec()).unwrap();
+        let sink = start_shared_recording_sink(&rec, Vec::new(), &encoder, 1).unwrap();
+        let path = sink.path.clone();
+        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let audio = vec![0.0f32; 960 * 2];
+        for _ in 0..45 {
+            encoder.send_video(frame.clone());
+            let _ = sink.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        sink.stop(&encoder);
+        encoder.stop();
+        let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let frames = ffprobe_video_frames(&path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(len > 0, "shared recording is empty: {}", path.display());
+        assert!(frames > 0, "shared recording has no video frames");
+    }
+
+    #[test]
+    fn shared_stream_sink_copies_encoded_video_to_flv() {
+        let dir = std::env::temp_dir().join(format!(
+            "camerino-shared-stream-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.flv");
+        let mut profile = Profile::default();
+        profile.canvas.width = 320;
+        profile.canvas.height = 180;
+        profile.canvas.fps = 20;
+        profile.stream.url = out_path.to_string_lossy().into_owned();
+        profile.stream.codec = "libx264".to_string();
+        profile.stream.bitrate_kbps = 500;
+        profile.stream.keyframe_seconds = 1;
+        let spec = VideoSpec::for_stream(&profile);
+        let encoder = SharedVideoEncoder::new(spec).unwrap();
+        let sink = spawn_stream_sink(&profile, "", &encoder, 3).unwrap();
+        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let audio = vec![0.0f32; 960 * 2];
+        for _ in 0..45 {
+            encoder.send_video(frame.clone());
+            let _ = sink.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        sink.stop(&encoder);
+        encoder.stop();
+        let len = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        let frames = ffprobe_video_frames(&out_path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(len > 0, "shared stream output is empty");
+        assert!(frames > 0, "shared stream output has no video frames");
+    }
+
+    #[test]
+    fn shared_recording_keeps_separate_audio_tracks() {
+        let dir = std::env::temp_dir().join(format!(
+            "camerino-shared-tracks-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let rec = RecordingConfig {
+            directory: dir.to_string_lossy().into_owned(),
+            filename_pattern: "shared-tracks.mp4".to_string(),
+            separate_audio_tracks: true,
+            ..Default::default()
+        };
+        let encoder = SharedVideoEncoder::new(shared_test_spec()).unwrap();
+        let tracks = vec![
+            ("system".to_string(), "System".to_string()),
+            ("mic".to_string(), "Mic".to_string()),
+        ];
+        let sink = start_shared_recording_sink(&rec, tracks, &encoder, 4).unwrap();
+        let path = sink.path.clone();
+        assert_eq!(sink.audio_txs.len(), 3);
+        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let audio = vec![0.0f32; 960 * 2];
+        for _ in 0..45 {
+            encoder.send_video(frame.clone());
+            for tx in &sink.audio_txs {
+                let _ = tx.send(audio.clone());
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        sink.stop(&encoder);
+        encoder.stop();
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let audio_streams = text.lines().filter(|l| l.trim() == "audio").count();
+        let video_streams = text.lines().filter(|l| l.trim() == "video").count();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(video_streams, 1, "expected one video stream: {text}");
+        assert_eq!(audio_streams, 3, "expected mixed + 2 track streams: {text}");
+    }
+
+    #[test]
+    fn shared_recording_attaches_mid_stream_at_keyframe() {
+        let dir = std::env::temp_dir().join(format!(
+            "camerino-shared-attach-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let rec = shared_test_config(&dir);
+        let encoder = SharedVideoEncoder::new(shared_test_spec()).unwrap();
+        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        for _ in 0..25 {
+            encoder.send_video(frame.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        let sink = start_shared_recording_sink(&rec, Vec::new(), &encoder, 2).unwrap();
+        let path = sink.path.clone();
+        let audio = vec![0.0f32; 960 * 2];
+        for _ in 0..40 {
+            encoder.send_video(frame.clone());
+            let _ = sink.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        sink.stop(&encoder);
+        encoder.stop();
+        let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let frames = ffprobe_video_frames(&path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(len > 0, "mid-stream shared recording is empty");
+        assert!(
+            frames > 0,
+            "mid-stream shared recording has no video frames"
+        );
     }
 }

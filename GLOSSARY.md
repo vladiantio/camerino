@@ -102,6 +102,10 @@ Output that stores the composed signal in a local fragmented MP4 file.
 **Stream**:
 Output that sends the composed signal to a remote server over RTMP(S).
 
+**Stream Encoder Reuse**:
+A Recording behavior where, while a Stream is active, the Recording reuses the Stream's encoded video and follows its video settings instead of encoding the video again.
+_Avoid_: Shared output, double recording
+
 **Stream Key**:
 Secret credential that authorizes publishing to a Stream's remote server.
 _Avoid_: Stream token, broadcast key

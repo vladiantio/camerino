@@ -1732,6 +1732,23 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_tracks_row.append(&rec_tracks_lbl);
     rec_tracks_row.append(&rec_tracks);
     rec_grid.attach(&rec_tracks_row, 0, 8, 2, 1);
+    let rec_stream_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let rec_stream_lbl = gtk4::Label::new(Some("Use stream encoder while streaming"));
+    rec_stream_lbl.set_xalign(0.0);
+    rec_stream_lbl.set_hexpand(true);
+    let rec_stream = gtk4::Switch::new();
+    rec_stream.set_active(profile.recording.use_stream_encoder);
+    rec_stream_row.append(&rec_stream_lbl);
+    rec_stream_row.append(&rec_stream);
+    rec_grid.attach(&rec_stream_row, 0, 9, 2, 1);
+    let rec_stream_note = gtk4::Label::new(Some(
+        "While a stream is active, recording reuses its video encoding and follows the stream's codec, resolution, FPS, bitrate and keyframe interval.",
+    ));
+    rec_stream_note.set_xalign(0.0);
+    rec_stream_note.set_hexpand(true);
+    rec_stream_note.set_wrap(true);
+    rec_stream_note.add_css_class("dim-label");
+    rec_grid.attach(&rec_stream_note, 0, 10, 2, 1);
     content.append(&rec_grid);
 
     // Streaming
@@ -2056,6 +2073,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             };
             app.profile.recording.audio_bitrate_kbps = rec_ab.value() as u32;
             app.profile.recording.separate_audio_tracks = rec_tracks.is_active();
+            app.profile.recording.use_stream_encoder = rec_stream.is_active();
             app.profile.stream.url = url_entry.text().to_string();
             app.profile.stream.codec =
                 codec_ids[st_codec.selected() as usize % codec_ids.len()].to_string();

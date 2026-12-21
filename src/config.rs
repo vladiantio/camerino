@@ -470,6 +470,8 @@ pub struct RecordingConfig {
     pub audio_bitrate_kbps: u32,
     #[serde(default)]
     pub separate_audio_tracks: bool,
+    #[serde(default = "default_true")]
+    pub use_stream_encoder: bool,
 }
 
 fn default_recording_pattern() -> String {
@@ -497,6 +499,7 @@ impl Default for RecordingConfig {
             height: 0,
             audio_bitrate_kbps: default_record_audio_kbps(),
             separate_audio_tracks: false,
+            use_stream_encoder: true,
         }
     }
 }
@@ -1204,10 +1207,19 @@ mod tests {
         assert_eq!(parsed.canvas.width, 1920);
         assert_eq!(parsed.recording.codec, "h264_nvenc");
         assert_eq!(parsed.recording.fps, 0);
+        assert!(parsed.recording.use_stream_encoder);
         assert_eq!(parsed.stream.width, 0);
         assert_eq!(parsed.stream.height, 0);
         assert_eq!(parsed.stream.fps, 0);
         assert_eq!(parsed.stream.bitrate_kbps, 6000);
+
+        let legacy_text = text.replace("use_stream_encoder = true\n", "");
+        let legacy: Profile = toml::from_str(&legacy_text).unwrap();
+        assert!(legacy.recording.use_stream_encoder);
+
+        let disabled_text = text.replace("use_stream_encoder = true", "use_stream_encoder = false");
+        let disabled: Profile = toml::from_str(&disabled_text).unwrap();
+        assert!(!disabled.recording.use_stream_encoder);
     }
 
     #[test]

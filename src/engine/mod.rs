@@ -8,12 +8,16 @@ use crate::audio::filter::SAMPLE_RATE;
 use crate::audio::mixer::{AudioEngine, AudioRing};
 use crate::capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
 use crate::capture::pw::PwCapture;
-use crate::config::{AudioChannelKind, Profile, SceneConfig, SourceConfig, SourceKind};
+use crate::config::{
+    AudioChannelKind, Profile, RecordingConfig, SceneConfig, SourceConfig, SourceKind,
+};
 use crate::engine::gl::{
     GlEngine, GlTarget, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE, FLAG_PREMULT, FLAG_SWIZZLE,
 };
 use crate::engine::media::MediaRuntime;
-use crate::engine::output::{OutputHandle, OutputKind};
+use crate::engine::output::{
+    OutputHandle, OutputKind, SharedRecordingSink, SharedVideoEncoder, StreamSinkHandle,
+};
 use crate::engine::render_util::{color_to_rgb, load_image, render_text};
 use crate::engine::stinger::StingerRuntime;
 use crate::web::{WebEngine, WebView};
@@ -24,7 +28,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
@@ -191,6 +195,50 @@ impl SourceRuntime {
     }
 }
 
+pub struct RecordingHandle {
+    pub kind: OutputKind,
+    mode: RecordingMode,
+}
+
+enum RecordingMode {
+    Own(OutputHandle),
+    Shared(SharedRecordingState),
+}
+
+struct SharedRecordingState {
+    rec: RecordingConfig,
+    track_channels: Vec<(String, String)>,
+    segment: Option<SharedRecordingSink>,
+    started_at: Instant,
+    frozen_elapsed: Duration,
+}
+
+impl RecordingHandle {
+    pub fn is_paused(&self) -> bool {
+        match &self.mode {
+            RecordingMode::Own(handle) => handle.is_paused(),
+            RecordingMode::Shared(state) => state.segment.is_none(),
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        match &self.mode {
+            RecordingMode::Own(handle) => handle.elapsed(),
+            RecordingMode::Shared(state) => {
+                if state.segment.is_some() {
+                    Instant::now().saturating_duration_since(state.started_at)
+                } else {
+                    state.frozen_elapsed
+                }
+            }
+        }
+    }
+
+    pub fn uses_stream_encoder(&self) -> bool {
+        matches!(&self.mode, RecordingMode::Shared(_))
+    }
+}
+
 pub struct Engine {
     pub profile: Profile,
     preview_target: GlTarget,
@@ -208,8 +256,9 @@ pub struct Engine {
     stinger_tex_w: u32,
     stinger_tex_h: u32,
     stinger_uploaded_generation: u64,
-    pub recording: Option<OutputHandle>,
-    pub stream: Option<OutputHandle>,
+    pub recording: Option<RecordingHandle>,
+    pub stream: Option<StreamSinkHandle>,
+    shared_encoder: Option<SharedVideoEncoder>,
     recording_sink_id: Option<u64>,
     stream_sink_id: Option<u64>,
     next_sink_id: u64,
@@ -434,6 +483,7 @@ impl Engine {
             stinger_uploaded_generation: 0,
             recording: None,
             stream: None,
+            shared_encoder: None,
             recording_sink_id: None,
             stream_sink_id: None,
             next_sink_id: 1,
@@ -1276,6 +1326,33 @@ impl Engine {
         self.recording.is_some() || self.stream.is_some()
     }
 
+    fn recording_track_senders(
+        track_channels: &[(String, String)],
+        audio_txs: &[Sender<Vec<f32>>],
+    ) -> Vec<(String, Sender<Vec<f32>>)> {
+        track_channels
+            .iter()
+            .zip(audio_txs.iter().skip(1))
+            .map(|((id, _), tx)| (id.clone(), tx.clone()))
+            .collect()
+    }
+
+    fn recording_uses_shared_output(&self) -> bool {
+        matches!(
+            &self.recording,
+            Some(RecordingHandle {
+                mode: RecordingMode::Shared(_),
+                ..
+            })
+        )
+    }
+
+    fn stop_shared_encoder(&mut self) {
+        if let Some(encoder) = self.shared_encoder.take() {
+            encoder.stop();
+        }
+    }
+
     pub fn start_recording(&mut self) -> Result<PathBuf, String> {
         if self.recording.is_some() {
             return Err("Already recording".to_string());
@@ -1286,28 +1363,54 @@ impl Engine {
             .iter()
             .map(|c| (c.id.clone(), c.name.clone()))
             .collect();
-        let handle = output::start_recording(&self.profile, tracks)?;
-        let mixed = handle
-            .audio_txs
-            .first()
-            .cloned()
-            .ok_or_else(|| "Recording audio pipeline missing".to_string())?;
-        let track_senders: Vec<(String, Sender<Vec<f32>>)> = self
-            .profile
-            .audio_channels
-            .iter()
-            .zip(handle.audio_txs.iter().skip(1))
-            .map(|(c, tx)| (c.id.clone(), tx.clone()))
-            .collect();
+        if self.profile.recording.use_stream_encoder && self.stream.is_some() {
+            let rec_cfg = self.profile.recording.clone();
+            let sink_id = self.next_sink_id;
+            self.next_sink_id += 1;
+            let sink = {
+                let encoder = self
+                    .shared_encoder
+                    .as_ref()
+                    .ok_or_else(|| "Shared encoder unavailable".to_string())?;
+                output::start_shared_recording_sink(&rec_cfg, tracks.clone(), encoder, sink_id)?
+            };
+            let path = sink.path.clone();
+            let Some(mixed) = sink.audio_txs.first().cloned() else {
+                if let Some(encoder) = self.shared_encoder.as_ref() {
+                    sink.stop(encoder);
+                }
+                return Err("Recording audio pipeline missing".to_string());
+            };
+            let track_senders = Self::recording_track_senders(&tracks, &sink.audio_txs);
+            self.audio.add_output_sink(sink_id, mixed, track_senders);
+            self.recording_sink_id = Some(sink_id);
+            self.recording = Some(RecordingHandle {
+                kind: OutputKind::Recording { path: path.clone() },
+                mode: RecordingMode::Shared(SharedRecordingState {
+                    rec: rec_cfg,
+                    track_channels: tracks,
+                    segment: Some(sink),
+                    started_at: Instant::now(),
+                    frozen_elapsed: Duration::ZERO,
+                }),
+            });
+            return Ok(path);
+        }
+        let handle = output::start_recording(&self.profile, tracks.clone())?;
+        let Some(mixed) = handle.audio_txs.first().cloned() else {
+            return Err("Recording audio pipeline missing".to_string());
+        };
+        let track_senders = Self::recording_track_senders(&tracks, &handle.audio_txs);
         let sink_id = self.next_sink_id;
         self.next_sink_id += 1;
         self.audio.add_output_sink(sink_id, mixed, track_senders);
         self.recording_sink_id = Some(sink_id);
-        let path = match &handle.kind {
-            OutputKind::Recording { path } => path.clone(),
-            _ => PathBuf::new(),
-        };
-        self.recording = Some(handle);
+        let OutputKind::Recording { path } = &handle.kind;
+        let path = path.clone();
+        self.recording = Some(RecordingHandle {
+            kind: OutputKind::Recording { path: path.clone() },
+            mode: RecordingMode::Own(handle),
+        });
         Ok(path)
     }
 
@@ -1315,48 +1418,161 @@ impl Engine {
         let Some(handle) = self.recording.take() else {
             return Err("Not recording".to_string());
         };
-        if let Some(id) = self.recording_sink_id.take() {
-            self.audio.remove_output_sink(id);
+        match handle.mode {
+            RecordingMode::Own(own) => {
+                if let Some(id) = self.recording_sink_id.take() {
+                    self.audio.remove_output_sink(id);
+                }
+                let OutputKind::Recording { path } = &own.kind;
+                let path = path.clone();
+                own.stop();
+                self.emit(EngineEvent::RecordingSaved(path.clone()));
+                Ok(Some(path))
+            }
+            RecordingMode::Shared(mut state) => {
+                let Some(segment) = state.segment.take() else {
+                    if self.stream.is_none() {
+                        self.stop_shared_encoder();
+                    }
+                    return Ok(None);
+                };
+                if let Some(id) = self.recording_sink_id.take() {
+                    self.audio.remove_output_sink(id);
+                }
+                let path = segment.path.clone();
+                if self.stream.is_none() {
+                    if let Some(mut encoder) = self.shared_encoder.take() {
+                        encoder.finish();
+                        segment.stop(&encoder);
+                    }
+                } else if let Some(encoder) = self.shared_encoder.as_ref() {
+                    segment.stop(encoder);
+                }
+                self.emit(EngineEvent::RecordingSaved(path.clone()));
+                Ok(Some(path))
+            }
         }
-        let path = match &handle.kind {
-            OutputKind::Recording { path } => Some(path.clone()),
-            _ => None,
-        };
-        handle.stop();
-        if let Some(p) = &path {
-            self.emit(EngineEvent::RecordingSaved(p.clone()));
-        }
-        Ok(path)
     }
 
     pub fn pause_recording(&mut self) -> Result<(), String> {
-        let Some(h) = self.recording.as_mut() else {
+        let Some(rec) = self.recording.as_mut() else {
             return Err("Not recording".to_string());
         };
-        h.pause();
+        if let RecordingMode::Own(handle) = &mut rec.mode {
+            handle.pause();
+            return Ok(());
+        }
+        let taken = {
+            let RecordingMode::Shared(state) = &mut rec.mode else {
+                unreachable!();
+            };
+            if let Some(segment) = state.segment.take() {
+                state.frozen_elapsed = Instant::now().saturating_duration_since(state.started_at);
+                let path = segment.path.clone();
+                Some((segment, path))
+            } else {
+                None
+            }
+        };
+        if let Some((segment, path)) = taken {
+            rec.kind = OutputKind::Recording { path: path.clone() };
+            if let Some(id) = self.recording_sink_id.take() {
+                self.audio.remove_output_sink(id);
+            }
+            if let Some(encoder) = self.shared_encoder.as_ref() {
+                segment.stop(encoder);
+            }
+            self.emit(EngineEvent::RecordingSaved(path));
+        }
         Ok(())
     }
 
-    pub fn resume_recording(&mut self) -> Result<(), String> {
-        let Some(h) = self.recording.as_mut() else {
+    pub fn resume_recording(&mut self) -> Result<Option<PathBuf>, String> {
+        let Some(rec) = self.recording.as_mut() else {
             return Err("Not recording".to_string());
         };
-        h.resume();
-        Ok(())
+        match &mut rec.mode {
+            RecordingMode::Own(handle) => {
+                handle.resume();
+                return Ok(None);
+            }
+            RecordingMode::Shared(state) => {
+                if state.segment.is_some() {
+                    return Ok(None);
+                }
+            }
+        }
+        let (rec_cfg, track_channels) = {
+            let rec = self.recording.as_ref().unwrap();
+            let RecordingMode::Shared(state) = &rec.mode else {
+                unreachable!();
+            };
+            (state.rec.clone(), state.track_channels.clone())
+        };
+        let sink_id = self.next_sink_id;
+        self.next_sink_id += 1;
+        let sink = {
+            let encoder = self
+                .shared_encoder
+                .as_ref()
+                .ok_or_else(|| "Shared encoder unavailable".to_string())?;
+            output::start_shared_recording_sink(&rec_cfg, track_channels.clone(), encoder, sink_id)?
+        };
+        let path = sink.path.clone();
+        let Some(mixed) = sink.audio_txs.first().cloned() else {
+            if let Some(encoder) = self.shared_encoder.as_ref() {
+                sink.stop(encoder);
+            }
+            return Err("Recording audio pipeline missing".to_string());
+        };
+        let track_senders = Self::recording_track_senders(&track_channels, &sink.audio_txs);
+        self.audio.add_output_sink(sink_id, mixed, track_senders);
+        self.recording_sink_id = Some(sink_id);
+        let rec = self.recording.as_mut().unwrap();
+        rec.kind = OutputKind::Recording { path: path.clone() };
+        let RecordingMode::Shared(state) = &mut rec.mode else {
+            unreachable!();
+        };
+        state.segment = Some(sink);
+        state.started_at = Instant::now();
+        state.frozen_elapsed = Duration::ZERO;
+        Ok(Some(path))
     }
 
     pub fn start_stream(&mut self, stream_key: &str) -> Result<(), String> {
         if self.stream.is_some() {
             return Err("Already streaming".to_string());
         }
-        let handle = output::start_stream(&self.profile, stream_key)?;
-        let mixed = handle
-            .audio_txs
-            .first()
-            .cloned()
-            .ok_or_else(|| "Stream audio pipeline missing".to_string())?;
+        let created_encoder = self.shared_encoder.is_none();
+        if created_encoder {
+            output::validate_stream_url(&self.profile)?;
+            let spec = output::VideoSpec::for_stream(&self.profile);
+            let encoder = SharedVideoEncoder::new(spec)?;
+            self.shared_encoder = Some(encoder);
+        }
         let sink_id = self.next_sink_id;
         self.next_sink_id += 1;
+        let handle = {
+            let encoder = self.shared_encoder.as_ref().unwrap();
+            match output::spawn_stream_sink(&self.profile, stream_key, encoder, sink_id) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    if created_encoder {
+                        self.stop_shared_encoder();
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        let Some(mixed) = handle.audio_txs.first().cloned() else {
+            if let Some(encoder) = self.shared_encoder.as_ref() {
+                handle.stop(encoder);
+            }
+            if created_encoder {
+                self.stop_shared_encoder();
+            }
+            return Err("Stream audio pipeline missing".to_string());
+        };
         self.audio.add_output_sink(sink_id, mixed, Vec::new());
         self.stream_sink_id = Some(sink_id);
         self.stream = Some(handle);
@@ -1370,7 +1586,14 @@ impl Engine {
         if let Some(id) = self.stream_sink_id.take() {
             self.audio.remove_output_sink(id);
         }
-        handle.stop();
+        if self.recording_uses_shared_output() {
+            if let Some(encoder) = self.shared_encoder.as_ref() {
+                handle.stop(encoder);
+            }
+        } else if let Some(mut encoder) = self.shared_encoder.take() {
+            encoder.finish();
+            handle.stop(&encoder);
+        }
         Ok(())
     }
 
@@ -1513,32 +1736,48 @@ impl Engine {
 
         // Emit frames to active outputs.
         let canvas_fps = profile.canvas.fps.max(1);
-        let mut need_rec = false;
-        let mut need_stream = false;
+        let shared_consumer = self.stream.is_some()
+            || matches!(
+                &self.recording,
+                Some(RecordingHandle {
+                    mode: RecordingMode::Shared(state),
+                    ..
+                }) if state.segment.is_some()
+            );
+        let mut need_own_rec = false;
+        let mut need_shared = false;
         if let Some(rec) = self.recording.as_mut() {
-            if rec.should_emit_frame(canvas_fps) {
-                need_rec = true;
+            if let RecordingMode::Own(handle) = &mut rec.mode {
+                if handle.should_emit_frame(canvas_fps) {
+                    need_own_rec = true;
+                }
             }
         }
-        if let Some(st) = self.stream.as_mut() {
-            if st.should_emit_frame(canvas_fps) {
-                need_stream = true;
+        if shared_consumer {
+            if let Some(encoder) = self.shared_encoder.as_mut() {
+                if encoder.should_emit_frame(canvas_fps) {
+                    need_shared = true;
+                }
             }
         }
-        if need_rec || need_stream {
+        if need_own_rec || need_shared {
             let pw = self.program_target.width;
             let ph = self.program_target.height;
             let mut buf = vec![0u8; (pw * ph * 4) as usize];
             if self.gl.read_target(&self.program_target, &mut buf) {
                 let frame = Arc::new(buf);
-                if need_rec {
-                    if let Some(rec) = self.recording.as_ref() {
-                        rec.send_video(frame.clone());
+                if need_own_rec {
+                    if let Some(RecordingHandle {
+                        mode: RecordingMode::Own(handle),
+                        ..
+                    }) = self.recording.as_ref()
+                    {
+                        handle.send_video(frame.clone());
                     }
                 }
-                if need_stream {
-                    if let Some(st) = self.stream.as_ref() {
-                        st.send_video(frame);
+                if need_shared {
+                    if let Some(encoder) = self.shared_encoder.as_ref() {
+                        encoder.send_video(frame);
                     }
                 }
             }
@@ -2206,11 +2445,31 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(h) = self.recording.take() {
-            h.stop();
+        if let Some(handle) = self.recording.take() {
+            if let Some(id) = self.recording_sink_id.take() {
+                self.audio.remove_output_sink(id);
+            }
+            match handle.mode {
+                RecordingMode::Own(own) => own.stop(),
+                RecordingMode::Shared(mut state) => {
+                    if let Some(segment) = state.segment.take() {
+                        if let Some(encoder) = self.shared_encoder.as_ref() {
+                            segment.stop(encoder);
+                        }
+                    }
+                }
+            }
         }
-        if let Some(h) = self.stream.take() {
-            h.stop();
+        if let Some(handle) = self.stream.take() {
+            if let Some(id) = self.stream_sink_id.take() {
+                self.audio.remove_output_sink(id);
+            }
+            if let Some(encoder) = self.shared_encoder.as_ref() {
+                handle.stop(encoder);
+            }
+        }
+        if let Some(encoder) = self.shared_encoder.take() {
+            encoder.stop();
         }
         self.cancel_transition();
         let ids: Vec<String> = self.sources.keys().cloned().collect();

@@ -82,6 +82,7 @@ Stream Keys are not part of the profile files: they are stored in the desktop ke
 - Switching profiles is refused while a recording or stream is active (CLI and GUI both report an error).
 - Create, duplicate, rename and delete profiles in **Preferences**; list and switch them from the CLI.
 - A profile's recording settings default to fragmented MP4 (`h264_nvenc`, CQ 20, canvas resolution and FPS via 0×0/0, files in `~/Videos/camerino/camerino-YYYY-MM-DD_HH-MM-SS.mp4`); streaming defaults to H.264 NVENC, canvas resolution and FPS (0×0/0, follows the canvas), CBR 6000 kbps, keyframe 2 s, AAC 160 kbps.
+- `recording.use_stream_encoder` (Preferences: **Use stream encoder while streaming**) defaults to `true`. When a Recording starts while a Stream is active, it reuses the Stream's encoded video instead of encoding twice and follows the Stream's codec, resolution, FPS, bitrate and keyframe interval; Recording audio is still encoded separately with its own bitrate and separate tracks. If the Stream stops, the Recording continues with the inherited video settings, and a later Stream reattaches without re-encoding. A Recording already running when a Stream starts keeps its own encoder. While sharing the stream encoder, pausing finalizes the current file and sends `RecordingSaved`; resuming opens a new file at the next keyframe and reports its path, and the elapsed timer restarts for the new file. Disable the setting to give Recording its own encoder settings even while streaming.
 - Audio channels can be system audio (a PipeWire sink monitor), microphones, Media source audio, or the shared Browser audio channel. Filters (`Noise Gate`, `Noise Suppression` via RNNoise, `Compressor`) can be reordered per channel.
 
 ## CLI
@@ -101,6 +102,7 @@ camerino --help
 - The GUI and CLI share one process over `$XDG_RUNTIME_DIR/camerino.sock`.
 - `quit` and `on_window_close = "quit"` stop active outputs cleanly before exiting (recording files are finalized).
 - Starting a Stream (`stream start`, or `stream toggle` while idle) asks for confirmation in the Camerino window when `confirm_stream_start = true`; the window is presented if the instance is hidden or headless, and the CLI waits for the answer. Confirming prints `Stream started`; cancelling (Cancel, Esc, or closing/hiding the window) prints `Stream start cancelled` and exits with status 1. A second start request while the dialog is open fails immediately with `A streaming confirmation is already open`. `stream stop` and `stream toggle` while streaming never ask.
+- Starting a Recording while a Stream is active prints `Recording started (using stream encoder): <path>` when Stream Encoder Reuse applies. Resuming a paused shared Recording prints `Recording resumed: <path>` for the new segment file and notifies `Recording saved` when pausing finalized the previous file.
 
 ### niri keybind examples
 
@@ -151,7 +153,7 @@ WPE WebKit 2.54 does not expose a per-view PCM callback. Page audio from all Bro
 
 - `src/main.rs`, `src/app.rs`, `src/ipc.rs`: lifecycle, single instance socket, CLI, tray actions, output orchestration.
 - `src/config.rs`: global config and named profiles.
-- `src/engine/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), scenes/transitions/stinger, media and PipeWire capture (`pw_capture.c`), ffmpeg output pipelines, text/image helpers.
+- `src/engine/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), scenes/transitions/stinger, media and PipeWire capture (`pw_capture.c`), ffmpeg output pipelines (a shared stream video encoder fanning out to Stream and Recording mux sinks when Stream Encoder Reuse applies), text/image helpers.
 - `src/audio/`: PipeWire/Pulse capture and monitoring (`pulse.c`), mixer thread, gate/compressor/RNNoise filters, device discovery through `pactl`.
 - `src/web/`: WPE WebKit 2.54 custom WPE Platform shim (`wpe_platform.c`).
 - `src/capture/portal.rs`: ScreenCast portal session via `ashpd`.
