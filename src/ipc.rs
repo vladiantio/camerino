@@ -73,10 +73,22 @@ pub fn send_request(req: &Request) -> Result<Response, String> {
     send_request_timeout(req, Duration::from_secs(15))
 }
 
+fn stream_action_may_await_confirmation(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Stream { action } if matches!(action.as_str(), "" | "start" | "toggle")
+    )
+}
+
 fn send_request_timeout(req: &Request, timeout: Duration) -> Result<Response, String> {
     let mut stream = UnixStream::connect(socket_path())
         .map_err(|e| format!("Cannot connect to Camerino: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
+    let read_timeout = if stream_action_may_await_confirmation(req) {
+        None
+    } else {
+        Some(timeout)
+    };
+    let _ = stream.set_read_timeout(read_timeout);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
     stream
@@ -245,14 +257,19 @@ fn handle_connection(stream: UnixStream, queue: Arc<Mutex<VecDeque<IncomingReque
             return;
         }
     };
+    let waits_for_confirmation = stream_action_may_await_confirmation(&request);
     let (tx, rx): (SyncSender<Response>, Receiver<Response>) = mpsc::sync_channel(1);
     queue
         .lock()
         .unwrap()
         .push_back(IncomingRequest { request, reply: tx });
-    let response = rx
-        .recv_timeout(Duration::from_secs(20))
-        .unwrap_or_else(|_| Response::err("Request timed out"));
+    let response = if waits_for_confirmation {
+        rx.recv()
+            .unwrap_or_else(|_| Response::err("Stream start cancelled"))
+    } else {
+        rx.recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| Response::err("Request timed out"))
+    };
     let mut stream = stream;
     let _ = stream.write_all(
         serde_json::to_string(&response)

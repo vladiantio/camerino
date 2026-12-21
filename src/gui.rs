@@ -65,7 +65,7 @@ pub struct Ui {
     inspector_box: gtk4::Box,
     mixer_box: gtk4::Box,
     mixer_vus: Rc<RefCell<HashMap<String, Rc<Cell<f32>>>>>,
-    toast_overlay: adw::ToastOverlay,
+    pub toast_overlay: adw::ToastOverlay,
     syncing_lists: Rc<Cell<bool>>,
     syncing_toggle: Rc<Cell<bool>>,
     syncing_transition: Rc<Cell<bool>>,
@@ -1841,6 +1841,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     headless_tray_row.append(&ht_lbl);
     headless_tray_row.append(&ht_switch);
     glob_grid.attach(&headless_tray_row, 0, 1, 2, 1);
+    let confirm_stream_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let cs_lbl = gtk4::Label::new(Some("Confirm before starting streaming"));
+    cs_lbl.set_xalign(0.0);
+    cs_lbl.set_hexpand(true);
+    let cs_switch = gtk4::Switch::new();
+    cs_switch.set_active(global.confirm_stream_start);
+    confirm_stream_row.append(&cs_lbl);
+    confirm_stream_row.append(&cs_switch);
+    glob_grid.attach(&confirm_stream_row, 0, 2, 2, 1);
     content.append(&glob_grid);
 
     scroller.set_child(Some(&content));
@@ -1993,6 +2002,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let msg_label = msg_label.clone();
         let key_entry = key_entry.clone();
         let key_remove_requested = key_remove_requested.clone();
+        let cs_switch = cs_switch.clone();
         apply_btn.connect_clicked(move |_| {
             let active = outputs_active(&app_rc);
             let new_canvas = (cw.value() as u32, ch.value() as u32, cfps.value() as u32);
@@ -2071,6 +2081,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                 WindowClose::Quit
             };
             app.global.tray.headless = ht_switch.is_active();
+            app.global.confirm_stream_start = cs_switch.is_active();
             let global_copy: GlobalConfig = app.global.clone();
             app.commit_profile();
             if let Err(e) = config::save_global(&global_copy) {
@@ -2610,7 +2621,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let app_rc = app_rc.clone();
         let overlay = toast_overlay.clone();
         stream_button.connect_clicked(move |_| {
-            let res = { app_rc.borrow_mut().do_stream_action("toggle") };
+            let res = crate::app::request_stream_action(&app_rc, "toggle", None);
             if let Err(e) = res {
                 toast(&overlay, &e);
             }

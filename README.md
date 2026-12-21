@@ -60,10 +60,13 @@ Global settings live in `~/.config/camerino/config.toml`:
 ```toml
 active_profile = "default"
 on_window_close = "background" # "background" or "quit"
+confirm_stream_start = true # ask for confirmation before starting a Stream
 
 [tray]
 headless = true # show the tray icon for headless instances
 ```
+
+`confirm_stream_start` is also available in **Preferences** as **Confirm before starting streaming**. When enabled (the default, including for existing configs that omit the key), every attempt to start a Stream shows a confirmation dialog; when disabled, Streams start immediately from every entry point.
 
 Named profiles live in `~/.config/camerino/profiles/<name>.toml` (created with `0600` permissions). Each profile holds its canvas, Studio Mode, profile-level Sources, scenes with their Source Placements, audio channels and filters, transitions, and output settings. A Source is defined once per profile and can be placed in several scenes; each placement keeps its own position, size, crop, opacity, visibility and layer order (at most one placement per Source and scene), while the Source's content, type settings and runtime are shared. Legacy profiles that stored full sources inline in scenes are migrated automatically on load and saved in the new shape on the next edit. Profiles are saved automatically whenever the GUI edits them.
 
@@ -97,6 +100,7 @@ camerino --help
 - Commands that need the engine (`record`, `stream`, `scene`) automatically start a background headless instance if none is running. `status` and `quit` report when nothing is running without starting it.
 - The GUI and CLI share one process over `$XDG_RUNTIME_DIR/camerino.sock`.
 - `quit` and `on_window_close = "quit"` stop active outputs cleanly before exiting (recording files are finalized).
+- Starting a Stream (`stream start`, or `stream toggle` while idle) asks for confirmation in the Camerino window when `confirm_stream_start = true`; the window is presented if the instance is hidden or headless, and the CLI waits for the answer. Confirming prints `Stream started`; cancelling (Cancel, Esc, or closing/hiding the window) prints `Stream start cancelled` and exits with status 1. A second start request while the dialog is open fails immediately with `A streaming confirmation is already open`. `stream stop` and `stream toggle` while streaming never ask.
 
 ### niri keybind examples
 
@@ -126,7 +130,7 @@ binds {
 
 - A hidden GUI with `on_window_close = "background"` registers a StatusNotifierItem tray icon; it disappears while the window is visible and returns when the window is closed to the background.
 - A headless instance registers the same tray icon when `tray.headless = true`.
-- Menu: **Open**, **Start/Stop Recording**, **Start/Stop Streaming**, **Quit**. Left click opens the window. The icon and tooltip reflect idle, recording, streaming or both.
+- Menu: **Open**, **Start/Stop Recording**, **Start/Stop Streaming**, **Quit**. Left click opens the window. The icon and tooltip reflect idle, recording, streaming or both. **Start Streaming** follows the same confirmation rule as the header button, showing the window with the dialog when the instance is hidden or headless.
 - If no StatusNotifierWatcher is available the icon is skipped silently.
 
 ### Browser audio note

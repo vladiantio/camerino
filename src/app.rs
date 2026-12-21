@@ -12,9 +12,12 @@ use crate::secrets;
 use crate::tray::{TrayAction, TrayManager, TrayState};
 use gio::prelude::*;
 use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -26,6 +29,11 @@ pub fn next_id(prefix: &str) -> String {
         .map(|d| d.as_millis() as u64 % 100000)
         .unwrap_or(0);
     format!("{prefix}-{t}-{n}")
+}
+
+pub struct PendingStreamConfirm {
+    pub dialog: adw::AlertDialog,
+    pub reply: Option<SyncSender<Response>>,
 }
 
 pub struct App {
@@ -46,6 +54,7 @@ pub struct App {
     pub profile_rev: u64,
     pub selected_source_id: Option<String>,
     pub selected_audio_channel: Option<String>,
+    pub pending_stream_confirm: Option<PendingStreamConfirm>,
 }
 
 impl App {
@@ -80,6 +89,7 @@ impl App {
             profile_rev: 1,
             selected_source_id: None,
             selected_audio_channel: None,
+            pending_stream_confirm: None,
         };
         Ok(Rc::new(RefCell::new(app)))
     }
@@ -179,37 +189,28 @@ impl App {
         }
     }
 
-    pub fn do_stream_action(&mut self, action: &str) -> Result<String, String> {
-        let action = if action.is_empty() { "toggle" } else { action };
-        match action {
-            "start" => {
-                self.migrate_stream_key_if_needed()?;
-                let key = secrets::get_stream_key(&self.profile_name)?.unwrap_or_default();
-                self.engine.start_stream(&key)?;
-                notify("Stream started", "Streaming to the configured RTMP server");
-                Ok("Stream started".to_string())
-            }
-            "stop" => {
-                self.engine.stop_stream()?;
-                notify("Stream stopped", "Streaming stopped");
-                Ok("Stream stopped".to_string())
-            }
-            "toggle" => {
-                if self.engine.stream.is_some() {
-                    self.do_stream_action("stop")
-                } else {
-                    self.do_stream_action("start")
-                }
-            }
-            other => Err(format!(
-                "Unknown streaming action '{other}' (use start, stop or toggle)"
-            )),
-        }
+    pub fn start_stream_now(&mut self) -> Result<String, String> {
+        self.migrate_stream_key_if_needed()?;
+        let key = secrets::get_stream_key(&self.profile_name)?.unwrap_or_default();
+        self.engine.start_stream(&key)?;
+        notify("Stream started", "Streaming to the configured RTMP server");
+        Ok("Stream started".to_string())
+    }
+
+    pub fn stop_stream_now(&mut self) -> Result<String, String> {
+        self.engine.stop_stream()?;
+        notify("Stream stopped", "Streaming stopped");
+        Ok("Stream stopped".to_string())
     }
 
     pub fn switch_profile(&mut self, name: &str) -> Result<String, String> {
         if self.engine.has_active_outputs() {
             return Err("Cannot switch profiles while recording or streaming".to_string());
+        }
+        if self.pending_stream_confirm.is_some() {
+            return Err(
+                "Cannot switch profiles while a streaming confirmation is open".to_string(),
+            );
         }
         let name = config::sanitize_profile_name(name)?;
         let mut profile = config::load_profile(&name)?;
@@ -548,10 +549,24 @@ impl App {
     }
 
     pub fn hide_window(&mut self) {
+        self.cancel_pending_stream_confirm();
         if let Some(ui) = self.ui.as_ref() {
             ui.window.set_visible(false);
         }
         self.window_visible = false;
+    }
+
+    fn cancel_pending_stream_confirm(&mut self) {
+        let Some(pending) = self.pending_stream_confirm.take() else {
+            return;
+        };
+        if let Some(tx) = pending.reply {
+            let _ = tx.send(Response::err("Stream start cancelled"));
+        }
+        let dialog = pending.dialog;
+        glib::idle_add_local_once(move || {
+            dialog.force_close();
+        });
     }
 
     pub fn shutdown(&mut self) {
@@ -559,6 +574,7 @@ impl App {
             return;
         }
         self.quitting = true;
+        self.cancel_pending_stream_confirm();
         if self.engine.recording.is_some() {
             let _ = self.engine.stop_recording();
         }
@@ -628,13 +644,10 @@ impl App {
                     Err(e) => Response::err(e),
                 }
             }
-            Request::Stream { action } => {
-                let result = { app_rc.borrow_mut().do_stream_action(&action) };
-                match result {
-                    Ok(msg) => Response::ok(msg),
-                    Err(e) => Response::err(e),
-                }
-            }
+            Request::Stream { action } => match request_stream_action(app_rc, &action, None) {
+                Ok(()) => Response::ok("Stream request handled"),
+                Err(e) => Response::err(e),
+            },
             Request::Scene { target, cut } => {
                 let result = { app_rc.borrow_mut().engine.scene_change(&target, cut) };
                 match result {
@@ -663,6 +676,134 @@ impl Drop for App {
         if let Some(id) = self.browser_sink_module.take() {
             devices::unload_module(&id);
         }
+    }
+}
+
+fn finish_stream_reply(
+    reply: Option<SyncSender<Response>>,
+    result: Result<String, String>,
+) -> Result<(), String> {
+    match reply {
+        Some(tx) => {
+            let resp = match result {
+                Ok(msg) => Response::ok(msg),
+                Err(e) => Response::err(e),
+            };
+            let _ = tx.send(resp);
+            Ok(())
+        }
+        None => result.map(|_| ()),
+    }
+}
+
+fn report_ui_error(app_rc: &Rc<RefCell<App>>, msg: &str) {
+    let overlay = app_rc.borrow().ui.as_ref().map(|u| u.toast_overlay.clone());
+    if let Some(overlay) = overlay {
+        overlay.add_toast(adw::Toast::new(msg));
+    } else {
+        notify("Camerino error", msg);
+    }
+}
+
+fn request_stream_start(
+    app_rc: &Rc<RefCell<App>>,
+    reply: Option<SyncSender<Response>>,
+) -> Result<(), String> {
+    let confirm = {
+        let app = app_rc.borrow();
+        if app.engine.stream.is_some() {
+            return finish_stream_reply(reply, Err("Already streaming".to_string()));
+        }
+        let url = app.profile.stream.url.trim().to_string();
+        if url.is_empty() {
+            return finish_stream_reply(reply, Err("Stream URL is not configured".to_string()));
+        }
+        if app.pending_stream_confirm.is_some() {
+            return finish_stream_reply(
+                reply,
+                Err("A streaming confirmation is already open".to_string()),
+            );
+        }
+        if app.global.confirm_stream_start {
+            Some((app.profile_name.clone(), url))
+        } else {
+            drop(app);
+            let res = app_rc.borrow_mut().start_stream_now();
+            return finish_stream_reply(reply, res);
+        }
+    };
+    let Some((profile_name, url)) = confirm else {
+        return Ok(());
+    };
+    App::show_window(app_rc);
+    let Some(parent) = app_rc.borrow().ui.as_ref().map(|u| u.window.clone()) else {
+        return finish_stream_reply(reply, Err("Camerino window is not available".to_string()));
+    };
+    let dialog = adw::AlertDialog::builder()
+        .heading("Start streaming?")
+        .body(format!("Stream profile \"{profile_name}\" to {url}?"))
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("start", "Start Streaming");
+    dialog.set_response_appearance("start", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    app_rc.borrow_mut().pending_stream_confirm = Some(PendingStreamConfirm {
+        dialog: dialog.clone(),
+        reply,
+    });
+    let app_rc_cb = app_rc.clone();
+    dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |choice| {
+        let pending = app_rc_cb.borrow_mut().pending_stream_confirm.take();
+        let Some(pending) = pending else {
+            return;
+        };
+        if choice.as_str() == "start" {
+            let res = app_rc_cb.borrow_mut().start_stream_now();
+            if let Err(e) = &res {
+                report_ui_error(&app_rc_cb, e);
+            }
+            if let Some(tx) = pending.reply {
+                let resp = match res {
+                    Ok(msg) => Response::ok(msg),
+                    Err(e) => Response::err(e),
+                };
+                let _ = tx.send(resp);
+            }
+        } else if let Some(tx) = pending.reply {
+            let _ = tx.send(Response::err("Stream start cancelled"));
+        }
+    });
+    Ok(())
+}
+
+pub fn request_stream_action(
+    app_rc: &Rc<RefCell<App>>,
+    action: &str,
+    reply: Option<SyncSender<Response>>,
+) -> Result<(), String> {
+    let action = if action.is_empty() { "toggle" } else { action };
+    match action {
+        "start" => request_stream_start(app_rc, reply),
+        "stop" => {
+            let res = app_rc.borrow_mut().stop_stream_now();
+            finish_stream_reply(reply, res)
+        }
+        "toggle" => {
+            let streaming = app_rc.borrow().engine.stream.is_some();
+            if streaming {
+                let res = app_rc.borrow_mut().stop_stream_now();
+                finish_stream_reply(reply, res)
+            } else {
+                request_stream_start(app_rc, reply)
+            }
+        }
+        other => finish_stream_reply(
+            reply,
+            Err(format!(
+                "Unknown streaming action '{other}' (use start, stop or toggle)"
+            )),
+        ),
     }
 }
 
@@ -695,12 +836,9 @@ pub fn handle_tray_actions(app_rc: &Rc<RefCell<App>>) {
                 );
             }
             TrayAction::ToggleStream => {
-                let _ = App::handle_request(
-                    app_rc,
-                    Request::Stream {
-                        action: "toggle".into(),
-                    },
-                );
+                if let Err(e) = request_stream_action(app_rc, "toggle", None) {
+                    notify("Camerino error", &e);
+                }
             }
             TrayAction::Quit => {
                 let _ = App::handle_request(app_rc, Request::Quit);
@@ -715,8 +853,15 @@ pub fn process_control_requests(app_rc: &Rc<RefCell<App>>) {
         app.server.drain()
     };
     for item in incoming {
-        let resp = App::handle_request(app_rc, item.request);
-        let _ = item.reply.send(resp);
+        match item.request {
+            Request::Stream { action } => {
+                let _ = request_stream_action(app_rc, &action, Some(item.reply));
+            }
+            request => {
+                let resp = App::handle_request(app_rc, request);
+                let _ = item.reply.send(resp);
+            }
+        }
     }
 }
 

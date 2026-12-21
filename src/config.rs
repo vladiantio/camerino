@@ -32,6 +32,8 @@ pub struct GlobalConfig {
     pub active_profile: String,
     #[serde(default)]
     pub on_window_close: WindowClose,
+    #[serde(default = "default_true")]
+    pub confirm_stream_start: bool,
     #[serde(default)]
     pub tray: TrayConfig,
 }
@@ -41,6 +43,7 @@ impl Default for GlobalConfig {
         Self {
             active_profile: default_profile_name(),
             on_window_close: WindowClose::Background,
+            confirm_stream_start: true,
             tray: TrayConfig::default(),
         }
     }
@@ -1205,6 +1208,24 @@ mod tests {
         assert_eq!(parsed.stream.height, 0);
         assert_eq!(parsed.stream.fps, 0);
         assert_eq!(parsed.stream.bitrate_kbps, 6000);
+    }
+
+    #[test]
+    fn global_config_confirm_stream_start_defaults_and_roundtrips() {
+        let legacy: GlobalConfig = toml::from_str(
+            "active_profile = \"default\"\non_window_close = \"background\"\n[tray]\nheadless = true\n",
+        )
+        .unwrap();
+        assert!(legacy.confirm_stream_start);
+
+        let disabled: GlobalConfig =
+            toml::from_str("active_profile = \"default\"\nconfirm_stream_start = false\n").unwrap();
+        assert!(!disabled.confirm_stream_start);
+
+        let text = toml::to_string_pretty(&GlobalConfig::default()).unwrap();
+        assert!(text.contains("confirm_stream_start = true"));
+        let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
+        assert_eq!(roundtrip, GlobalConfig::default());
     }
 
     #[test]
