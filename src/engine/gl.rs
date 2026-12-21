@@ -1,0 +1,322 @@
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ptr;
+
+pub const FLAG_PREMULT: c_int = 1;
+pub const FLAG_SWIZZLE: c_int = 2;
+pub const FLAG_FLIP: c_int = 4;
+pub const FLAG_OPAQUE: c_int = 8;
+pub const FLAG_COPY: c_int = 16;
+
+#[repr(C)]
+pub struct CamerinoGL {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct CamerinoTarget {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn camerino_gl_create(render_node: *const c_char) -> *mut CamerinoGL;
+    fn camerino_gl_destroy(gl: *mut CamerinoGL);
+    fn camerino_gl_last_error() -> *const c_char;
+    fn camerino_gl_make_current(gl: *mut CamerinoGL) -> c_int;
+    fn camerino_gl_egl_display(gl: *mut CamerinoGL) -> *mut c_void;
+    fn camerino_gl_drm_card(gl: *mut CamerinoGL) -> *const c_char;
+    fn camerino_gl_drm_render_node(gl: *mut CamerinoGL) -> *const c_char;
+
+    fn camerino_gl_target_new(gl: *mut CamerinoGL, w: c_int, h: c_int) -> *mut CamerinoTarget;
+    fn camerino_gl_target_resize(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        w: c_int,
+        h: c_int,
+    );
+
+    fn camerino_gl_bind_target(gl: *mut CamerinoGL, target: *mut CamerinoTarget);
+    fn camerino_gl_clear(gl: *mut CamerinoGL, r: f32, g: f32, b: f32, a: f32);
+    fn camerino_gl_draw_texture(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        texture: u32,
+        tex_w: f32,
+        tex_h: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+    );
+    fn camerino_gl_draw_target_ex(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        source: *mut CamerinoTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+    );
+    fn camerino_gl_texture_create(
+        gl: *mut CamerinoGL,
+        w: c_int,
+        h: c_int,
+        pixels: *const c_void,
+    ) -> u32;
+    fn camerino_gl_texture_update(
+        gl: *mut CamerinoGL,
+        texture: u32,
+        w: c_int,
+        h: c_int,
+        pixels: *const c_void,
+    );
+    fn camerino_gl_texture_destroy(gl: *mut CamerinoGL, texture: u32);
+    fn camerino_gl_texture_bind_egl_image(
+        gl: *mut CamerinoGL,
+        texture: u32,
+        egl_image: *mut c_void,
+    ) -> c_int;
+    fn camerino_gl_read_target(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        dst: *mut u8,
+    ) -> c_int;
+}
+
+pub unsafe fn raw_make_current(ptr: *mut CamerinoGL) {
+    camerino_gl_make_current(ptr);
+}
+
+pub fn last_gl_error() -> String {
+    unsafe {
+        let p = camerino_gl_last_error();
+        if p.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}
+
+pub struct GlEngine {
+    ptr: *mut CamerinoGL,
+}
+
+impl GlEngine {
+    pub fn new(render_node: &str) -> Result<Self, String> {
+        let c = CString::new(render_node).map_err(|e| e.to_string())?;
+        let ptr = unsafe { camerino_gl_create(c.as_ptr()) };
+        if ptr.is_null() {
+            return Err(format!(
+                "Failed to initialize OpenGL/EGL: {}",
+                last_gl_error()
+            ));
+        }
+        Ok(Self { ptr })
+    }
+
+    pub fn raw(&self) -> *mut CamerinoGL {
+        self.ptr
+    }
+
+    pub fn make_current(&self) {
+        unsafe {
+            camerino_gl_make_current(self.ptr);
+        }
+    }
+
+    pub fn egl_display(&self) -> *mut c_void {
+        unsafe { camerino_gl_egl_display(self.ptr) }
+    }
+
+    pub fn drm_card(&self) -> String {
+        unsafe {
+            let p = camerino_gl_drm_card(self.ptr);
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    pub fn drm_render_node(&self) -> String {
+        unsafe {
+            let p = camerino_gl_drm_render_node(self.ptr);
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    pub fn target_new(&self, w: u32, h: u32) -> GlTarget {
+        let ptr = unsafe { camerino_gl_target_new(self.ptr, w as c_int, h as c_int) };
+        GlTarget {
+            ptr,
+            gl: self.ptr,
+            width: w,
+            height: h,
+        }
+    }
+
+    pub fn bind_target(&self, target: Option<&GlTarget>) {
+        unsafe {
+            camerino_gl_bind_target(self.ptr, target.map(|t| t.ptr).unwrap_or(ptr::null_mut()));
+        }
+    }
+
+    pub fn clear(&self, r: f32, g: f32, b: f32, a: f32) {
+        unsafe {
+            camerino_gl_clear(self.ptr, r, g, b, a);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_texture(
+        &self,
+        target: &GlTarget,
+        texture: u32,
+        tex_w: f32,
+        tex_h: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_texture(
+                self.ptr, target.ptr, texture, tex_w, tex_h, x, y, w, h, crop_l, crop_t, crop_r,
+                crop_b, opacity, flags, scale,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_target_ex(
+        &self,
+        target: &GlTarget,
+        source: &GlTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_target_ex(
+                self.ptr, target.ptr, source.ptr, x, y, w, h, crop_l, crop_t, crop_r, crop_b,
+                opacity, flags, scale,
+            );
+        }
+    }
+
+    pub fn texture_create(&self, w: u32, h: u32, pixels: &[u8]) -> u32 {
+        unsafe {
+            camerino_gl_texture_create(
+                self.ptr,
+                w as c_int,
+                h as c_int,
+                if pixels.is_empty() {
+                    ptr::null()
+                } else {
+                    pixels.as_ptr() as *const c_void
+                },
+            )
+        }
+    }
+
+    pub fn texture_update(&self, texture: u32, w: u32, h: u32, pixels: &[u8]) {
+        unsafe {
+            camerino_gl_texture_update(
+                self.ptr,
+                texture,
+                w as c_int,
+                h as c_int,
+                if pixels.is_empty() {
+                    ptr::null()
+                } else {
+                    pixels.as_ptr() as *const c_void
+                },
+            );
+        }
+    }
+
+    pub fn texture_destroy(&self, texture: u32) {
+        if texture != 0 {
+            unsafe {
+                camerino_gl_texture_destroy(self.ptr, texture);
+            }
+        }
+    }
+
+    pub fn texture_bind_egl_image(&self, texture: u32, egl_image: *mut c_void) -> bool {
+        unsafe { camerino_gl_texture_bind_egl_image(self.ptr, texture, egl_image) != 0 }
+    }
+
+    pub fn read_target(&self, target: &GlTarget, dst: &mut [u8]) -> bool {
+        let need = target.width as usize * target.height as usize * 4;
+        if dst.len() < need {
+            return false;
+        }
+        unsafe { camerino_gl_read_target(self.ptr, target.ptr, dst.as_mut_ptr()) != 0 }
+    }
+}
+
+impl Drop for GlEngine {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { camerino_gl_destroy(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+pub struct GlTarget {
+    ptr: *mut CamerinoTarget,
+    gl: *mut CamerinoGL,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl GlTarget {
+    pub fn resize(&mut self, w: u32, h: u32) {
+        let w = w.max(1);
+        let h = h.max(1);
+        if self.width == w && self.height == h {
+            return;
+        }
+        unsafe {
+            camerino_gl_target_resize(self.gl, self.ptr, w as c_int, h as c_int);
+        }
+        self.width = w;
+        self.height = h;
+    }
+}

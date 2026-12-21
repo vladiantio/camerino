@@ -1,0 +1,684 @@
+use crate::config::{recording_directory, Profile, RecordingConfig};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+type SpawnOutput = (Child, Option<ChildStdin>, Vec<File>, Vec<JoinHandle<()>>);
+type VideoChannel = (SyncSender<Arc<Vec<u8>>>, Receiver<Arc<Vec<u8>>>);
+
+#[derive(Clone, Debug)]
+pub enum OutputKind {
+    Recording { path: PathBuf },
+    Stream,
+}
+
+pub struct OutputHandle {
+    pub kind: OutputKind,
+    pub paused: bool,
+    pub started_at: Instant,
+    pub paused_total: Duration,
+    pub paused_since: Option<Instant>,
+    pub video_tx: Option<SyncSender<Arc<Vec<u8>>>>,
+    pub audio_txs: Vec<Sender<Vec<f32>>>,
+    pub paused_flag: Arc<AtomicBool>,
+    pub fps: u32,
+    pub frame_accumulator: f64,
+    threads: Vec<JoinHandle<()>>,
+    child: Child,
+}
+
+impl OutputHandle {
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        let now = Instant::now();
+        let running = now.saturating_duration_since(self.started_at);
+        let mut paused = self.paused_total;
+        if let Some(since) = self.paused_since {
+            paused += now.saturating_duration_since(since);
+        }
+        running.saturating_sub(paused)
+    }
+
+    pub fn pause(&mut self) {
+        if !self.paused {
+            self.paused = true;
+            self.paused_since = Some(Instant::now());
+            self.paused_flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if self.paused {
+            if let Some(since) = self.paused_since.take() {
+                self.paused_total += Instant::now().saturating_duration_since(since);
+            }
+            self.paused = false;
+            self.paused_flag.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn should_emit_frame(&mut self, canvas_fps: u32) -> bool {
+        if self.paused {
+            return false;
+        }
+        let ratio = self.fps as f64 / canvas_fps.max(1) as f64;
+        if ratio >= 0.999 {
+            return true;
+        }
+        self.frame_accumulator += ratio;
+        if self.frame_accumulator >= 0.999 {
+            self.frame_accumulator -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn send_video(&self, frame: Arc<Vec<u8>>) {
+        if let Some(tx) = &self.video_tx {
+            let _ = tx.try_send(frame);
+        }
+    }
+
+    pub fn stop(mut self) {
+        self.video_tx.take();
+        self.audio_txs.clear();
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+        // Give ffmpeg a moment to finalize the file.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn make_pipe() -> io::Result<(OwnedFd, File)> {
+    let mut fds = [0i32; 2];
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write = unsafe { File::from_raw_fd(fds[1]) };
+    Ok((read, write))
+}
+
+fn write_f32_block(file: &mut File, block: &[f32]) -> io::Result<()> {
+    let bytes = unsafe { std::slice::from_raw_parts(block.as_ptr() as *const u8, block.len() * 4) };
+    file.write_all(bytes)
+}
+
+fn spawn_ffmpeg(args: &[String], pipe_count: usize) -> Result<SpawnOutput, String> {
+    let mut read_ends: Vec<OwnedFd> = Vec::new();
+    let mut write_ends: Vec<File> = Vec::new();
+    for _ in 0..pipe_count {
+        let (r, w) = make_pipe().map_err(|e| format!("pipe failed: {e}"))?;
+        read_ends.push(r);
+        write_ends.push(w);
+    }
+    let raw_fds: Vec<RawFd> = read_ends.iter().map(|fd| fd.as_raw_fd()).collect();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(args);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut saved: Vec<RawFd> = Vec::with_capacity(raw_fds.len());
+            for (i, fd) in raw_fds.iter().enumerate() {
+                let high = libc::fcntl(*fd, libc::F_DUPFD, 100 + i as i32);
+                if high < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                saved.push(high);
+            }
+            for (i, fd) in saved.iter().enumerate() {
+                let target = 3 + i as i32;
+                if libc::dup2(*fd, target) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::fcntl(target, libc::F_SETFD, 0);
+            }
+            for fd in saved {
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
+    drop(read_ends);
+    let stdin = child.stdin.take();
+    Ok((child, stdin, write_ends, Vec::new()))
+}
+
+fn append_video_codec_args(
+    args: &mut Vec<String>,
+    codec: &str,
+    recording: bool,
+    fps: u32,
+    keyframe_seconds: u32,
+    bitrate_kbps: u32,
+    cq: u32,
+) {
+    let gop = fps.max(1) * keyframe_seconds.max(1);
+    let codec = match codec {
+        "hevc_nvenc" => "hevc_nvenc",
+        "libx264" => "libx264",
+        _ => "h264_nvenc",
+    };
+    if recording {
+        match codec {
+            "hevc_nvenc" => {
+                args.extend(
+                    [
+                        "-c:v",
+                        "hevc_nvenc",
+                        "-preset",
+                        "p4",
+                        "-rc",
+                        "vbr",
+                        "-cq",
+                        &cq.to_string(),
+                        "-b:v",
+                        "0",
+                        "-g",
+                        &gop.to_string(),
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-tag:v",
+                        "hvc1",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
+                );
+            }
+            "libx264" => {
+                args.extend(
+                    [
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "medium",
+                        "-crf",
+                        &cq.to_string(),
+                        "-g",
+                        &gop.to_string(),
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
+                );
+            }
+            _ => {
+                args.extend(
+                    [
+                        "-c:v",
+                        "h264_nvenc",
+                        "-preset",
+                        "p4",
+                        "-rc",
+                        "vbr",
+                        "-cq",
+                        &cq.to_string(),
+                        "-b:v",
+                        "0",
+                        "-g",
+                        &gop.to_string(),
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
+                );
+            }
+        }
+    } else {
+        let bitrate = format!("{bitrate_kbps}k");
+        let maxrate = format!("{bitrate_kbps}k");
+        let bufsize = format!("{}k", bitrate_kbps * 2);
+        match codec {
+            "hevc_nvenc" => {
+                args.extend(
+                    [
+                        "-c:v",
+                        "hevc_nvenc",
+                        "-preset",
+                        "p4",
+                        "-rc",
+                        "cbr",
+                        "-b:v",
+                        &bitrate,
+                        "-maxrate",
+                        &maxrate,
+                        "-bufsize",
+                        &bufsize,
+                        "-g",
+                        &gop.to_string(),
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
+                );
+            }
+            "libx264" => {
+                args.extend(
+                    [
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-b:v",
+                        &bitrate,
+                        "-maxrate",
+                        &maxrate,
+                        "-bufsize",
+                        &bufsize,
+                        "-g",
+                        &gop.to_string(),
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
+                );
+            }
+            _ => {
+                args.extend(
+                    [
+                        "-c:v",
+                        "h264_nvenc",
+                        "-preset",
+                        "p4",
+                        "-tune",
+                        "hq",
+                        "-rc",
+                        "cbr",
+                        "-b:v",
+                        &bitrate,
+                        "-maxrate",
+                        &maxrate,
+                        "-bufsize",
+                        &bufsize,
+                        "-g",
+                        &gop.to_string(),
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
+                );
+            }
+        }
+    }
+}
+
+fn pad_to_four(n: u32) -> u32 {
+    let r = n % 4;
+    if r == 0 {
+        n
+    } else {
+        n + (4 - r)
+    }
+}
+
+pub fn start_recording(
+    profile: &Profile,
+    track_channels: Vec<(String, String)>, // (id, name) for optional separate tracks
+) -> Result<OutputHandle, String> {
+    let rec = &profile.recording;
+    let canvas = &profile.canvas;
+    let out_w = if rec.width > 0 {
+        rec.width
+    } else {
+        canvas.width
+    };
+    let out_h = if rec.height > 0 {
+        rec.height
+    } else {
+        canvas.height
+    };
+    let out_w = pad_to_four(out_w.max(2));
+    let out_h = pad_to_four(out_h.max(2));
+    let fps = rec.fps.max(1);
+
+    let dir = recording_directory(rec);
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let path = unique_recording_path(&dir, rec);
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+
+    let tracks: Vec<(String, String)> = if rec.separate_audio_tracks {
+        track_channels
+    } else {
+        Vec::new()
+    };
+    let audio_inputs = 1 + tracks.len();
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "warning".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pixel_format".into(),
+        "rgba".into(),
+        "-video_size".into(),
+        format!("{}x{}", canvas.width, canvas.height),
+        "-framerate".into(),
+        fps.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
+    for i in 0..audio_inputs {
+        args.extend([
+            "-f".into(),
+            "f32le".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+            "-i".into(),
+            format!("pipe:{}", 3 + i),
+        ]);
+    }
+    args.extend(["-map".into(), "0:v:0".into()]);
+    if out_w != pad_to_four(canvas.width) || out_h != pad_to_four(canvas.height) {
+        // Always scale explicitly when target differs from canvas (even unaligned sizes).
+        if out_w != canvas.width || out_h != canvas.height {
+            args.extend(["-vf".into(), format!("scale={out_w}:{out_h}:flags=bicubic")]);
+        }
+    }
+    append_video_codec_args(
+        &mut args,
+        &rec.codec,
+        true,
+        fps,
+        rec.fps.max(1) / fps.max(1) * 2,
+        rec.audio_bitrate_kbps,
+        rec.cq,
+    );
+    // Map mixed audio and optional separate tracks.
+    args.extend([
+        "-map".into(),
+        "1:a:0".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{}k", rec.audio_bitrate_kbps),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+    ]);
+    for (i, (_, name)) in tracks.iter().enumerate() {
+        let input_idx = 2 + i;
+        args.extend([
+            "-map".into(),
+            format!("{input_idx}:a:0"),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", rec.audio_bitrate_kbps),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+            format!("-metadata:s:a:{}", i + 1),
+            format!("title={name}"),
+        ]);
+    }
+    args.extend([
+        "-movflags".into(),
+        "+frag_keyframe+empty_moov+default_base_moof".into(),
+        "-f".into(),
+        "mp4".into(),
+        "-y".into(),
+        path.to_string_lossy().into_owned(),
+    ]);
+
+    let (mut child, stdin, write_ends, _) = spawn_ffmpeg(&args, audio_inputs)?;
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let (video_tx, video_rx): VideoChannel = sync_channel(2);
+    let mut threads = Vec::new();
+    if let Some(mut stdin) = stdin {
+        threads.push(
+            thread::Builder::new()
+                .name("camerino-rec-video".into())
+                .spawn(move || {
+                    while let Ok(frame) = video_rx.recv() {
+                        if stdin.write_all(frame.as_slice()).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = stdin.flush();
+                })
+                .map_err(|e| format!("thread spawn failed: {e}"))?,
+        );
+    }
+    let mut audio_txs = Vec::new();
+    for (idx, mut file) in write_ends.into_iter().enumerate() {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        audio_txs.push(tx);
+        let paused = paused_flag.clone();
+        threads.push(
+            thread::Builder::new()
+                .name(format!("camerino-rec-audio-{idx}"))
+                .spawn(move || {
+                    while let Ok(block) = rx.recv() {
+                        if paused.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if write_f32_block(&mut file, &block).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("thread spawn failed: {e}"))?,
+        );
+    }
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!("ffmpeg exited immediately with status {status}"));
+    }
+    Ok(OutputHandle {
+        kind: OutputKind::Recording { path },
+        paused: false,
+        started_at: Instant::now(),
+        paused_total: Duration::ZERO,
+        paused_since: None,
+        video_tx: Some(video_tx),
+        audio_txs,
+        paused_flag,
+        fps,
+        frame_accumulator: 0.0,
+        threads,
+        child,
+    })
+}
+
+pub fn start_stream(profile: &Profile) -> Result<OutputHandle, String> {
+    let stream = &profile.stream;
+    let canvas = &profile.canvas;
+    let url = stream.url.trim();
+    if url.is_empty() {
+        return Err("Stream URL is not configured".to_string());
+    }
+    let key = stream.key.trim();
+    let target = if key.is_empty() {
+        url.to_string()
+    } else {
+        format!("{}/{}", url.trim_end_matches('/'), key)
+    };
+    let out_w = pad_to_four(stream.width.max(2));
+    let out_h = pad_to_four(stream.height.max(2));
+    let fps = stream.fps.max(1);
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "warning".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pixel_format".into(),
+        "rgba".into(),
+        "-video_size".into(),
+        format!("{}x{}", canvas.width, canvas.height),
+        "-framerate".into(),
+        fps.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+        "-f".into(),
+        "f32le".into(),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+        "-i".into(),
+        "pipe:3".into(),
+        "-map".into(),
+        "0:v:0".into(),
+    ];
+    if out_w != canvas.width || out_h != canvas.height {
+        args.extend(["-vf".into(), format!("scale={out_w}:{out_h}:flags=bicubic")]);
+    }
+    append_video_codec_args(
+        &mut args,
+        &stream.codec,
+        false,
+        fps,
+        stream.keyframe_seconds,
+        stream.bitrate_kbps,
+        profile.recording.cq,
+    );
+    args.extend([
+        "-map".into(),
+        "1:a:0".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{}k", stream.audio_bitrate_kbps),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+        "-f".into(),
+        "flv".into(),
+        "-flvflags".into(),
+        "no_duration_filesize".into(),
+        target,
+    ]);
+
+    let (mut child, stdin, write_ends, _) = spawn_ffmpeg(&args, 1)?;
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let (video_tx, video_rx): VideoChannel = sync_channel(2);
+    let mut threads = Vec::new();
+    if let Some(mut stdin) = stdin {
+        threads.push(
+            thread::Builder::new()
+                .name("camerino-stream-video".into())
+                .spawn(move || {
+                    while let Ok(frame) = video_rx.recv() {
+                        if stdin.write_all(frame.as_slice()).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = stdin.flush();
+                })
+                .map_err(|e| format!("thread spawn failed: {e}"))?,
+        );
+    }
+    let mut audio_txs = Vec::new();
+    for (idx, mut file) in write_ends.into_iter().enumerate() {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        audio_txs.push(tx);
+        threads.push(
+            thread::Builder::new()
+                .name(format!("camerino-stream-audio-{idx}"))
+                .spawn(move || {
+                    while let Ok(block) = rx.recv() {
+                        if write_f32_block(&mut file, &block).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("thread spawn failed: {e}"))?,
+        );
+    }
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!("ffmpeg exited immediately with status {status}"));
+    }
+    Ok(OutputHandle {
+        kind: OutputKind::Stream,
+        paused: false,
+        started_at: Instant::now(),
+        paused_total: Duration::ZERO,
+        paused_since: None,
+        video_tx: Some(video_tx),
+        audio_txs,
+        paused_flag,
+        fps,
+        frame_accumulator: 0.0,
+        threads,
+        child,
+    })
+}
+
+pub fn unique_recording_path(dir: &Path, rec: &RecordingConfig) -> PathBuf {
+    let pattern = if rec.filename_pattern.trim().is_empty() {
+        "camerino-%Y-%m-%d_%H-%M-%S.mp4"
+    } else {
+        rec.filename_pattern.trim()
+    };
+    let stamp = glib::DateTime::now_local()
+        .ok()
+        .and_then(|dt| dt.format(pattern).ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "camerino-recording.mp4".to_string());
+    let mut name = stamp;
+    if !name.ends_with(".mp4") {
+        name.push_str(".mp4");
+    }
+    let candidate = dir.join(&name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = candidate
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("camerino");
+    for i in 1..1000 {
+        let p = dir.join(format!("{stem}-{i}.mp4"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    candidate
+}

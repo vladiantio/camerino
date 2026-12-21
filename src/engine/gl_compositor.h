@@ -1,0 +1,58 @@
+#ifndef CAMERINO_GL_COMPOSITOR_H
+#define CAMERINO_GL_COMPOSITOR_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CAM_FLAG_PREMULT 1
+#define CAM_FLAG_SWIZZLE 2
+#define CAM_FLAG_FLIP 4
+#define CAM_FLAG_OPAQUE 8
+#define CAM_FLAG_COPY 16
+
+typedef struct CamerinoGL CamerinoGL;
+typedef struct CamerinoTarget CamerinoTarget;
+
+CamerinoGL *camerino_gl_create(const char *render_node);
+void camerino_gl_destroy(CamerinoGL *gl);
+const char *camerino_gl_last_error(void);
+int camerino_gl_make_current(CamerinoGL *gl);
+void *camerino_gl_egl_display(CamerinoGL *gl);
+const char *camerino_gl_drm_card(CamerinoGL *gl);
+const char *camerino_gl_drm_render_node(CamerinoGL *gl);
+
+CamerinoTarget *camerino_gl_target_new(CamerinoGL *gl, int w, int h);
+void camerino_gl_target_destroy(CamerinoGL *gl, CamerinoTarget *target);
+void camerino_gl_target_resize(CamerinoGL *gl, CamerinoTarget *target, int w, int h);
+uint32_t camerino_gl_target_texture(CamerinoTarget *target);
+int camerino_gl_target_width(CamerinoTarget *target);
+int camerino_gl_target_height(CamerinoTarget *target);
+
+void camerino_gl_bind_target(CamerinoGL *gl, CamerinoTarget *target);
+void camerino_gl_clear(CamerinoGL *gl, float r, float g, float b, float a);
+void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
+                              uint32_t texture, float tex_w, float tex_h,
+                              float x, float y, float w, float h,
+                              float crop_l, float crop_t, float crop_r, float crop_b,
+                              float opacity, int flags, float scale);
+void camerino_gl_draw_target(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
+                             float x, float y, float w, float h, float opacity, float scale);
+void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
+                                float x, float y, float w, float h,
+                                float crop_l, float crop_t, float crop_r, float crop_b,
+                                float opacity, int flags, float scale);
+
+uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pixels);
+void camerino_gl_texture_update(CamerinoGL *gl, uint32_t texture, int w, int h, const void *pixels);
+void camerino_gl_texture_destroy(CamerinoGL *gl, uint32_t texture);
+int camerino_gl_texture_bind_egl_image(CamerinoGL *gl, uint32_t texture, void *egl_image);
+int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

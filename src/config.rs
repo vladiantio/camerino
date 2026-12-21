@@ -1,0 +1,944 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowClose {
+    #[default]
+    Background,
+    Quit,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TrayConfig {
+    #[serde(default = "default_true")]
+    pub headless: bool,
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self { headless: true }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GlobalConfig {
+    #[serde(default = "default_profile_name")]
+    pub active_profile: String,
+    #[serde(default)]
+    pub on_window_close: WindowClose,
+    #[serde(default)]
+    pub tray: TrayConfig,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            active_profile: default_profile_name(),
+            on_window_close: WindowClose::Background,
+            tray: TrayConfig::default(),
+        }
+    }
+}
+
+fn default_profile_name() -> String {
+    "default".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_volume() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CanvasConfig {
+    #[serde(default = "default_canvas_width")]
+    pub width: u32,
+    #[serde(default = "default_canvas_height")]
+    pub height: u32,
+    #[serde(default = "default_canvas_fps")]
+    pub fps: u32,
+}
+
+fn default_canvas_width() -> u32 {
+    1920
+}
+fn default_canvas_height() -> u32 {
+    1080
+}
+fn default_canvas_fps() -> u32 {
+    60
+}
+
+impl Default for CanvasConfig {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SceneConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
+}
+
+impl SceneConfig {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            sources: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SourceKind {
+    SolidColor {
+        #[serde(default = "default_color")]
+        color: String,
+    },
+    Text {
+        #[serde(default)]
+        text: String,
+        #[serde(default = "default_font_family")]
+        font_family: String,
+        #[serde(default = "default_font_size")]
+        font_size: f32,
+        #[serde(default = "default_text_color")]
+        color: String,
+        #[serde(default)]
+        max_width: f32,
+    },
+    Image {
+        #[serde(default)]
+        path: String,
+    },
+    Media {
+        #[serde(default)]
+        path: String,
+        #[serde(default, rename = "loop")]
+        loop_playback: bool,
+    },
+    Browser {
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        css: String,
+        #[serde(default)]
+        js: String,
+        #[serde(default)]
+        transparent: bool,
+        #[serde(default)]
+        muted: bool,
+        #[serde(default = "default_browser_width")]
+        base_width: u32,
+        #[serde(default = "default_browser_height")]
+        base_height: u32,
+    },
+    Monitor {
+        #[serde(default)]
+        restore_token: Option<String>,
+    },
+    Window {
+        #[serde(default)]
+        restore_token: Option<String>,
+    },
+    Camera {
+        #[serde(default)]
+        node_id: u32,
+        #[serde(default)]
+        node_name: String,
+    },
+}
+
+fn default_color() -> String {
+    "#204a87".to_string()
+}
+fn default_text_color() -> String {
+    "#ffffff".to_string()
+}
+fn default_font_family() -> String {
+    "Sans".to_string()
+}
+fn default_font_size() -> f32 {
+    48.0
+}
+fn default_browser_width() -> u32 {
+    1280
+}
+fn default_browser_height() -> u32 {
+    720
+}
+fn default_opacity() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SourceConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub w: f32,
+    #[serde(default)]
+    pub h: f32,
+    #[serde(default)]
+    pub crop_left: f32,
+    #[serde(default)]
+    pub crop_top: f32,
+    #[serde(default)]
+    pub crop_right: f32,
+    #[serde(default)]
+    pub crop_bottom: f32,
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(flatten)]
+    pub kind: SourceKind,
+}
+
+impl SourceConfig {
+    pub fn new(id: String, name: String, kind: SourceKind, canvas_w: u32, canvas_h: u32) -> Self {
+        let (w, h) = match &kind {
+            SourceKind::Monitor { .. } | SourceKind::Window { .. } | SourceKind::Camera { .. } => {
+                (canvas_w as f32, canvas_h as f32)
+            }
+            SourceKind::SolidColor { .. } => (canvas_w as f32, canvas_h as f32),
+            SourceKind::Text { .. } => (640.0, 120.0),
+            SourceKind::Image { .. } => (640.0, 360.0),
+            SourceKind::Media { .. } => (960.0, 540.0),
+            SourceKind::Browser {
+                base_width,
+                base_height,
+                ..
+            } => (*base_width as f32, *base_height as f32),
+        };
+        Self {
+            id,
+            name,
+            visible: true,
+            x: ((canvas_w as f32 - w) / 2.0).max(0.0),
+            y: ((canvas_h as f32 - h) / 2.0).max(0.0),
+            w,
+            h,
+            crop_left: 0.0,
+            crop_top: 0.0,
+            crop_right: 0.0,
+            crop_bottom: 0.0,
+            opacity: 1.0,
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FilterConfig {
+    NoiseGate {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_gate_threshold")]
+        threshold_db: f32,
+        #[serde(default = "default_gate_attack")]
+        attack_ms: f32,
+        #[serde(default = "default_gate_release")]
+        release_ms: f32,
+    },
+    NoiseSuppression {
+        #[serde(default = "default_true")]
+        enabled: bool,
+    },
+    Compressor {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_comp_threshold")]
+        threshold_db: f32,
+        #[serde(default = "default_comp_ratio")]
+        ratio: f32,
+        #[serde(default = "default_comp_attack")]
+        attack_ms: f32,
+        #[serde(default = "default_comp_release")]
+        release_ms: f32,
+        #[serde(default)]
+        makeup_db: f32,
+    },
+}
+
+fn default_gate_threshold() -> f32 {
+    -40.0
+}
+fn default_gate_attack() -> f32 {
+    5.0
+}
+fn default_gate_release() -> f32 {
+    120.0
+}
+fn default_comp_threshold() -> f32 {
+    -18.0
+}
+fn default_comp_ratio() -> f32 {
+    3.0
+}
+fn default_comp_attack() -> f32 {
+    10.0
+}
+fn default_comp_release() -> f32 {
+    150.0
+}
+
+impl FilterConfig {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            FilterConfig::NoiseGate { .. } => "Noise Gate",
+            FilterConfig::NoiseSuppression { .. } => "Noise Suppression",
+            FilterConfig::Compressor { .. } => "Compressor",
+        }
+    }
+
+    pub fn new_noise_gate() -> Self {
+        Self::NoiseGate {
+            enabled: true,
+            threshold_db: default_gate_threshold(),
+            attack_ms: default_gate_attack(),
+            release_ms: default_gate_release(),
+        }
+    }
+
+    pub fn new_noise_suppression() -> Self {
+        Self::NoiseSuppression { enabled: true }
+    }
+
+    pub fn new_compressor() -> Self {
+        Self::Compressor {
+            enabled: true,
+            threshold_db: default_comp_threshold(),
+            ratio: default_comp_ratio(),
+            attack_ms: default_comp_attack(),
+            release_ms: default_comp_release(),
+            makeup_db: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioChannelKind {
+    System,
+    Microphone,
+    Media,
+    Browser,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AudioChannelConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: AudioChannelKind,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default = "default_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub monitor: bool,
+    #[serde(default)]
+    pub filters: Vec<FilterConfig>,
+}
+
+impl AudioChannelConfig {
+    pub fn new(
+        id: String,
+        name: String,
+        kind: AudioChannelKind,
+        device: Option<String>,
+        source_id: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            kind,
+            device,
+            source_id,
+            volume: 1.0,
+            muted: false,
+            monitor: false,
+            filters: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TransitionsConfig {
+    #[serde(default = "default_selected_transition")]
+    pub selected: String,
+    #[serde(default = "default_fade_ms")]
+    pub fade_duration_ms: u32,
+    #[serde(default = "default_slide_ms")]
+    pub slide_duration_ms: u32,
+    #[serde(default)]
+    pub stinger_path: String,
+    #[serde(default)]
+    pub stinger_transition_point_ms: u32,
+    #[serde(default = "default_true")]
+    pub stinger_audio: bool,
+}
+
+fn default_selected_transition() -> String {
+    "fade".to_string()
+}
+fn default_fade_ms() -> u32 {
+    300
+}
+fn default_slide_ms() -> u32 {
+    300
+}
+
+impl Default for TransitionsConfig {
+    fn default() -> Self {
+        Self {
+            selected: default_selected_transition(),
+            fade_duration_ms: default_fade_ms(),
+            slide_duration_ms: default_slide_ms(),
+            stinger_path: String::new(),
+            stinger_transition_point_ms: 0,
+            stinger_audio: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RecordingConfig {
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default = "default_recording_pattern")]
+    pub filename_pattern: String,
+    #[serde(default = "default_h264_encoder")]
+    pub codec: String,
+    #[serde(default = "default_record_cq")]
+    pub cq: u32,
+    #[serde(default = "default_canvas_fps")]
+    pub fps: u32,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default = "default_record_audio_kbps")]
+    pub audio_bitrate_kbps: u32,
+    #[serde(default)]
+    pub separate_audio_tracks: bool,
+}
+
+fn default_recording_pattern() -> String {
+    "camerino-%Y-%m-%d_%H-%M-%S.mp4".to_string()
+}
+fn default_h264_encoder() -> String {
+    "h264_nvenc".to_string()
+}
+fn default_record_cq() -> u32 {
+    20
+}
+fn default_record_audio_kbps() -> u32 {
+    192
+}
+
+impl Default for RecordingConfig {
+    fn default() -> Self {
+        Self {
+            directory: String::new(),
+            filename_pattern: default_recording_pattern(),
+            codec: default_h264_encoder(),
+            cq: default_record_cq(),
+            fps: default_canvas_fps(),
+            width: 0,
+            height: 0,
+            audio_bitrate_kbps: default_record_audio_kbps(),
+            separate_audio_tracks: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StreamConfig {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default = "default_h264_encoder")]
+    pub codec: String,
+    #[serde(default = "default_canvas_width")]
+    pub width: u32,
+    #[serde(default = "default_canvas_height")]
+    pub height: u32,
+    #[serde(default = "default_canvas_fps")]
+    pub fps: u32,
+    #[serde(default = "default_stream_kbps")]
+    pub bitrate_kbps: u32,
+    #[serde(default = "default_keyframe_seconds")]
+    pub keyframe_seconds: u32,
+    #[serde(default = "default_stream_audio_kbps")]
+    pub audio_bitrate_kbps: u32,
+}
+
+fn default_stream_kbps() -> u32 {
+    6000
+}
+fn default_keyframe_seconds() -> u32 {
+    2
+}
+fn default_stream_audio_kbps() -> u32 {
+    160
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            key: String::new(),
+            codec: default_h264_encoder(),
+            width: default_canvas_width(),
+            height: default_canvas_height(),
+            fps: default_canvas_fps(),
+            bitrate_kbps: default_stream_kbps(),
+            keyframe_seconds: default_keyframe_seconds(),
+            audio_bitrate_kbps: default_stream_audio_kbps(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Profile {
+    #[serde(default)]
+    pub canvas: CanvasConfig,
+    #[serde(default = "default_true")]
+    pub studio_mode: bool,
+    #[serde(default = "default_scenes")]
+    pub scenes: Vec<SceneConfig>,
+    #[serde(default)]
+    pub audio_channels: Vec<AudioChannelConfig>,
+    #[serde(default = "default_volume")]
+    pub master_volume: f32,
+    #[serde(default)]
+    pub master_muted: bool,
+    #[serde(default)]
+    pub transitions: TransitionsConfig,
+    #[serde(default)]
+    pub recording: RecordingConfig,
+    #[serde(default)]
+    pub stream: StreamConfig,
+}
+
+fn default_scenes() -> Vec<SceneConfig> {
+    vec![SceneConfig::new("scene-1", "Scene 1")]
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            canvas: CanvasConfig::default(),
+            studio_mode: true,
+            scenes: default_scenes(),
+            audio_channels: Vec::new(),
+            master_volume: 1.0,
+            master_muted: false,
+            transitions: TransitionsConfig::default(),
+            recording: RecordingConfig::default(),
+            stream: StreamConfig::default(),
+        }
+    }
+}
+
+impl Profile {
+    pub fn scene(&self, id: &str) -> Option<&SceneConfig> {
+        self.scenes.iter().find(|s| s.id == id)
+    }
+
+    pub fn scene_mut(&mut self, id: &str) -> Option<&mut SceneConfig> {
+        self.scenes.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn source(&self, id: &str) -> Option<&SourceConfig> {
+        self.scenes
+            .iter()
+            .flat_map(|s| s.sources.iter())
+            .find(|s| s.id == id)
+    }
+
+    pub fn remove_source(&mut self, id: &str) -> Option<SourceConfig> {
+        for scene in &mut self.scenes {
+            if let Some(pos) = scene.sources.iter().position(|s| s.id == id) {
+                let src = scene.sources.remove(pos);
+                // Drop audio channels tied to a removed Media source.
+                if matches!(src.kind, SourceKind::Media { .. }) {
+                    self.audio_channels
+                        .retain(|c| c.source_id.as_deref() != Some(id));
+                }
+                return Some(src);
+            }
+        }
+        None
+    }
+
+    pub fn ensure_browser_channel(&mut self) {
+        if !self
+            .audio_channels
+            .iter()
+            .any(|c| c.kind == AudioChannelKind::Browser)
+        {
+            self.audio_channels.push(AudioChannelConfig::new(
+                "browser".to_string(),
+                "Browser".to_string(),
+                AudioChannelKind::Browser,
+                Some("camerino_browser.monitor".to_string()),
+                None,
+            ));
+        }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CAMERINO_CONFIG_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("camerino");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".config").join("camerino")
+}
+
+pub fn global_config_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+pub fn profiles_dir() -> PathBuf {
+    config_dir().join("profiles")
+}
+
+pub fn profile_path(name: &str) -> Result<PathBuf, String> {
+    let name = sanitize_profile_name(name)?;
+    Ok(profiles_dir().join(format!("{name}.toml")))
+}
+
+pub fn sanitize_profile_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Profile name cannot be empty".to_string());
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == ' ' {
+            out.push(if ch == ' ' { '-' } else { ch });
+        } else {
+            return Err("Profile names may contain only letters, digits, '-' and '_'".to_string());
+        }
+    }
+    if out.len() > 64 {
+        return Err("Profile name is too long".to_string());
+    }
+    Ok(out)
+}
+
+fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
+    ));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+        file.sync_all().ok();
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, path).map_err(|e| format!("Failed to replace {}: {e}", path.display()))?;
+    Ok(())
+}
+
+pub fn save_global(global: &GlobalConfig) -> Result<(), String> {
+    let text = toml::to_string_pretty(global).map_err(|e| e.to_string())?;
+    atomic_write(&global_config_path(), &text)
+}
+
+pub fn load_global() -> GlobalConfig {
+    let path = global_config_path();
+    match fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).unwrap_or_default(),
+        Err(_) => GlobalConfig::default(),
+    }
+}
+
+pub fn list_profiles() -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(profiles_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    names.push(stem.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+pub fn load_profile(name: &str) -> Result<Profile, String> {
+    let name = sanitize_profile_name(name)?;
+    let path = profile_path(&name)?;
+    let text = fs::read_to_string(&path).map_err(|_| format!("Profile '{name}' does not exist"))?;
+    toml::from_str(&text).map_err(|e| format!("Invalid profile '{name}': {e}"))
+}
+
+pub fn save_profile(name: &str, profile: &Profile) -> Result<(), String> {
+    let name = sanitize_profile_name(name)?;
+    let path = profile_path(&name)?;
+    let text = toml::to_string_pretty(profile).map_err(|e| e.to_string())?;
+    atomic_write(&path, &text)
+}
+
+pub fn profile_exists(name: &str) -> bool {
+    profile_path(name).map(|p| p.exists()).unwrap_or(false)
+}
+
+pub fn create_profile(name: &str, profile: &Profile) -> Result<String, String> {
+    let name = sanitize_profile_name(name)?;
+    if profile_exists(&name) {
+        return Err(format!("Profile '{name}' already exists"));
+    }
+    save_profile(&name, profile)?;
+    Ok(name)
+}
+
+pub fn duplicate_profile(from: &str, to: &str) -> Result<String, String> {
+    let from = sanitize_profile_name(from)?;
+    let to = sanitize_profile_name(to)?;
+    let profile = load_profile(&from)?;
+    create_profile(&to, &profile)
+}
+
+pub fn rename_profile(old: &str, new: &str) -> Result<String, String> {
+    let old = sanitize_profile_name(old)?;
+    let new = sanitize_profile_name(new)?;
+    if old == new {
+        return Ok(new);
+    }
+    if !profile_exists(&old) {
+        return Err(format!("Profile '{old}' does not exist"));
+    }
+    if profile_exists(&new) {
+        return Err(format!("Profile '{new}' already exists"));
+    }
+    let profile = load_profile(&old)?;
+    save_profile(&new, &profile)?;
+    let old_path = profile_path(&old)?;
+    let _ = fs::remove_file(old_path);
+    if load_global().active_profile == old {
+        let mut global = load_global();
+        global.active_profile = new.clone();
+        save_global(&global)?;
+    }
+    Ok(new)
+}
+
+pub fn delete_profile(name: &str) -> Result<(), String> {
+    let name = sanitize_profile_name(name)?;
+    if profiles_dir().join(format!("{name}.toml")).exists() {
+        if load_global().active_profile == name {
+            return Err("Cannot delete the active profile".to_string());
+        }
+        if list_profiles().len() <= 1 {
+            return Err("Cannot delete the last profile".to_string());
+        }
+        fs::remove_file(profile_path(&name)?).map_err(|e| e.to_string())?;
+        Ok(())
+    } else {
+        Err(format!("Profile '{name}' does not exist"))
+    }
+}
+
+/// Ensures config directory, global config and at least one valid active profile exist.
+pub fn init_config() -> Result<(GlobalConfig, Profile), String> {
+    fs::create_dir_all(profiles_dir()).map_err(|e| e.to_string())?;
+    let mut global = load_global();
+    if !global_config_path().exists() {
+        save_global(&global)?;
+    }
+    if list_profiles().is_empty() {
+        let profile = Profile::default();
+        save_profile("default", &profile)?;
+        global.active_profile = "default".to_string();
+        save_global(&global)?;
+        return Ok((global, profile));
+    }
+    if !profile_exists(&global.active_profile) {
+        let names = list_profiles();
+        global.active_profile = names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "default".to_string());
+        save_global(&global)?;
+    }
+    let profile = load_profile(&global.active_profile)?;
+    Ok((global, profile))
+}
+
+pub fn set_active_profile(name: &str) -> Result<(), String> {
+    let name = sanitize_profile_name(name)?;
+    if !profile_exists(&name) {
+        return Err(format!("Profile '{name}' does not exist"));
+    }
+    let mut global = load_global();
+    global.active_profile = name;
+    save_global(&global)
+}
+
+pub fn xdg_videos_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let config = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(&home).join(".config"));
+    if let Ok(text) = fs::read_to_string(config.join("user-dirs.dirs")) {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("XDG_VIDEOS_DIR=") {
+                let value = rest.trim().trim_matches('"');
+                let value = value.replace("$HOME", &home);
+                if !value.is_empty() {
+                    return PathBuf::from(value);
+                }
+            }
+        }
+    }
+    PathBuf::from(home).join("Videos")
+}
+
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(home).join(rest)
+    } else if path == "~" {
+        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+pub fn recording_directory(rec: &RecordingConfig) -> PathBuf {
+    if rec.directory.trim().is_empty() {
+        xdg_videos_dir().join("camerino")
+    } else {
+        expand_tilde(rec.directory.trim())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_profile_roundtrip() {
+        let profile = Profile::default();
+        let text = toml::to_string_pretty(&profile).unwrap();
+        let parsed: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(profile, parsed);
+        assert!(parsed.studio_mode);
+        assert_eq!(parsed.scenes[0].name, "Scene 1");
+        assert_eq!(parsed.canvas.width, 1920);
+        assert_eq!(parsed.recording.codec, "h264_nvenc");
+        assert_eq!(parsed.stream.bitrate_kbps, 6000);
+    }
+
+    #[test]
+    fn sources_and_filters_roundtrip() {
+        let mut profile = Profile::default();
+        let mut color = SourceConfig::new(
+            "src-1".into(),
+            "Background".into(),
+            SourceKind::SolidColor {
+                color: "#112233".into(),
+            },
+            1920,
+            1080,
+        );
+        color.opacity = 0.5;
+        profile.scenes[0].sources.push(color);
+        profile.scenes[0].sources.push(SourceConfig::new(
+            "src-2".into(),
+            "Browser".into(),
+            SourceKind::Browser {
+                url: "https://example.com".into(),
+                css: "body { background: transparent; }".into(),
+                js: "console.log('hi')".into(),
+                transparent: true,
+                muted: true,
+                base_width: 1280,
+                base_height: 720,
+            },
+            1920,
+            1080,
+        ));
+        profile.audio_channels.push(AudioChannelConfig::new(
+            "mic".into(),
+            "Microphone".into(),
+            AudioChannelKind::Microphone,
+            Some("alsa_input.usb".into()),
+            None,
+        ));
+        profile.audio_channels[0]
+            .filters
+            .push(FilterConfig::new_noise_gate());
+        profile.audio_channels[0]
+            .filters
+            .push(FilterConfig::new_noise_suppression());
+        profile.audio_channels[0]
+            .filters
+            .push(FilterConfig::new_compressor());
+        let text = toml::to_string_pretty(&profile).unwrap();
+        let parsed: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(profile, parsed);
+    }
+
+    #[test]
+    fn sanitize_profile_name_rules() {
+        assert_eq!(sanitize_profile_name("My Profile").unwrap(), "My-Profile");
+        assert!(sanitize_profile_name("").is_err());
+        assert!(sanitize_profile_name("../evil").is_err());
+        assert!(sanitize_profile_name("a/b").is_err());
+    }
+}

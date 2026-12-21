@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Camerino
+Comment=Lightweight screen capture, composition, recording and streaming
+Exec=camerino
+Icon=camerino
+Terminal=false
+Categories=AudioVideo;Recorder;
+Keywords=recording;streaming;screen;capture;rtmp;
+StartupNotify=true
+StartupWMClass=io.github.camerino.Camerino

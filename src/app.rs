@@ -1,0 +1,690 @@
+use crate::audio::devices::{self, AudioDevice};
+use crate::audio::mixer::{BROWSER_MONITOR_SOURCE, BROWSER_SINK};
+use crate::config::{
+    self, AudioChannelConfig, AudioChannelKind, FilterConfig, GlobalConfig, Profile, SceneConfig,
+    SourceConfig, SourceKind, WindowClose,
+};
+use crate::engine::media::probe_video_size;
+use crate::engine::{Engine, EngineEvent};
+use crate::ipc::{ControlServer, Request, Response};
+use crate::notify::notify;
+use crate::tray::{TrayAction, TrayManager, TrayState};
+use gio::prelude::*;
+use gtk4::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_id(prefix: &str) -> String {
+    let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64 % 100000)
+        .unwrap_or(0);
+    format!("{prefix}-{t}-{n}")
+}
+
+pub struct App {
+    pub global: GlobalConfig,
+    pub profile_name: String,
+    pub profile: Profile,
+    pub engine: Engine,
+    pub tray: TrayManager,
+    pub server: ControlServer,
+    pub started_headless: bool,
+    pub window_visible: bool,
+    pub has_window: bool,
+    pub ui: Option<crate::gui::Ui>,
+    pub browser_sink_module: Option<String>,
+    pub application: Option<libadwaita::Application>,
+    pub main_loop: Option<glib::MainLoop>,
+    pub quitting: bool,
+    pub profile_rev: u64,
+    pub selected_source_id: Option<String>,
+    pub selected_audio_channel: Option<String>,
+}
+
+impl App {
+    pub fn new(started_headless: bool) -> Result<Rc<RefCell<App>>, String> {
+        let (global, profile) = config::init_config()?;
+        let server = ControlServer::start()?;
+        let browser_sink_module = devices::load_null_sink(BROWSER_SINK);
+        std::env::set_var("PULSE_SINK", BROWSER_SINK);
+        let engine = Engine::new(profile.clone())?;
+        let profile_name = global.active_profile.clone();
+        let app = App {
+            global,
+            profile_name,
+            profile,
+            engine,
+            tray: TrayManager::new(),
+            server,
+            started_headless,
+            window_visible: false,
+            has_window: false,
+            ui: None,
+            browser_sink_module,
+            application: None,
+            main_loop: None,
+            quitting: false,
+            profile_rev: 1,
+            selected_source_id: None,
+            selected_audio_channel: None,
+        };
+        Ok(Rc::new(RefCell::new(app)))
+    }
+
+    pub fn commit_profile(&mut self) {
+        self.engine.apply_profile(&self.profile);
+        if let Err(e) = config::save_profile(&self.profile_name, &self.profile) {
+            notify("Camerino", &format!("Failed to save profile: {e}"));
+        }
+        self.profile_rev = self.profile_rev.wrapping_add(1);
+    }
+
+    pub fn save_profile_quiet(&mut self) {
+        if let Err(e) = config::save_profile(&self.profile_name, &self.profile) {
+            eprintln!("camerino: failed to save profile: {e}");
+        }
+    }
+
+    /// Applies profile changes to the engine and saves without forcing a full UI rebuild.
+    pub fn apply_live(&mut self) {
+        self.engine.apply_profile(&self.profile);
+        self.save_profile_quiet();
+    }
+
+    pub fn handle_engine_events(&mut self) {
+        let events: Vec<EngineEvent> = std::mem::take(&mut self.engine.events);
+        for ev in events {
+            match ev {
+                EngineEvent::Info(msg) => notify("Camerino", &msg),
+                EngineEvent::Error(msg) => notify("Camerino error", &msg),
+                EngineEvent::RecordingSaved(path) => {
+                    notify("Recording saved", &path.display().to_string());
+                }
+                EngineEvent::SourceToken { source_id, token } => {
+                    let mut changed = false;
+                    for scene in &mut self.profile.scenes {
+                        for src in &mut scene.sources {
+                            if src.id != source_id {
+                                continue;
+                            }
+                            if let SourceKind::Monitor { restore_token }
+                            | SourceKind::Window { restore_token } = &mut src.kind
+                            {
+                                if *restore_token != token {
+                                    *restore_token = token.clone();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        self.save_profile_quiet();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn do_record_action(&mut self, action: &str) -> Result<String, String> {
+        let action = if action.is_empty() { "toggle" } else { action };
+        match action {
+            "start" => {
+                let path = self.engine.start_recording()?;
+                let msg = format!("Recording started: {}", path.display());
+                notify("Recording started", &path.display().to_string());
+                Ok(msg)
+            }
+            "stop" => {
+                let path = self.engine.stop_recording()?;
+                let msg = match path {
+                    Some(p) => format!("Recording stopped: {}", p.display()),
+                    None => "Recording stopped".to_string(),
+                };
+                Ok(msg)
+            }
+            "toggle" => {
+                if self.engine.recording.is_some() {
+                    self.do_record_action("stop")
+                } else {
+                    self.do_record_action("start")
+                }
+            }
+            "pause" => {
+                self.engine.pause_recording()?;
+                Ok("Recording paused".to_string())
+            }
+            "resume" => {
+                self.engine.resume_recording()?;
+                Ok("Recording resumed".to_string())
+            }
+            other => Err(format!(
+                "Unknown recording action '{other}' (use start, stop, toggle, pause or resume)"
+            )),
+        }
+    }
+
+    pub fn do_stream_action(&mut self, action: &str) -> Result<String, String> {
+        let action = if action.is_empty() { "toggle" } else { action };
+        match action {
+            "start" => {
+                self.engine.start_stream()?;
+                notify("Stream started", "Streaming to the configured RTMP server");
+                Ok("Stream started".to_string())
+            }
+            "stop" => {
+                self.engine.stop_stream()?;
+                notify("Stream stopped", "Streaming stopped");
+                Ok("Stream stopped".to_string())
+            }
+            "toggle" => {
+                if self.engine.stream.is_some() {
+                    self.do_stream_action("stop")
+                } else {
+                    self.do_stream_action("start")
+                }
+            }
+            other => Err(format!(
+                "Unknown streaming action '{other}' (use start, stop or toggle)"
+            )),
+        }
+    }
+
+    pub fn switch_profile(&mut self, name: &str) -> Result<String, String> {
+        if self.engine.has_active_outputs() {
+            return Err("Cannot switch profiles while recording or streaming".to_string());
+        }
+        let name = config::sanitize_profile_name(name)?;
+        let profile = config::load_profile(&name)?;
+        let mut global = self.global.clone();
+        global.active_profile = name.clone();
+        config::save_global(&global)?;
+        self.global = global;
+        self.profile_name = name.clone();
+        self.profile = profile;
+        self.selected_source_id = None;
+        self.selected_audio_channel = None;
+        self.engine.reset_for_profile(&self.profile);
+        self.profile_rev = self.profile_rev.wrapping_add(1);
+        Ok(format!("Switched to profile '{name}'"))
+    }
+
+    pub fn create_named_profile(&mut self, name: &str) -> Result<String, String> {
+        let profile = Profile::default();
+        let clean = config::create_profile(name, &profile)?;
+        self.profile_rev = self.profile_rev.wrapping_add(1);
+        Ok(clean)
+    }
+
+    pub fn duplicate_named_profile(&mut self, from: &str, to: &str) -> Result<String, String> {
+        let clean = config::duplicate_profile(from, to)?;
+        self.profile_rev = self.profile_rev.wrapping_add(1);
+        Ok(clean)
+    }
+
+    pub fn rename_named_profile(&mut self, old: &str, new: &str) -> Result<String, String> {
+        if self.engine.has_active_outputs() && old == self.profile_name {
+            return Err(
+                "Cannot rename the active profile while recording or streaming".to_string(),
+            );
+        }
+        let clean = config::rename_profile(old, new)?;
+        if self.profile_name == old {
+            self.profile_name = clean.clone();
+            self.global.active_profile = clean.clone();
+            let _ = config::save_global(&self.global);
+        }
+        self.profile_rev = self.profile_rev.wrapping_add(1);
+        Ok(clean)
+    }
+
+    pub fn delete_named_profile(&mut self, name: &str) -> Result<(), String> {
+        if name == self.profile_name {
+            return Err("Cannot delete the active profile".to_string());
+        }
+        config::delete_profile(name)?;
+        self.profile_rev = self.profile_rev.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn add_scene(&mut self, name: &str) -> String {
+        let mut idx = self.profile.scenes.len() + 1;
+        let mut id = format!("scene-{idx}");
+        while self.profile.scene(&id).is_some() {
+            idx += 1;
+            id = format!("scene-{idx}");
+        }
+        let name = if name.trim().is_empty() {
+            format!("Scene {idx}")
+        } else {
+            name.trim().to_string()
+        };
+        self.profile.scenes.push(SceneConfig::new(id.clone(), name));
+        self.commit_profile();
+        id
+    }
+
+    pub fn remove_scene(&mut self, id: &str) -> Result<(), String> {
+        if self.profile.scenes.len() <= 1 {
+            return Err("At least one scene is required".to_string());
+        }
+        if self.profile.scene(id).is_none() {
+            return Err("Scene not found".to_string());
+        }
+        self.profile.scenes.retain(|s| s.id != id);
+        if self.engine.preview_scene_id == id {
+            if let Some(first) = self.profile.scenes.first() {
+                self.engine.preview_scene_id = first.id.clone();
+            }
+        }
+        if self.engine.program_scene_id == id {
+            if let Some(first) = self.profile.scenes.first() {
+                self.engine.program_scene_id = first.id.clone();
+            }
+        }
+        self.commit_profile();
+        Ok(())
+    }
+
+    pub fn add_source_to_preview_scene(
+        &mut self,
+        kind: SourceKind,
+        name: &str,
+    ) -> Result<String, String> {
+        let scene_id = if self.profile.studio_mode {
+            self.engine.preview_scene_id.clone()
+        } else {
+            self.engine.program_scene_id.clone()
+        };
+        let scene_id = if self.profile.scene(&scene_id).is_some() {
+            scene_id
+        } else if let Some(first) = self.profile.scenes.first() {
+            first.id.clone()
+        } else {
+            return Err("No scene available".to_string());
+        };
+        let id = next_id("src");
+        let cfg = SourceConfig::new(
+            id.clone(),
+            name.to_string(),
+            kind.clone(),
+            self.profile.canvas.width,
+            self.profile.canvas.height,
+        );
+        if let Some(scene) = self.profile.scene_mut(&scene_id) {
+            scene.sources.push(cfg);
+        }
+        match &kind {
+            SourceKind::Media { .. } => {
+                let channel_id = next_id("audio");
+                self.profile.audio_channels.push(AudioChannelConfig::new(
+                    channel_id,
+                    name.to_string(),
+                    AudioChannelKind::Media,
+                    None,
+                    Some(id.clone()),
+                ));
+            }
+            SourceKind::Browser { .. } => self.profile.ensure_browser_channel(),
+            _ => {}
+        }
+        self.selected_source_id = Some(id.clone());
+        self.commit_profile();
+        Ok(id)
+    }
+
+    pub fn remove_source(&mut self, source_id: &str) {
+        self.profile.remove_source(source_id);
+        if self.selected_source_id.as_deref() == Some(source_id) {
+            self.selected_source_id = None;
+        }
+        self.commit_profile();
+    }
+
+    pub fn add_audio_channel(
+        &mut self,
+        kind: AudioChannelKind,
+        name: String,
+        device: Option<String>,
+    ) -> Option<String> {
+        if kind == AudioChannelKind::Browser
+            && self
+                .profile
+                .audio_channels
+                .iter()
+                .any(|c| c.kind == AudioChannelKind::Browser)
+        {
+            return self
+                .profile
+                .audio_channels
+                .iter()
+                .find(|c| c.kind == AudioChannelKind::Browser)
+                .map(|c| c.id.clone());
+        }
+        let id = next_id("audio");
+        let mut dev = device;
+        if kind == AudioChannelKind::System && dev.is_none() {
+            dev = self
+                .engine
+                .audio
+                .real_default_sink
+                .as_ref()
+                .map(|s| format!("{s}.monitor"));
+        }
+        if kind == AudioChannelKind::Browser && dev.is_none() {
+            dev = Some(BROWSER_MONITOR_SOURCE.to_string());
+        }
+        self.profile.audio_channels.push(AudioChannelConfig::new(
+            id.clone(),
+            name,
+            kind,
+            dev,
+            None,
+        ));
+        self.selected_audio_channel = Some(id.clone());
+        self.commit_profile();
+        Some(id)
+    }
+
+    pub fn remove_audio_channel(&mut self, id: &str) {
+        self.profile.audio_channels.retain(|c| c.id != id);
+        if self.selected_audio_channel.as_deref() == Some(id) {
+            self.selected_audio_channel = None;
+        }
+        self.commit_profile();
+    }
+
+    pub fn add_filter_to_channel(&mut self, channel_id: &str, filter: FilterConfig) {
+        if let Some(ch) = self
+            .profile
+            .audio_channels
+            .iter_mut()
+            .find(|c| c.id == channel_id)
+        {
+            ch.filters.push(filter);
+            self.commit_profile();
+        }
+    }
+
+    pub fn list_audio_sources(&self) -> (Vec<AudioDevice>, Vec<AudioDevice>) {
+        let sources = devices::list_sources();
+        let sinks = devices::list_sinks();
+        (sources, sinks)
+    }
+
+    pub fn list_cameras(&self) -> Vec<(u32, String, String)> {
+        crate::capture::pw::list_video_sources()
+            .into_iter()
+            .map(|n| (n.id, n.name_string(), n.description_string()))
+            .collect()
+    }
+
+    pub fn probe_media(path: &str) -> Option<(u32, u32)> {
+        probe_video_size(path)
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        let rec_elapsed = self
+            .engine
+            .recording
+            .as_ref()
+            .map(|h| h.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let stream_elapsed = self
+            .engine
+            .stream
+            .as_ref()
+            .map(|h| h.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let rec_file = self.engine.recording.as_ref().and_then(|h| match &h.kind {
+            crate::engine::output::OutputKind::Recording { path } => {
+                Some(path.display().to_string())
+            }
+            _ => None,
+        });
+        let preview_name = self
+            .profile
+            .scene(&self.engine.preview_scene_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let program_name = self
+            .profile
+            .scene(&self.engine.program_scene_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let want_tray = if self.has_window {
+            !self.window_visible && self.global.on_window_close == WindowClose::Background
+        } else {
+            self.started_headless && self.global.tray.headless
+        };
+        serde_json::json!({
+            "instance": if self.has_window && self.window_visible { "gui" } else { "background" },
+            "started_headless": self.started_headless,
+            "profile": self.profile_name,
+            "recording": self.engine.recording.is_some(),
+            "recording_paused": self.engine.recording.as_ref().map(|h| h.is_paused()).unwrap_or(false),
+            "recording_elapsed_ms": rec_elapsed,
+            "recording_file": rec_file,
+            "streaming": self.engine.stream.is_some(),
+            "stream_elapsed_ms": stream_elapsed,
+            "studio_mode": self.profile.studio_mode,
+            "preview_scene": preview_name,
+            "program_scene": program_name,
+            "window_visible": self.window_visible,
+            "tray_visible": want_tray,
+        })
+    }
+
+    pub fn show_window(app_rc: &Rc<RefCell<App>>) {
+        let needs_build = {
+            let app = app_rc.borrow();
+            app.ui.is_none()
+        };
+        if needs_build {
+            // build_ui must not borrow App.
+            let ui = crate::gui::build_ui(app_rc);
+            let mut app = app_rc.borrow_mut();
+            app.ui = Some(ui);
+            app.has_window = true;
+        }
+        let mut app = app_rc.borrow_mut();
+        app.window_visible = true;
+        if let Some(ui) = app.ui.as_ref() {
+            ui.window.present();
+        }
+    }
+
+    pub fn hide_window(&mut self) {
+        if let Some(ui) = self.ui.as_ref() {
+            ui.window.set_visible(false);
+        }
+        self.window_visible = false;
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        if self.engine.recording.is_some() {
+            let _ = self.engine.stop_recording();
+        }
+        if self.engine.stream.is_some() {
+            let _ = self.engine.stop_stream();
+        }
+        self.tray.shutdown();
+        if let Some(id) = self.browser_sink_module.take() {
+            devices::unload_module(&id);
+        }
+        if let Some(loop_) = self.main_loop.as_ref() {
+            loop_.quit();
+        }
+        if let Some(app) = self.application.as_ref() {
+            app.quit();
+        }
+    }
+
+    pub fn update_tray(&mut self) {
+        let want_visible = if self.has_window {
+            !self.window_visible && self.global.on_window_close == WindowClose::Background
+        } else {
+            self.started_headless && self.global.tray.headless
+        };
+        let state = TrayState {
+            recording: self.engine.recording.is_some(),
+            streaming: self.engine.stream.is_some(),
+            recording_time: fmt_duration(
+                self.engine
+                    .recording
+                    .as_ref()
+                    .map(|h| h.elapsed())
+                    .unwrap_or(Duration::ZERO),
+            ),
+            streaming_time: fmt_duration(
+                self.engine
+                    .stream
+                    .as_ref()
+                    .map(|h| h.elapsed())
+                    .unwrap_or(Duration::ZERO),
+            ),
+        };
+        self.tray.set_state(want_visible, state);
+    }
+
+    pub fn handle_request(app_rc: &Rc<RefCell<App>>, req: Request) -> Response {
+        match req {
+            Request::Show => {
+                App::show_window(app_rc);
+                Response::ok("Window shown")
+            }
+            Request::Quit => {
+                {
+                    let mut app = app_rc.borrow_mut();
+                    app.shutdown();
+                }
+                Response::ok("Camerino stopped")
+            }
+            Request::Status => {
+                let app = app_rc.borrow();
+                Response::ok_data("ok", app.status_json())
+            }
+            Request::Record { action } => {
+                let result = { app_rc.borrow_mut().do_record_action(&action) };
+                match result {
+                    Ok(msg) => Response::ok(msg),
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::Stream { action } => {
+                let result = { app_rc.borrow_mut().do_stream_action(&action) };
+                match result {
+                    Ok(msg) => Response::ok(msg),
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::Scene { target, cut } => {
+                let result = { app_rc.borrow_mut().engine.scene_change(&target, cut) };
+                match result {
+                    Ok(name) => {
+                        let mut app = app_rc.borrow_mut();
+                        app.profile_rev = app.profile_rev.wrapping_add(1);
+                        notify("Scene changed", &name);
+                        Response::ok(format!("Scene: {name}"))
+                    }
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::ProfileSwitch { name } => {
+                let result = { app_rc.borrow_mut().switch_profile(&name) };
+                match result {
+                    Ok(msg) => Response::ok(msg),
+                    Err(e) => Response::err(e),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(id) = self.browser_sink_module.take() {
+            devices::unload_module(&id);
+        }
+    }
+}
+
+pub fn fmt_duration(d: Duration) -> String {
+    let total = d.as_secs();
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub fn handle_tray_actions(app_rc: &Rc<RefCell<App>>) {
+    let actions = {
+        let app = app_rc.borrow();
+        app.tray.poll_actions()
+    };
+    for action in actions {
+        match action {
+            TrayAction::Open => App::show_window(app_rc),
+            TrayAction::ToggleRecord => {
+                let _ = App::handle_request(
+                    app_rc,
+                    Request::Record {
+                        action: "toggle".into(),
+                    },
+                );
+            }
+            TrayAction::ToggleStream => {
+                let _ = App::handle_request(
+                    app_rc,
+                    Request::Stream {
+                        action: "toggle".into(),
+                    },
+                );
+            }
+            TrayAction::Quit => {
+                let _ = App::handle_request(app_rc, Request::Quit);
+            }
+        }
+    }
+}
+
+pub fn process_control_requests(app_rc: &Rc<RefCell<App>>) {
+    let incoming = {
+        let app = app_rc.borrow();
+        app.server.drain()
+    };
+    for item in incoming {
+        let resp = App::handle_request(app_rc, item.request);
+        let _ = item.reply.send(resp);
+    }
+}
+
+/// Helper used by the GUI Preferences dialog to know whether canvas/output settings are locked.
+pub fn outputs_active(app_rc: &Rc<RefCell<App>>) -> bool {
+    app_rc.borrow().engine.has_active_outputs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_format() {
+        assert_eq!(fmt_duration(Duration::from_secs(5)), "00:05");
+        assert_eq!(fmt_duration(Duration::from_secs(65)), "01:05");
+        assert_eq!(fmt_duration(Duration::from_secs(3661)), "01:01:01");
+    }
+}

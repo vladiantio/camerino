@@ -1,0 +1,2115 @@
+pub mod gl;
+pub mod media;
+pub mod output;
+pub mod render_util;
+pub mod stinger;
+
+use crate::audio::filter::SAMPLE_RATE;
+use crate::audio::mixer::{AudioEngine, AudioRing};
+use crate::capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
+use crate::capture::pw::PwCapture;
+use crate::config::{AudioChannelKind, Profile, SceneConfig, SourceConfig, SourceKind};
+use crate::engine::gl::{
+    GlEngine, GlTarget, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE, FLAG_PREMULT, FLAG_SWIZZLE,
+};
+use crate::engine::media::MediaRuntime;
+use crate::engine::output::{OutputHandle, OutputKind};
+use crate::engine::render_util::{color_to_rgb, load_image, render_text};
+use crate::engine::stinger::StingerRuntime;
+use crate::web::{WebEngine, WebView};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_int, c_void};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub enum EngineEvent {
+    Info(String),
+    Error(String),
+    SourceToken {
+        source_id: String,
+        token: Option<String>,
+    },
+    RecordingSaved(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlideDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Debug)]
+pub enum TransitionSpec {
+    Cut,
+    Fade {
+        duration_ms: u32,
+    },
+    Slide {
+        dir: SlideDir,
+        duration_ms: u32,
+    },
+    Stinger {
+        path: String,
+        point_ms: u64,
+        audio: bool,
+    },
+}
+
+enum ActiveTransitionKind {
+    Fade {
+        duration_ms: u32,
+    },
+    Slide {
+        dir: SlideDir,
+        duration_ms: u32,
+    },
+    Stinger {
+        runtime: StingerRuntime,
+        point_ms: u64,
+        duration_ms: u64,
+    },
+}
+
+struct ActiveTransition {
+    from_scene: String,
+    to_scene: String,
+    kind: ActiveTransitionKind,
+    started: Instant,
+}
+
+impl ActiveTransition {
+    fn duration_ms(&self) -> u64 {
+        match &self.kind {
+            ActiveTransitionKind::Fade { duration_ms } => *duration_ms as u64,
+            ActiveTransitionKind::Slide { duration_ms, .. } => *duration_ms as u64,
+            ActiveTransitionKind::Stinger { duration_ms, .. } => *duration_ms,
+        }
+    }
+}
+
+struct BrowserShared {
+    target: GlTarget,
+    gl: Rc<GlEngine>,
+    temp_texture: u32,
+    temp_w: u32,
+    temp_h: u32,
+    width: u32,
+    height: u32,
+    seq: u64,
+}
+
+impl Drop for BrowserShared {
+    fn drop(&mut self) {
+        if self.temp_texture != 0 {
+            self.gl.texture_destroy(self.temp_texture);
+            self.temp_texture = 0;
+        }
+    }
+}
+
+struct BrowserRuntime {
+    view: WebView,
+    shared: Rc<RefCell<BrowserShared>>,
+    muted: bool,
+}
+
+enum SourceTexture {
+    None,
+    Texture {
+        texture: u32,
+        width: u32,
+        height: u32,
+        flags: c_int,
+    },
+    Browser,
+}
+
+struct CaptureLatest {
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    format_code: u32,
+    generation: u64,
+}
+
+struct CaptureRuntime {
+    latest: Arc<Mutex<CaptureLatest>>,
+    _capture: PwCapture,
+    uploaded_generation: u64,
+}
+
+struct SourceRuntime {
+    fingerprint: String,
+    texture: SourceTexture,
+    media: Option<MediaRuntime>,
+    browser: Option<BrowserRuntime>,
+    capture: Option<CaptureRuntime>,
+    portal_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    token: Option<String>,
+    capture_status: String,
+}
+
+impl SourceRuntime {
+    fn empty(fingerprint: String) -> Self {
+        Self {
+            fingerprint,
+            texture: SourceTexture::None,
+            media: None,
+            browser: None,
+            capture: None,
+            portal_stop: None,
+            token: None,
+            capture_status: String::new(),
+        }
+    }
+}
+
+pub struct Engine {
+    pub profile: Profile,
+    preview_target: GlTarget,
+    program_target: GlTarget,
+    program_preview_target: GlTarget,
+    scene_a: GlTarget,
+    scene_b: GlTarget,
+    sources: HashMap<String, SourceRuntime>,
+    web_engine: Option<WebEngine>,
+    pub preview_scene_id: String,
+    pub program_scene_id: String,
+    transition: Option<ActiveTransition>,
+    last_random_kind: Option<String>,
+    stinger_texture: u32,
+    stinger_tex_w: u32,
+    stinger_tex_h: u32,
+    stinger_uploaded_generation: u64,
+    pub recording: Option<OutputHandle>,
+    pub stream: Option<OutputHandle>,
+    recording_sink_id: Option<u64>,
+    stream_sink_id: Option<u64>,
+    next_sink_id: u64,
+    pub audio: AudioEngine,
+    portal_tx: Sender<PortalEvent>,
+    portal_rx: Receiver<PortalEvent>,
+    pub events: Vec<EngineEvent>,
+    pub last_tick: Instant,
+    preview_dirty: bool,
+    browser_seen: HashMap<String, u64>,
+    gl: Rc<GlEngine>,
+}
+
+fn preview_dims(canvas_w: u32, canvas_h: u32) -> (u32, u32) {
+    let cw = canvas_w.max(2) as f32;
+    let ch = canvas_h.max(2) as f32;
+    let scale = (480.0 / cw).min(300.0 / ch).min(1.0);
+    let w = (cw * scale).round().max(2.0) as u32;
+    let h = (ch * scale).round().max(2.0) as u32;
+    (w & !1, h & !1)
+}
+
+extern "C" fn browser_frame_callback(
+    user: *mut c_void,
+    _web: *mut crate::web::CamerinoWeb,
+    width: c_int,
+    height: c_int,
+    egl_image: *mut c_void,
+    shm_pixels: *const u8,
+    stride: c_int,
+) {
+    if user.is_null() || width <= 0 || height <= 0 {
+        return;
+    }
+    let shared_cell = unsafe { &*(user as *const RefCell<BrowserShared>) };
+    let Ok(mut gpu) = shared_cell.try_borrow_mut() else {
+        return;
+    };
+    let w = width as u32;
+    let h = height as u32;
+    let gl = gpu.gl.clone();
+    gl.make_current();
+    if gpu.target.width != w || gpu.target.height != h {
+        gpu.target.resize(w, h);
+    }
+    if !egl_image.is_null() {
+        if gpu.temp_texture == 0 {
+            gpu.temp_texture = gl.texture_create(w, h, &[]);
+        }
+        if gl.texture_bind_egl_image(gpu.temp_texture, egl_image) {
+            gl.bind_target(Some(&gpu.target));
+            gl.clear(0.0, 0.0, 0.0, 0.0);
+            gl.draw_texture(
+                &gpu.target,
+                gpu.temp_texture,
+                w as f32,
+                h as f32,
+                0.0,
+                0.0,
+                w as f32,
+                h as f32,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                FLAG_COPY,
+                1.0,
+            );
+        }
+    } else if !shm_pixels.is_null() {
+        let stride_usize = stride.max((w * 4) as i32) as usize;
+        let len = stride_usize * h as usize;
+        let pixels = unsafe { std::slice::from_raw_parts(shm_pixels, len) };
+        if gpu.temp_texture == 0 || gpu.temp_w != w || gpu.temp_h != h {
+            if gpu.temp_texture != 0 {
+                gl.texture_destroy(gpu.temp_texture);
+            }
+            gpu.temp_texture = gl.texture_create(w, h, pixels);
+            gpu.temp_w = w;
+            gpu.temp_h = h;
+        } else {
+            gl.texture_update(gpu.temp_texture, w, h, pixels);
+        }
+        gl.bind_target(Some(&gpu.target));
+        gl.clear(0.0, 0.0, 0.0, 0.0);
+        gl.draw_texture(
+            &gpu.target,
+            gpu.temp_texture,
+            w as f32,
+            h as f32,
+            0.0,
+            0.0,
+            w as f32,
+            h as f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_COPY | FLAG_SWIZZLE,
+            1.0,
+        );
+    }
+    gpu.width = w;
+    gpu.height = h;
+    gpu.seq = gpu.seq.wrapping_add(1);
+}
+
+fn capture_callback_for(
+    latest: Arc<Mutex<CaptureLatest>>,
+) -> impl Fn(&[u8], u32, u32, i32, u32) + Send + 'static {
+    move |data: &[u8], w: u32, h: u32, stride: i32, format_code: u32| {
+        if format_code == 2 {
+            // MJPEG camera frame: decode to RGBA.
+            let size = (stride.max(0) as usize).min(data.len());
+            if let Some(img) = crate::engine::render_util::decode_image_memory(&data[..size]) {
+                let mut guard = latest.lock().unwrap();
+                guard.data = img.rgba;
+                guard.width = img.width;
+                guard.height = img.height;
+                guard.format_code = 1;
+                guard.generation = guard.generation.wrapping_add(1);
+            }
+            return;
+        }
+        let row_bytes = w as usize * 4;
+        let stride_usize = stride.max(row_bytes as i32) as usize;
+        let need = row_bytes * h as usize;
+        if data.len() < need {
+            return;
+        }
+        let mut guard = latest.lock().unwrap();
+        guard.data.resize(need, 0);
+        for y in 0..h as usize {
+            let src_off = y * stride_usize;
+            if src_off + row_bytes > data.len() {
+                break;
+            }
+            guard.data[y * row_bytes..(y + 1) * row_bytes]
+                .copy_from_slice(&data[src_off..src_off + row_bytes]);
+        }
+        guard.width = w;
+        guard.height = h;
+        guard.format_code = format_code;
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+}
+
+impl Engine {
+    pub fn new(profile: Profile) -> Result<Self, String> {
+        let render_node = std::env::var("CAMERINO_RENDER_NODE").unwrap_or_else(|_| {
+            if std::path::Path::new("/dev/dri/renderD129").exists() {
+                "/dev/dri/renderD129".to_string()
+            } else {
+                "/dev/dri/renderD128".to_string()
+            }
+        });
+        let render_node = render_node.as_str();
+        let gl = Rc::new(GlEngine::new(render_node)?);
+        gl.make_current();
+        let cw = profile.canvas.width.max(2);
+        let ch = profile.canvas.height.max(2);
+        let (pw, ph) = preview_dims(cw, ch);
+        let preview_target = gl.target_new(pw, ph);
+        let program_target = gl.target_new(cw, ch);
+        let program_preview_target = gl.target_new(pw, ph);
+        let scene_a = gl.target_new(cw, ch);
+        let scene_b = gl.target_new(cw, ch);
+        let (portal_tx, portal_rx) = mpsc::channel();
+        let first_scene = profile
+            .scenes
+            .first()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| "scene-1".to_string());
+        let audio = AudioEngine::new();
+        let mut engine = Self {
+            profile: profile.clone(),
+            preview_target,
+            program_target,
+            program_preview_target,
+            scene_a,
+            scene_b,
+            sources: HashMap::new(),
+            web_engine: None,
+            preview_scene_id: first_scene.clone(),
+            program_scene_id: first_scene,
+            transition: None,
+            last_random_kind: None,
+            stinger_texture: 0,
+            stinger_tex_w: 0,
+            stinger_tex_h: 0,
+            stinger_uploaded_generation: 0,
+            recording: None,
+            stream: None,
+            recording_sink_id: None,
+            stream_sink_id: None,
+            next_sink_id: 1,
+            audio,
+            portal_tx,
+            portal_rx,
+            events: Vec::new(),
+            last_tick: Instant::now(),
+            preview_dirty: true,
+            browser_seen: HashMap::new(),
+            gl,
+        };
+        engine.audio.refresh_defaults();
+        engine.apply_profile(&profile);
+        Ok(engine)
+    }
+
+    pub fn emit(&mut self, event: EngineEvent) {
+        self.events.push(event);
+    }
+
+    pub fn ensure_web_engine(&mut self) -> Result<(), String> {
+        if self.web_engine.is_none() {
+            match WebEngine::init(&self.gl) {
+                Ok(engine) => self.web_engine = Some(engine),
+                Err(e) => {
+                    self.emit(EngineEvent::Error(e.clone()));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_profile(&mut self, profile: &Profile) {
+        self.gl.make_current();
+        self.profile = profile.clone();
+        self.preview_dirty = true;
+        let cw = profile.canvas.width.max(2);
+        let ch = profile.canvas.height.max(2);
+        let (pw, ph) = preview_dims(cw, ch);
+        self.program_target.resize(cw, ch);
+        self.scene_a.resize(cw, ch);
+        self.scene_b.resize(cw, ch);
+        self.preview_target.resize(pw, ph);
+        self.program_preview_target.resize(pw, ph);
+
+        if profile.scenes.is_empty() {
+            // Keep at least one scene reference valid; UI prevents deleting the last scene.
+        }
+        let valid_ids: HashSet<&str> = profile.scenes.iter().map(|s| s.id.as_str()).collect();
+        if !valid_ids.contains(self.preview_scene_id.as_str()) {
+            if let Some(first) = profile.scenes.first() {
+                self.preview_scene_id = first.id.clone();
+            }
+        }
+        if !valid_ids.contains(self.program_scene_id.as_str()) {
+            self.program_scene_id = self.preview_scene_id.clone();
+        }
+        if !profile.studio_mode {
+            if self.transition.is_some() {
+                self.cancel_transition();
+            }
+            if self.preview_scene_id != self.program_scene_id {
+                self.preview_scene_id = self.program_scene_id.clone();
+            }
+        }
+        if self.transition.is_some() {
+            if let Some(t) = &self.transition {
+                if !valid_ids.contains(t.to_scene.as_str())
+                    || !valid_ids.contains(t.from_scene.as_str())
+                {
+                    self.cancel_transition();
+                }
+            }
+        }
+        // Audio channels first so media sources get their rings.
+        self.audio.sync_channels(profile);
+        self.sync_sources(profile);
+    }
+
+    fn kind_fingerprint(kind: &SourceKind) -> String {
+        match kind {
+            // Restore token updates must not recreate a live portal capture.
+            SourceKind::Monitor { .. } => "monitor".to_string(),
+            SourceKind::Window { .. } => "window".to_string(),
+            // Muting a browser source is handled live without recreating its web view.
+            SourceKind::Browser {
+                url,
+                css,
+                js,
+                transparent,
+                base_width,
+                base_height,
+                ..
+            } => serde_json::to_string(&SourceKind::Browser {
+                url: url.clone(),
+                css: css.clone(),
+                js: js.clone(),
+                transparent: *transparent,
+                muted: false,
+                base_width: *base_width,
+                base_height: *base_height,
+            })
+            .unwrap_or_default(),
+            _ => serde_json::to_string(kind).unwrap_or_default(),
+        }
+    }
+
+    pub fn reset_for_profile(&mut self, profile: &Profile) {
+        self.cancel_transition();
+        let ids: Vec<String> = self.sources.keys().cloned().collect();
+        for id in ids {
+            if let Some(rt) = self.sources.remove(&id) {
+                self.drop_runtime(rt);
+            }
+        }
+        self.last_random_kind = None;
+        let first = profile
+            .scenes
+            .first()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| "scene-1".to_string());
+        self.preview_scene_id = first.clone();
+        self.program_scene_id = first;
+        self.apply_profile(profile);
+    }
+
+    fn sync_sources(&mut self, profile: &Profile) {
+        self.gl.make_current();
+        let mut all_sources: Vec<&SourceConfig> = Vec::new();
+        for scene in &profile.scenes {
+            for src in &scene.sources {
+                all_sources.push(src);
+            }
+        }
+        let wanted: HashSet<String> = all_sources.iter().map(|s| s.id.clone()).collect();
+
+        let stale: Vec<String> = self
+            .sources
+            .keys()
+            .filter(|id| !wanted.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some(rt) = self.sources.remove(&id) {
+                self.drop_runtime(rt);
+            }
+        }
+
+        for src in all_sources {
+            let fp = Self::kind_fingerprint(&src.kind);
+            let needs_create = match self.sources.get(&src.id) {
+                Some(rt) => rt.fingerprint != fp,
+                None => true,
+            };
+            if needs_create {
+                if let Some(old) = self.sources.remove(&src.id) {
+                    self.drop_runtime(old);
+                }
+                let rt = self.create_runtime(src, profile, fp);
+                self.sources.insert(src.id.clone(), rt);
+            } else if let Some(rt) = self.sources.get_mut(&src.id) {
+                // Browser mute can change without recreating the view.
+                if let SourceKind::Browser { muted, .. } = &src.kind {
+                    if let Some(browser) = rt.browser.as_mut() {
+                        if browser.muted != *muted {
+                            browser.view.set_muted(*muted);
+                            browser.muted = *muted;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drop_runtime(&mut self, mut rt: SourceRuntime) {
+        if let Some(stop) = rt.portal_stop.take() {
+            let _ = stop.send(());
+        }
+        rt.capture = None;
+        rt.media = None;
+        if let Some(browser) = rt.browser.take() {
+            drop(browser.view);
+            drop(browser.shared);
+        }
+        if let SourceTexture::Texture { texture, .. } = rt.texture {
+            self.gl.texture_destroy(texture);
+        }
+        rt.texture = SourceTexture::None;
+    }
+
+    fn create_runtime(
+        &mut self,
+        src: &SourceConfig,
+        profile: &Profile,
+        fingerprint: String,
+    ) -> SourceRuntime {
+        let mut rt = SourceRuntime::empty(fingerprint);
+        self.gl.make_current();
+        match &src.kind {
+            SourceKind::SolidColor { color } => {
+                let rgba = color_to_rgb(color);
+                let tex = self.gl.texture_create(1, 1, &rgba);
+                rt.texture = SourceTexture::Texture {
+                    texture: tex,
+                    width: 1,
+                    height: 1,
+                    flags: 0,
+                };
+            }
+            SourceKind::Text {
+                text,
+                font_family,
+                font_size,
+                color,
+                max_width,
+            } => {
+                if let Some(rendered) =
+                    render_text(text, font_family, *font_size, color, *max_width)
+                {
+                    let tex = self.gl.texture_create(
+                        rendered.width,
+                        rendered.height,
+                        &rendered.bgra_premultiplied,
+                    );
+                    rt.texture = SourceTexture::Texture {
+                        texture: tex,
+                        width: rendered.width,
+                        height: rendered.height,
+                        flags: FLAG_SWIZZLE | FLAG_PREMULT,
+                    };
+                } else {
+                    rt.texture = SourceTexture::None;
+                }
+            }
+            SourceKind::Image { path } => {
+                if let Some(img) = load_image(path) {
+                    let tex = self.gl.texture_create(img.width, img.height, &img.rgba);
+                    rt.texture = SourceTexture::Texture {
+                        texture: tex,
+                        width: img.width,
+                        height: img.height,
+                        flags: 0,
+                    };
+                } else if !path.is_empty() {
+                    self.emit(EngineEvent::Error(format!("Failed to load image: {path}")));
+                }
+            }
+            SourceKind::Media {
+                path,
+                loop_playback,
+            } => {
+                let channel_id = profile
+                    .audio_channels
+                    .iter()
+                    .find(|c| {
+                        c.kind == AudioChannelKind::Media
+                            && c.source_id.as_deref() == Some(src.id.as_str())
+                    })
+                    .map(|c| c.id.clone());
+                let ring = channel_id.and_then(|cid| self.audio.ring_for_channel(&cid));
+                if !path.is_empty() {
+                    match MediaRuntime::new(src.id.clone(), path.clone(), *loop_playback, ring) {
+                        Ok(media) => rt.media = Some(media),
+                        Err(e) => self.emit(EngineEvent::Error(format!(
+                            "Media source '{}': {e}",
+                            src.name
+                        ))),
+                    }
+                }
+            }
+            SourceKind::Browser {
+                url,
+                css,
+                js,
+                transparent,
+                muted,
+                base_width,
+                base_height,
+            } => {
+                if self.ensure_web_engine().is_ok() {
+                    self.gl.make_current();
+                    let w = (*base_width).max(16);
+                    let h = (*base_height).max(16);
+                    let target = self.gl.target_new(w, h);
+                    let shared = Rc::new(RefCell::new(BrowserShared {
+                        target,
+                        gl: self.gl.clone(),
+                        temp_texture: 0,
+                        temp_w: 0,
+                        temp_h: 0,
+                        width: w,
+                        height: h,
+                        seq: 0,
+                    }));
+                    let shared_ptr = Rc::as_ptr(&shared) as *mut c_void;
+                    match WebView::new(
+                        url,
+                        w,
+                        h,
+                        *transparent,
+                        css,
+                        js,
+                        *muted,
+                        browser_frame_callback,
+                        shared_ptr,
+                    ) {
+                        Some(view) => {
+                            rt.browser = Some(BrowserRuntime {
+                                view,
+                                shared,
+                                muted: *muted,
+                            });
+                            rt.texture = SourceTexture::Browser;
+                        }
+                        None => {
+                            self.emit(EngineEvent::Error(format!(
+                                "Failed to create browser source '{}'",
+                                src.name
+                            )));
+                        }
+                    }
+                }
+            }
+            SourceKind::Camera { node_id, node_name } => {
+                rt.capture_status = if *node_id == 0 {
+                    "No camera selected".to_string()
+                } else {
+                    format!("Starting camera {node_name}...")
+                };
+                if *node_id != 0 || !node_name.is_empty() {
+                    let target = if !node_name.is_empty() {
+                        node_name.clone()
+                    } else {
+                        node_id.to_string()
+                    };
+                    match self.create_capture(&target, None) {
+                        Ok(capture) => {
+                            rt.capture = Some(capture);
+                            rt.capture_status = "Capturing".to_string();
+                        }
+                        Err(e) => {
+                            self.emit(EngineEvent::Error(format!(
+                                "Capture failed for '{}': {e}",
+                                src.name
+                            )));
+                            rt.capture_status = format!("Capture error: {e}");
+                        }
+                    }
+                }
+            }
+            SourceKind::Monitor { restore_token } => {
+                rt.token = restore_token.clone();
+                rt.capture_status = "No monitor selected".to_string();
+                if let Some(token) = restore_token.as_ref().filter(|t| !t.is_empty()) {
+                    self.request_portal(src.id.clone(), PortalSource::Monitor, Some(token.clone()));
+                }
+            }
+            SourceKind::Window { restore_token } => {
+                rt.token = restore_token.clone();
+                rt.capture_status = "No window selected".to_string();
+                if let Some(token) = restore_token.as_ref().filter(|t| !t.is_empty()) {
+                    self.request_portal(src.id.clone(), PortalSource::Window, Some(token.clone()));
+                }
+            }
+        }
+        rt
+    }
+
+    pub fn request_portal(
+        &mut self,
+        source_id: String,
+        kind: PortalSource,
+        restore_token: Option<String>,
+    ) {
+        if let Some(rt) = self.sources.get_mut(&source_id) {
+            if let Some(stop) = rt.portal_stop.take() {
+                let _ = stop.send(());
+            }
+            rt.capture = None;
+            rt.token = restore_token.clone();
+            rt.capture_status = "Selecting source…".to_string();
+        } else {
+            self.emit(EngineEvent::Error("Source not found".to_string()));
+            return;
+        }
+        portal::request_screencast(kind, restore_token, source_id, self.portal_tx.clone());
+    }
+
+    pub fn select_portal_source(&mut self, source_id: &str) -> Result<(), String> {
+        let Some(src) = self.profile.source(source_id) else {
+            return Err("Source not found".to_string());
+        };
+        let kind = match src.kind {
+            SourceKind::Monitor { .. } => PortalSource::Monitor,
+            SourceKind::Window { .. } => PortalSource::Window,
+            _ => return Err("Source is not a Monitor or Window".to_string()),
+        };
+        self.request_portal(source_id.to_string(), kind, None);
+        Ok(())
+    }
+
+    fn create_capture(
+        &mut self,
+        target_object: &str,
+        remote_fd: Option<i32>,
+    ) -> Result<CaptureRuntime, String> {
+        let latest = Arc::new(Mutex::new(CaptureLatest {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+            format_code: 0,
+            generation: 0,
+        }));
+        let hint_w = self.profile.canvas.width.max(640);
+        let hint_h = self.profile.canvas.height.max(360);
+        let cb_latest = latest.clone();
+        let capture = PwCapture::start(
+            remote_fd,
+            target_object,
+            hint_w,
+            hint_h,
+            capture_callback_for(cb_latest),
+        )?;
+        Ok(CaptureRuntime {
+            latest,
+            _capture: capture,
+            uploaded_generation: 0,
+        })
+    }
+
+    fn start_capture_for(
+        &mut self,
+        src: &SourceConfig,
+        target_object: &str,
+        remote_fd: Option<i32>,
+    ) {
+        match self.create_capture(target_object, remote_fd) {
+            Ok(capture) => {
+                if let Some(rt) = self.sources.get_mut(&src.id) {
+                    rt.capture = Some(capture);
+                    rt.capture_status = "Capturing".to_string();
+                }
+            }
+            Err(e) => {
+                self.emit(EngineEvent::Error(format!(
+                    "Capture failed for '{}': {e}",
+                    src.name
+                )));
+                if let Some(rt) = self.sources.get_mut(&src.id) {
+                    rt.capture_status = format!("Capture error: {e}");
+                }
+            }
+        }
+    }
+
+    fn poll_portal(&mut self) {
+        loop {
+            let event = match self.portal_rx.try_recv() {
+                Ok(e) => e,
+                Err(_) => break,
+            };
+            match event {
+                PortalEvent::Finished { user_id, result } => match result {
+                    Ok(started) => self.handle_portal_started(user_id, started),
+                    Err(e) => {
+                        let mut clear_token = false;
+                        if let Some(rt) = self.sources.get_mut(&user_id) {
+                            let had_token = rt.token.is_some();
+                            rt.capture_status = format!("Selection failed: {e}");
+                            if had_token {
+                                rt.token = None;
+                                clear_token = true;
+                            }
+                        }
+                        if clear_token {
+                            self.events.push(EngineEvent::SourceToken {
+                                source_id: user_id.clone(),
+                                token: None,
+                            });
+                        }
+                        self.emit(EngineEvent::Error(format!(
+                            "Screen capture selection failed: {e}"
+                        )));
+                    }
+                },
+            }
+        }
+    }
+
+    fn handle_portal_started(&mut self, source_id: String, started: PortalStarted) {
+        let Some(src) = self.profile.source(&source_id).cloned() else {
+            let _ = started.session_stop.send(());
+            return;
+        };
+        let PortalStarted {
+            fd,
+            node_id,
+            serial,
+            width,
+            height,
+            restore_token,
+            session_stop,
+        } = started;
+        if let Some(rt) = self.sources.get_mut(&source_id) {
+            rt.token = restore_token.clone();
+            rt.portal_stop = Some(session_stop);
+        }
+        let fd_raw = {
+            use std::os::fd::AsRawFd;
+            fd.as_raw_fd()
+        };
+        let target = serial
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| node_id.to_string());
+        self.start_capture_for(&src, &target, Some(fd_raw));
+        drop(fd);
+        if restore_token.is_some() {
+            self.events.push(EngineEvent::SourceToken {
+                source_id,
+                token: restore_token,
+            });
+        } else {
+            self.emit(EngineEvent::Info(format!(
+                "Capture started ({}×{})",
+                width, height
+            )));
+        }
+    }
+
+    fn transition_spec_from_selected(&mut self) -> TransitionSpec {
+        let sel = self.profile.transitions.selected.trim().to_string();
+        let spec = self.spec_for_name(&sel);
+        if sel == "random" {
+            self.random_spec()
+        } else {
+            spec
+        }
+    }
+
+    fn spec_for_name(&self, name: &str) -> TransitionSpec {
+        let t = &self.profile.transitions;
+        match name {
+            "cut" => TransitionSpec::Cut,
+            "fade" => TransitionSpec::Fade {
+                duration_ms: t.fade_duration_ms,
+            },
+            "slide_left" => TransitionSpec::Slide {
+                dir: SlideDir::Left,
+                duration_ms: t.slide_duration_ms,
+            },
+            "slide_right" => TransitionSpec::Slide {
+                dir: SlideDir::Right,
+                duration_ms: t.slide_duration_ms,
+            },
+            "slide_up" => TransitionSpec::Slide {
+                dir: SlideDir::Up,
+                duration_ms: t.slide_duration_ms,
+            },
+            "slide_down" => TransitionSpec::Slide {
+                dir: SlideDir::Down,
+                duration_ms: t.slide_duration_ms,
+            },
+            "stinger" => TransitionSpec::Stinger {
+                path: t.stinger_path.clone(),
+                point_ms: t.stinger_transition_point_ms as u64,
+                audio: t.stinger_audio,
+            },
+            _ => TransitionSpec::Fade {
+                duration_ms: t.fade_duration_ms,
+            },
+        }
+    }
+
+    fn random_spec(&mut self) -> TransitionSpec {
+        let mut names = vec![
+            "fade",
+            "slide_left",
+            "slide_right",
+            "slide_up",
+            "slide_down",
+        ];
+        let t = &self.profile.transitions;
+        if !t.stinger_path.trim().is_empty() {
+            names.push("stinger");
+        }
+        let candidates: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| Some(*n) != self.last_random_kind.as_deref())
+            .collect();
+        let pool = if candidates.is_empty() {
+            names.clone()
+        } else {
+            candidates
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(0);
+        let idx = nanos % pool.len();
+        let chosen = pool[idx];
+        self.last_random_kind = Some(chosen.to_string());
+        self.spec_for_name(chosen)
+    }
+
+    pub fn select_scene_preview(&mut self, scene_id: &str) -> Result<(), String> {
+        self.preview_dirty = true;
+        if self.profile.scene(scene_id).is_none() {
+            return Err("Scene not found".to_string());
+        }
+        if self.profile.studio_mode {
+            self.preview_scene_id = scene_id.to_string();
+        } else {
+            self.preview_scene_id = scene_id.to_string();
+            self.cut_to(scene_id);
+        }
+        Ok(())
+    }
+
+    fn resolve_scene_name(&self, target: &str) -> Option<String> {
+        self.profile
+            .scenes
+            .iter()
+            .find(|s| s.name == target || s.id == target)
+            .map(|s| s.id.clone())
+    }
+
+    fn offset_scene(&self, base: &str, delta: isize) -> Option<String> {
+        let n = self.profile.scenes.len();
+        if n == 0 {
+            return None;
+        }
+        let idx = self
+            .profile
+            .scenes
+            .iter()
+            .position(|s| s.id == base)
+            .unwrap_or(0) as isize;
+        let next = ((idx + delta) % n as isize + n as isize) % n as isize;
+        Some(self.profile.scenes[next as usize].id.clone())
+    }
+
+    /// Scene switch via CLI/GUI action; resolves name/next/prev and performs cut/transition.
+    pub fn scene_change(&mut self, target: &str, cut: bool) -> Result<String, String> {
+        let base = if self.profile.studio_mode {
+            &self.preview_scene_id
+        } else {
+            &self.program_scene_id
+        };
+        let resolved = match target {
+            "next" => self.offset_scene(base, 1),
+            "prev" => self.offset_scene(base, -1),
+            other => self.resolve_scene_name(other),
+        }
+        .ok_or_else(|| format!("Scene not found: {target}"))?;
+        let name = self
+            .profile
+            .scene(&resolved)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| resolved.clone());
+        if self.profile.studio_mode {
+            self.preview_scene_id = resolved.clone();
+            if cut {
+                self.cut_to(&resolved);
+            } else {
+                self.take_transition()?;
+            }
+        } else {
+            self.preview_scene_id = resolved.clone();
+            self.cut_to(&resolved);
+        }
+        Ok(name)
+    }
+
+    fn cut_to(&mut self, scene_id: &str) {
+        self.preview_dirty = true;
+        self.cancel_transition();
+        self.program_scene_id = scene_id.to_string();
+        self.preview_scene_id = scene_id.to_string();
+    }
+
+    pub fn cut_to_preview(&mut self) {
+        let id = self.preview_scene_id.clone();
+        self.cut_to(&id);
+    }
+
+    pub fn cancel_transition(&mut self) {
+        self.preview_dirty = true;
+        if let Some(t) = self.transition.take() {
+            if let ActiveTransitionKind::Stinger { mut runtime, .. } = t.kind {
+                runtime.stop();
+            }
+        }
+        self.audio.set_stinger_ring(None);
+        if self.stinger_texture != 0 {
+            self.gl.texture_destroy(self.stinger_texture);
+            self.stinger_texture = 0;
+            self.stinger_tex_w = 0;
+            self.stinger_tex_h = 0;
+            self.stinger_uploaded_generation = 0;
+        }
+    }
+
+    pub fn take_transition(&mut self) -> Result<(), String> {
+        if !self.profile.studio_mode {
+            return Ok(());
+        }
+        if self.preview_scene_id == self.program_scene_id && self.transition.is_none() {
+            return Ok(());
+        }
+        // Finish any in-flight transition first so the new one starts from a settled scene.
+        if self.transition.is_some() {
+            self.finish_transition();
+        }
+        let spec = self.transition_spec_from_selected();
+        self.apply_transition_spec(spec)
+    }
+
+    fn apply_transition_spec(&mut self, spec: TransitionSpec) -> Result<(), String> {
+        self.preview_dirty = true;
+        let from = self.program_scene_id.clone();
+        let to = self.preview_scene_id.clone();
+        match spec {
+            TransitionSpec::Cut => {
+                self.cut_to(&to);
+            }
+            TransitionSpec::Fade { duration_ms } => {
+                if duration_ms == 0 {
+                    self.cut_to(&to);
+                } else {
+                    self.cancel_transition();
+                    self.transition = Some(ActiveTransition {
+                        from_scene: from,
+                        to_scene: to,
+                        kind: ActiveTransitionKind::Fade { duration_ms },
+                        started: Instant::now(),
+                    });
+                }
+            }
+            TransitionSpec::Slide { dir, duration_ms } => {
+                if duration_ms == 0 {
+                    self.cut_to(&to);
+                } else {
+                    self.cancel_transition();
+                    self.transition = Some(ActiveTransition {
+                        from_scene: from,
+                        to_scene: to,
+                        kind: ActiveTransitionKind::Slide { dir, duration_ms },
+                        started: Instant::now(),
+                    });
+                }
+            }
+            TransitionSpec::Stinger {
+                path,
+                point_ms,
+                audio,
+            } => {
+                let cw = self.profile.canvas.width.max(2);
+                let ch = self.profile.canvas.height.max(2);
+                self.cancel_transition();
+                let ring = Arc::new(AudioRing::new(SAMPLE_RATE as usize * 2));
+                match StingerRuntime::new(
+                    path,
+                    cw,
+                    ch,
+                    point_ms,
+                    audio,
+                    if audio { Some(ring.clone()) } else { None },
+                ) {
+                    Ok(runtime) => {
+                        if audio {
+                            self.audio.set_stinger_ring(Some(ring));
+                        }
+                        let duration_ms = runtime.duration_ms;
+                        let point_ms = runtime.transition_point_ms;
+                        self.transition = Some(ActiveTransition {
+                            from_scene: from,
+                            to_scene: to,
+                            kind: ActiveTransitionKind::Stinger {
+                                runtime,
+                                point_ms,
+                                duration_ms,
+                            },
+                            started: Instant::now(),
+                        });
+                    }
+                    Err(e) => {
+                        self.emit(EngineEvent::Error(format!(
+                            "Stinger transition failed: {e}"
+                        )));
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_transition(&mut self) {
+        self.preview_dirty = true;
+        if let Some(t) = self.transition.take() {
+            self.program_scene_id = t.to_scene;
+            if let ActiveTransitionKind::Stinger { mut runtime, .. } = t.kind {
+                runtime.stop();
+            }
+        }
+        self.audio.set_stinger_ring(None);
+        if self.stinger_texture != 0 {
+            self.gl.texture_destroy(self.stinger_texture);
+            self.stinger_texture = 0;
+            self.stinger_tex_w = 0;
+            self.stinger_tex_h = 0;
+            self.stinger_uploaded_generation = 0;
+        }
+    }
+
+    pub fn has_active_outputs(&self) -> bool {
+        self.recording.is_some() || self.stream.is_some()
+    }
+
+    pub fn start_recording(&mut self) -> Result<PathBuf, String> {
+        if self.recording.is_some() {
+            return Err("Already recording".to_string());
+        }
+        let tracks: Vec<(String, String)> = self
+            .profile
+            .audio_channels
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+        let handle = output::start_recording(&self.profile, tracks)?;
+        let mixed = handle
+            .audio_txs
+            .first()
+            .cloned()
+            .ok_or_else(|| "Recording audio pipeline missing".to_string())?;
+        let track_senders: Vec<(String, Sender<Vec<f32>>)> = self
+            .profile
+            .audio_channels
+            .iter()
+            .zip(handle.audio_txs.iter().skip(1))
+            .map(|(c, tx)| (c.id.clone(), tx.clone()))
+            .collect();
+        let sink_id = self.next_sink_id;
+        self.next_sink_id += 1;
+        self.audio.add_output_sink(sink_id, mixed, track_senders);
+        self.recording_sink_id = Some(sink_id);
+        let path = match &handle.kind {
+            OutputKind::Recording { path } => path.clone(),
+            _ => PathBuf::new(),
+        };
+        self.recording = Some(handle);
+        Ok(path)
+    }
+
+    pub fn stop_recording(&mut self) -> Result<Option<PathBuf>, String> {
+        let Some(handle) = self.recording.take() else {
+            return Err("Not recording".to_string());
+        };
+        if let Some(id) = self.recording_sink_id.take() {
+            self.audio.remove_output_sink(id);
+        }
+        let path = match &handle.kind {
+            OutputKind::Recording { path } => Some(path.clone()),
+            _ => None,
+        };
+        handle.stop();
+        if let Some(p) = &path {
+            self.emit(EngineEvent::RecordingSaved(p.clone()));
+        }
+        Ok(path)
+    }
+
+    pub fn pause_recording(&mut self) -> Result<(), String> {
+        let Some(h) = self.recording.as_mut() else {
+            return Err("Not recording".to_string());
+        };
+        h.pause();
+        Ok(())
+    }
+
+    pub fn resume_recording(&mut self) -> Result<(), String> {
+        let Some(h) = self.recording.as_mut() else {
+            return Err("Not recording".to_string());
+        };
+        h.resume();
+        Ok(())
+    }
+
+    pub fn start_stream(&mut self) -> Result<(), String> {
+        if self.stream.is_some() {
+            return Err("Already streaming".to_string());
+        }
+        let handle = output::start_stream(&self.profile)?;
+        let mixed = handle
+            .audio_txs
+            .first()
+            .cloned()
+            .ok_or_else(|| "Stream audio pipeline missing".to_string())?;
+        let sink_id = self.next_sink_id;
+        self.next_sink_id += 1;
+        self.audio.add_output_sink(sink_id, mixed, Vec::new());
+        self.stream_sink_id = Some(sink_id);
+        self.stream = Some(handle);
+        Ok(())
+    }
+
+    pub fn stop_stream(&mut self) -> Result<(), String> {
+        let Some(handle) = self.stream.take() else {
+            return Err("Not streaming".to_string());
+        };
+        if let Some(id) = self.stream_sink_id.take() {
+            self.audio.remove_output_sink(id);
+        }
+        handle.stop();
+        Ok(())
+    }
+
+    pub fn read_preview(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        self.gl.make_current();
+        let w = self.preview_target.width;
+        let h = self.preview_target.height;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        if self.gl.read_target(&self.preview_target, &mut buf) {
+            Some((buf, w, h))
+        } else {
+            None
+        }
+    }
+
+    pub fn read_program_preview(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        self.gl.make_current();
+        let w = self.program_preview_target.width;
+        let h = self.program_preview_target.height;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        if self.gl.read_target(&self.program_preview_target, &mut buf) {
+            Some((buf, w, h))
+        } else {
+            None
+        }
+    }
+
+    pub fn capture_status(&self, source_id: &str) -> Option<String> {
+        self.sources
+            .get(source_id)
+            .map(|s| s.capture_status.clone())
+    }
+
+    pub fn media_is_playing(&self, source_id: &str) -> Option<bool> {
+        self.sources
+            .get(source_id)
+            .and_then(|rt| rt.media.as_ref().map(|m| m.is_playing()))
+    }
+
+    pub fn media_pause(&mut self, source_id: &str) {
+        if let Some(m) = self
+            .sources
+            .get_mut(source_id)
+            .and_then(|rt| rt.media.as_mut())
+        {
+            m.pause();
+        }
+    }
+
+    pub fn media_resume(&mut self, source_id: &str) {
+        if let Some(m) = self
+            .sources
+            .get_mut(source_id)
+            .and_then(|rt| rt.media.as_mut())
+        {
+            m.resume();
+        }
+    }
+
+    pub fn media_restart(&mut self, source_id: &str) {
+        if let Some(m) = self
+            .sources
+            .get_mut(source_id)
+            .and_then(|rt| rt.media.as_mut())
+        {
+            m.restart();
+        }
+    }
+
+    pub fn browser_reload(&mut self, source_id: &str) {
+        if let Some(b) = self
+            .sources
+            .get(source_id)
+            .and_then(|rt| rt.browser.as_ref())
+        {
+            b.view.reload();
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        self.last_tick = now;
+        self.poll_portal();
+        let outputs_active = self.has_active_outputs();
+
+        if outputs_active {
+            self.gl.make_current();
+            self.upload_pending_frames();
+            self.update_stinger_texture();
+        }
+
+        // Check transition completion.
+        let mut transition_done = false;
+        if let Some(t) = &self.transition {
+            let elapsed = now.saturating_duration_since(t.started).as_millis() as u64;
+            if elapsed >= t.duration_ms() {
+                transition_done = true;
+            }
+        }
+        if transition_done {
+            self.finish_transition();
+        }
+
+        if !outputs_active {
+            return;
+        }
+        let profile = self.profile.clone();
+        let cw = profile.canvas.width.max(2);
+        let ch = profile.canvas.height.max(2);
+
+        // Render the full-resolution program target for outputs.
+        if let Some((kind, dir, t, elapsed_ms, point_ms, _duration)) =
+            self.transition_render_info(now)
+        {
+            let (from_id, to_id) = match &self.transition {
+                Some(tr) => (tr.from_scene.clone(), tr.to_scene.clone()),
+                None => (String::new(), String::new()),
+            };
+            if let Some(scene) = profile.scene(&from_id).cloned() {
+                self.render_scene(&scene, &self.scene_a, 1.0);
+            } else {
+                self.gl.bind_target(Some(&self.scene_a));
+                self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            }
+            if let Some(scene) = profile.scene(&to_id).cloned() {
+                self.render_scene(&scene, &self.scene_b, 1.0);
+            } else {
+                self.gl.bind_target(Some(&self.scene_b));
+                self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            }
+            self.composite_transition(kind, dir, t, elapsed_ms, point_ms, cw, ch, 1.0);
+        } else {
+            let program_scene_id = self.program_scene_id.clone();
+            if let Some(scene) = profile.scene(&program_scene_id).cloned() {
+                self.render_scene(&scene, &self.program_target, 1.0);
+            } else {
+                self.gl.bind_target(Some(&self.program_target));
+                self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            }
+        }
+
+        // Emit frames to active outputs.
+        let canvas_fps = profile.canvas.fps.max(1);
+        let mut need_rec = false;
+        let mut need_stream = false;
+        if let Some(rec) = self.recording.as_mut() {
+            if rec.should_emit_frame(canvas_fps) {
+                need_rec = true;
+            }
+        }
+        if let Some(st) = self.stream.as_mut() {
+            if st.should_emit_frame(canvas_fps) {
+                need_stream = true;
+            }
+        }
+        if need_rec || need_stream {
+            let pw = self.program_target.width;
+            let ph = self.program_target.height;
+            let mut buf = vec![0u8; (pw * ph * 4) as usize];
+            if self.gl.read_target(&self.program_target, &mut buf) {
+                let frame = Arc::new(buf);
+                if need_rec {
+                    if let Some(rec) = self.recording.as_ref() {
+                        rec.send_video(frame.clone());
+                    }
+                }
+                if need_stream {
+                    if let Some(st) = self.stream.as_ref() {
+                        st.send_video(frame);
+                    }
+                }
+            }
+        }
+    }
+
+    fn transition_render_info(&self, now: Instant) -> Option<(u8, SlideDir, f32, f64, u64, u64)> {
+        let t = self.transition.as_ref()?;
+        let elapsed_ms = now.saturating_duration_since(t.started).as_millis() as f64;
+        let (kind, duration_ms, dir, point_ms) = match &t.kind {
+            ActiveTransitionKind::Fade { duration_ms } => {
+                (0u8, *duration_ms as u64, SlideDir::Left, 0u64)
+            }
+            ActiveTransitionKind::Slide { dir, duration_ms } => {
+                (1u8, *duration_ms as u64, *dir, 0u64)
+            }
+            ActiveTransitionKind::Stinger {
+                point_ms,
+                duration_ms,
+                ..
+            } => (2u8, *duration_ms, SlideDir::Left, *point_ms),
+        };
+        let duration = duration_ms.max(1) as f64;
+        let progress = (elapsed_ms / duration).clamp(0.0, 1.0) as f32;
+        Some((kind, dir, progress, elapsed_ms, point_ms, duration_ms))
+    }
+
+    /// Renders the preview canvas (and optionally the Program preview pane) on demand.
+    /// Returns true when the preview images changed and should be uploaded to the UI.
+    pub fn render_previews(&mut self, include_program: bool) -> bool {
+        let mut browser_changed = false;
+        let mut browser_updates: Vec<(String, u64)> = Vec::new();
+        for (id, rt) in &self.sources {
+            if let Some(b) = rt.browser.as_ref() {
+                if let Ok(gpu) = b.shared.try_borrow() {
+                    let seen = self.browser_seen.get(id).copied();
+                    if seen != Some(gpu.seq) {
+                        browser_changed = true;
+                    }
+                    browser_updates.push((id.clone(), gpu.seq));
+                }
+            }
+        }
+        let transition_active = self.transition.is_some();
+        let pending = self.has_pending_frames();
+        if !self.preview_dirty && !pending && !browser_changed && !transition_active {
+            return false;
+        }
+        self.gl.make_current();
+        self.upload_pending_frames();
+        self.update_stinger_texture();
+        let profile = self.profile.clone();
+        let cw = profile.canvas.width.max(2);
+        let ch = profile.canvas.height.max(2);
+        let preview_w = self.preview_target.width;
+        let preview_h = self.preview_target.height;
+        let preview_scale = preview_w as f32 / cw as f32;
+
+        let preview_scene_id = if profile.studio_mode {
+            self.preview_scene_id.clone()
+        } else {
+            self.program_scene_id.clone()
+        };
+        if let Some(scene) = profile.scene(&preview_scene_id).cloned() {
+            self.render_scene(&scene, &self.preview_target, preview_scale);
+        } else {
+            self.gl.bind_target(Some(&self.preview_target));
+            self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        }
+
+        if !include_program {
+            self.preview_dirty = false;
+            for (id, seq) in browser_updates {
+                self.browser_seen.insert(id, seq);
+            }
+            return true;
+        }
+        let now = Instant::now();
+        if let Some((kind, dir, t, elapsed_ms, point_ms, _duration)) =
+            self.transition_render_info(now)
+        {
+            let (from_id, to_id) = match &self.transition {
+                Some(tr) => (tr.from_scene.clone(), tr.to_scene.clone()),
+                None => (String::new(), String::new()),
+            };
+            if let Some(scene) = profile.scene(&from_id).cloned() {
+                self.render_scene(&scene, &self.scene_a, 1.0);
+            } else {
+                self.gl.bind_target(Some(&self.scene_a));
+                self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            }
+            if let Some(scene) = profile.scene(&to_id).cloned() {
+                self.render_scene(&scene, &self.scene_b, 1.0);
+            } else {
+                self.gl.bind_target(Some(&self.scene_b));
+                self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            }
+            self.composite_transition_preview(
+                kind,
+                dir,
+                t,
+                elapsed_ms,
+                point_ms,
+                cw,
+                ch,
+                preview_scale,
+                preview_w,
+                preview_h,
+            );
+        } else {
+            let program_scene_id = self.program_scene_id.clone();
+            if let Some(scene) = profile.scene(&program_scene_id).cloned() {
+                self.render_scene(&scene, &self.program_preview_target, preview_scale);
+            } else {
+                self.gl.bind_target(Some(&self.program_preview_target));
+                self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            }
+        }
+        self.preview_dirty = false;
+        for (id, seq) in browser_updates {
+            self.browser_seen.insert(id, seq);
+        }
+        true
+    }
+
+    fn upload_pending_frames(&mut self) -> bool {
+        let mut uploaded_any = false;
+        // Upload media / capture frames.
+        let source_ids: Vec<String> = self.sources.keys().cloned().collect();
+        for id in &source_ids {
+            let gl = self.gl.clone();
+            let Some(rt) = self.sources.get_mut(id) else {
+                continue;
+            };
+            let media_frame = rt.media.as_ref().and_then(|m| {
+                let uploaded = m.uploaded_generation;
+                m.latest_frame().filter(|f| f.generation != uploaded)
+            });
+            if let Some(frame) = media_frame {
+                match &mut rt.texture {
+                    SourceTexture::Texture {
+                        texture,
+                        width,
+                        height,
+                        flags,
+                    } => {
+                        if *texture != 0 && *width == frame.width && *height == frame.height {
+                            gl.texture_update(*texture, frame.width, frame.height, &frame.data);
+                            *flags = 0;
+                        } else {
+                            if *texture != 0 {
+                                gl.texture_destroy(*texture);
+                            }
+                            *texture = gl.texture_create(frame.width, frame.height, &frame.data);
+                            *width = frame.width;
+                            *height = frame.height;
+                            *flags = 0;
+                        }
+                    }
+                    other => {
+                        if let SourceTexture::Texture { texture, .. } = other {
+                            if *texture != 0 {
+                                gl.texture_destroy(*texture);
+                            }
+                        }
+                        let tex = gl.texture_create(frame.width, frame.height, &frame.data);
+                        *other = SourceTexture::Texture {
+                            texture: tex,
+                            width: frame.width,
+                            height: frame.height,
+                            flags: 0,
+                        };
+                    }
+                }
+                uploaded_any = true;
+                if let Some(media) = rt.media.as_mut() {
+                    media.uploaded_generation = frame.generation;
+                }
+            }
+
+            let cap_info = rt.capture.as_ref().and_then(|cap| {
+                let uploaded = cap.uploaded_generation;
+                let l = cap.latest.lock().unwrap();
+                if l.generation != uploaded && l.width > 0 && l.height > 0 && !l.data.is_empty() {
+                    Some((l.width, l.height, l.format_code, l.generation))
+                } else {
+                    None
+                }
+            });
+            if let Some((w, h, fmt, gen)) = cap_info {
+                let flags = FLAG_OPAQUE | if fmt == 0 { FLAG_SWIZZLE } else { 0 };
+                if let Some(cap) = rt.capture.as_ref() {
+                    let l = cap.latest.lock().unwrap();
+                    match &mut rt.texture {
+                        SourceTexture::Texture {
+                            texture,
+                            width,
+                            height,
+                            flags: f,
+                        } if *texture != 0 && *width == w && *height == h => {
+                            gl.texture_update(*texture, w, h, &l.data);
+                            *f = flags;
+                        }
+                        other => {
+                            if let SourceTexture::Texture { texture, .. } = other {
+                                if *texture != 0 {
+                                    gl.texture_destroy(*texture);
+                                }
+                            }
+                            let tex = gl.texture_create(w, h, &l.data);
+                            *other = SourceTexture::Texture {
+                                texture: tex,
+                                width: w,
+                                height: h,
+                                flags,
+                            };
+                        }
+                    }
+                }
+                uploaded_any = true;
+                if let Some(cap_mut) = rt.capture.as_mut() {
+                    cap_mut.uploaded_generation = gen;
+                }
+            }
+        }
+        uploaded_any
+    }
+
+    fn has_pending_frames(&self) -> bool {
+        for rt in self.sources.values() {
+            if let Some(media) = rt.media.as_ref() {
+                let uploaded = media.uploaded_generation;
+                if media
+                    .latest_frame()
+                    .map(|f| f.generation != uploaded)
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+            if let Some(cap) = rt.capture.as_ref() {
+                let uploaded = cap.uploaded_generation;
+                let l = cap.latest.lock().unwrap();
+                if l.generation != uploaded && l.width > 0 && l.height > 0 && !l.data.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn update_stinger_texture(&mut self) {
+        // Update stinger texture.
+        let gl_stinger = self.gl.clone();
+        if let Some(t) = self.transition.as_mut() {
+            if let ActiveTransitionKind::Stinger { runtime, .. } = &mut t.kind {
+                if let Some(frame) = runtime.latest_frame() {
+                    if frame.generation != runtime.uploaded_generation {
+                        if self.stinger_texture == 0
+                            || self.stinger_tex_w != frame.width
+                            || self.stinger_tex_h != frame.height
+                        {
+                            if self.stinger_texture != 0 {
+                                gl_stinger.texture_destroy(self.stinger_texture);
+                            }
+                            self.stinger_texture =
+                                gl_stinger.texture_create(frame.width, frame.height, &frame.data);
+                            self.stinger_tex_w = frame.width;
+                            self.stinger_tex_h = frame.height;
+                        } else {
+                            gl_stinger.texture_update(
+                                self.stinger_texture,
+                                frame.width,
+                                frame.height,
+                                &frame.data,
+                            );
+                        }
+                        self.stinger_uploaded_generation = frame.generation;
+                        runtime.uploaded_generation = frame.generation;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_transition(
+        &self,
+        kind: u8,
+        dir: SlideDir,
+        t: f32,
+        elapsed_ms: f64,
+        point_ms: u64,
+        cw: u32,
+        ch: u32,
+        scale: f32,
+    ) {
+        self.gl.bind_target(Some(&self.program_target));
+        self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        let w = cw as f32;
+        let h = ch as f32;
+        let stinger_tex = self.stinger_texture;
+        let stinger_w = self.stinger_tex_w as f32;
+        let stinger_h = self.stinger_tex_h as f32;
+        let target = &self.program_target;
+        let a = &self.scene_a;
+        let b = &self.scene_b;
+        let gl = &self.gl;
+        match kind {
+            0 => {
+                gl.draw_target_ex(
+                    target,
+                    a,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                gl.draw_target_ex(
+                    target,
+                    b,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    t,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+            }
+            1 => {
+                let (ax, ay, bx, by) = match dir {
+                    SlideDir::Left => (-w * t, 0.0, w * (1.0 - t), 0.0),
+                    SlideDir::Right => (w * t, 0.0, -w * (1.0 - t), 0.0),
+                    SlideDir::Up => (0.0, -h * t, 0.0, h * (1.0 - t)),
+                    SlideDir::Down => (0.0, h * t, 0.0, -h * (1.0 - t)),
+                };
+                gl.draw_target_ex(
+                    target,
+                    a,
+                    ax,
+                    ay,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                gl.draw_target_ex(
+                    target,
+                    b,
+                    bx,
+                    by,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+            }
+            _ => {
+                let show_b = elapsed_ms >= point_ms as f64;
+                let scene = if show_b { b } else { a };
+                gl.draw_target_ex(
+                    target,
+                    scene,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                if stinger_tex != 0 {
+                    gl.draw_texture(
+                        target,
+                        stinger_tex,
+                        stinger_w,
+                        stinger_h,
+                        0.0,
+                        0.0,
+                        w,
+                        h,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        0,
+                        scale,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_transition_preview(
+        &self,
+        kind: u8,
+        dir: SlideDir,
+        t: f32,
+        elapsed_ms: f64,
+        point_ms: u64,
+        cw: u32,
+        ch: u32,
+        scale: f32,
+        _pw: u32,
+        _ph: u32,
+    ) {
+        self.gl.bind_target(Some(&self.program_preview_target));
+        self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        let w = cw as f32;
+        let h = ch as f32;
+        let stinger_tex = self.stinger_texture;
+        let stinger_w = self.stinger_tex_w as f32;
+        let stinger_h = self.stinger_tex_h as f32;
+        let target = &self.program_preview_target;
+        let a = &self.scene_a;
+        let b = &self.scene_b;
+        let gl = &self.gl;
+        match kind {
+            0 => {
+                gl.draw_target_ex(
+                    target,
+                    a,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                gl.draw_target_ex(
+                    target,
+                    b,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    t,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+            }
+            1 => {
+                let (ax, ay, bx, by) = match dir {
+                    SlideDir::Left => (-w * t, 0.0, w * (1.0 - t), 0.0),
+                    SlideDir::Right => (w * t, 0.0, -w * (1.0 - t), 0.0),
+                    SlideDir::Up => (0.0, -h * t, 0.0, h * (1.0 - t)),
+                    SlideDir::Down => (0.0, h * t, 0.0, -h * (1.0 - t)),
+                };
+                gl.draw_target_ex(
+                    target,
+                    a,
+                    ax,
+                    ay,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                gl.draw_target_ex(
+                    target,
+                    b,
+                    bx,
+                    by,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+            }
+            _ => {
+                let show_b = elapsed_ms >= point_ms as f64;
+                let scene = if show_b { b } else { a };
+                gl.draw_target_ex(
+                    target,
+                    scene,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                if stinger_tex != 0 {
+                    gl.draw_texture(
+                        target,
+                        stinger_tex,
+                        stinger_w,
+                        stinger_h,
+                        0.0,
+                        0.0,
+                        w,
+                        h,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        0,
+                        scale,
+                    );
+                }
+            }
+        }
+    }
+
+    fn render_scene(&self, scene: &SceneConfig, target: &GlTarget, scale: f32) {
+        self.gl.bind_target(Some(target));
+        self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        for src in &scene.sources {
+            if !src.visible || src.opacity <= 0.0 {
+                continue;
+            }
+            let Some(rt) = self.sources.get(&src.id) else {
+                continue;
+            };
+            match &rt.texture {
+                SourceTexture::None => {}
+                SourceTexture::Texture {
+                    texture,
+                    width,
+                    height,
+                    flags,
+                } => {
+                    if *texture != 0 {
+                        self.gl.draw_texture(
+                            target,
+                            *texture,
+                            *width as f32,
+                            *height as f32,
+                            src.x,
+                            src.y,
+                            src.w,
+                            src.h,
+                            src.crop_left,
+                            src.crop_top,
+                            src.crop_right,
+                            src.crop_bottom,
+                            src.opacity.clamp(0.0, 1.0),
+                            *flags,
+                            scale,
+                        );
+                    }
+                }
+                SourceTexture::Browser => {
+                    if let Some(browser) = rt.browser.as_ref() {
+                        if let Ok(gpu) = browser.shared.try_borrow() {
+                            self.gl.draw_target_ex(
+                                target,
+                                &gpu.target,
+                                src.x,
+                                src.y,
+                                src.w,
+                                src.h,
+                                src.crop_left,
+                                src.crop_top,
+                                src.crop_right,
+                                src.crop_bottom,
+                                src.opacity.clamp(0.0, 1.0),
+                                FLAG_FLIP | FLAG_PREMULT,
+                                scale,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(h) = self.recording.take() {
+            h.stop();
+        }
+        if let Some(h) = self.stream.take() {
+            h.stop();
+        }
+        self.cancel_transition();
+        let ids: Vec<String> = self.sources.keys().cloned().collect();
+        for id in ids {
+            if let Some(rt) = self.sources.remove(&id) {
+                self.drop_runtime(rt);
+            }
+        }
+        if self.stinger_texture != 0 {
+            self.gl.texture_destroy(self.stinger_texture);
+            self.stinger_texture = 0;
+        }
+        self.audio.shutdown();
+    }
+}

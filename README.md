@@ -1,0 +1,148 @@
+# Camerino
+
+Camerino is a lightweight, OBS-like screen capture, scene composition, recording and streaming application built for this machine (CachyOS, niri/Wayland, PipeWire, Intel UHD + NVIDIA GTX 1650 Mobile). It is an independent project: it shares no code with OBS Studio.
+
+- Native Rust + GTK4/libadwaita UI.
+- Own OpenGL/EGL compositor on the NVIDIA render node.
+- Monitor/window capture through `xdg-desktop-portal` ScreenCast + PipeWire; cameras and audio directly through PipeWire.
+- Browser sources through WPE WebKit with an application-owned WPE Platform implementation.
+- Encoding, muxing, RTMP(S) and media/stinger decoding delegated to the system `ffmpeg` process.
+- Single instance with a local CLI control socket, named profiles, Studio Mode, transitions (cut, fade, slide, random, stinger), audio mixer with reorderable filters, and a StatusNotifierItem tray icon.
+
+Design vocabulary and decisions live in [GLOSSARY.md](GLOSSARY.md) and [docs/adr/](docs/adr/).
+
+## Footprint
+
+Measured on the target machine with the release build:
+
+- Binary: ~6.1 MiB (`target/release/camerino`).
+- Idle GUI (no Browser/Media sources): ~70 MB PSS (`/proc/<pid>/smaps_rollup`; RSS is ~165 MB because shared NVIDIA/GTK libraries are counted in full per process).
+- 1080p60 NVENC recording with a static scene: ~7 % of total CPU on the 12-thread i5-11400H (Camerino + ffmpeg).
+
+## Requirements
+
+Runtime and build dependencies (already present on the target CachyOS install):
+
+- Rust/Cargo, C compiler, `pkg-config`
+- GTK4, libadwaita, GLib/GIO
+- PipeWire (`libpipewire-0.3`, `libspa-0.2`), `pactl`, `paplay`
+- EGL/GLES2, GBM, NVIDIA driver
+- WPE WebKit 2.54 (`wpe-webkit-2.0`, `wpe-platform-2.0`)
+- RNNoise (`librnnoise`), cairo, pangocairo, gdk-pixbuf
+- `ffmpeg`/`ffprobe` with NVENC/x264/AAC support
+- `xdg-desktop-portal-gnome` (ScreenCast picker), `notify-send` (libnotify)
+
+## Build and install
+
+```sh
+cargo build --release
+cargo test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+```
+
+Install for the current user:
+
+```sh
+install -Dm755 target/release/camerino ~/.local/bin/camerino
+install -Dm644 assets/camerino.desktop ~/.local/share/applications/io.github.camerino.Camerino.desktop
+install -Dm644 assets/icons/hicolor/scalable/apps/camerino.svg \
+  ~/.local/share/icons/hicolor/scalable/apps/camerino.svg
+```
+
+Make sure `~/.local/bin` is in `PATH`. The desktop entry uses `Exec=camerino` and `Icon=camerino`.
+
+## Configuration
+
+Global settings live in `~/.config/camerino/config.toml`:
+
+```toml
+active_profile = "default"
+on_window_close = "background" # "background" or "quit"
+
+[tray]
+headless = true # show the tray icon for headless instances
+```
+
+Named profiles live in `~/.config/camerino/profiles/<name>.toml` (created with `0600` permissions). Each profile is self-contained: canvas, Studio Mode, scenes and sources, audio channels and filters, transitions, and output settings. Profiles are saved automatically whenever the GUI edits them.
+
+- The first run creates the `default` profile with an empty `Scene 1`.
+- Switching profiles is refused while a recording or stream is active (CLI and GUI both report an error).
+- Create, duplicate, rename and delete profiles in **Preferences**; list and switch them from the CLI.
+- A profile's recording settings default to fragmented MP4 (`h264_nvenc`, CQ 20, 60 fps), files in `~/Videos/camerino/camerino-YYYY-MM-DD_HH-MM-SS.mp4`; streaming defaults to H.264 NVENC 1920×1080@60, CBR 6000 kbps, keyframe 2 s, AAC 160 kbps.
+- Audio channels can be system audio (a PipeWire sink monitor), microphones, Media source audio, or the shared Browser audio channel. Filters (`Noise Gate`, `Noise Suppression` via RNNoise, `Compressor`) can be reordered per channel.
+
+## CLI
+
+```text
+camerino                                      Open or show the window (starts the GUI if needed)
+camerino record [start|stop|toggle|pause|resume]
+camerino stream [start|stop|toggle]
+camerino scene <name|next|prev> [--cut]
+camerino profile list|switch <name>
+camerino status [--json]
+camerino quit                                 Stops outputs gracefully and exits
+camerino --help
+```
+
+- Commands that need the engine (`record`, `stream`, `scene`) automatically start a background headless instance if none is running. `status` and `quit` report when nothing is running without starting it.
+- The GUI and CLI share one process over `$XDG_RUNTIME_DIR/camerino.sock`.
+- `quit` and `on_window_close = "quit"` stop active outputs cleanly before exiting (recording files are finalized).
+
+### niri keybind examples
+
+Camerino never edits your niri configuration. Add binds you like, for example:
+
+```kdl
+binds {
+    Mod+Shift+R { spawn-sh "camerino record toggle"; }
+    Mod+Shift+P { spawn-sh "camerino record pause"; }
+    Mod+Shift+S { spawn-sh "camerino stream toggle"; }
+    Mod+Shift+N { spawn-sh "camerino scene next"; }
+    Mod+Shift+C { spawn-sh "camerino scene next --cut"; }
+}
+```
+
+## GUI
+
+- Header: Record/Stop, Pause/Resume, Stream/Stop, elapsed timers, Studio Mode toggle, Preferences and Quit.
+- Left: scenes list and source list (topmost layer first) with add/remove and layer up/down buttons.
+- Center: in Studio Mode, **Preview** (editable) and **Program** (live output) panes; without Studio Mode a single canvas. Sources can be selected, dragged and resized on the Preview canvas; crop/opacity/geometry are in the inspector.
+- Sources: Monitor, Window, Camera, Image, Text, Solid Color, Media (video + audio; play/pause, restart, loop) and Browser (URL, page size, custom CSS/JS, transparent background, mute, reload).
+- Transitions (Studio Mode): Cut, Fade, Slide (left/right/up/down), Random (no immediate repeat) and Stinger (video with or without alpha, transition point in ms, optional audio). Use **Transition** or **Cut** to move Preview to Program; `camerino scene … [--cut]` does the same from the CLI.
+- Inspector: source transform, crop, opacity, visibility, type-specific settings, portal picker for Monitor/Window, camera selector, media controls and browser Apply/Reload.
+- Mixer: per-channel VU, volume, Mute, Mon (monitor), Filters, and remove; master VU/volume/mute. `Add Channel` lists system audio monitors, microphones and Browser audio.
+
+### Tray icon
+
+- A hidden GUI with `on_window_close = "background"` registers a StatusNotifierItem tray icon; it disappears while the window is visible and returns when the window is closed to the background.
+- A headless instance registers the same tray icon when `tray.headless = true`.
+- Menu: **Open**, **Start/Stop Recording**, **Start/Stop Streaming**, **Quit**. Left click opens the window. The icon and tooltip reflect idle, recording, streaming or both.
+- If no StatusNotifierWatcher is available the icon is skipped silently.
+
+### Browser audio note
+
+WPE WebKit 2.54 does not expose a per-view PCM callback. Page audio from all Browser sources is routed to a dedicated PipeWire sink (`camerino_browser`) and captured as one shared **Browser** audio channel in the mixer; each Browser source still has its own **Mute audio** setting. On page load Camerino performs a synthetic click and injects a small helper script so autoplay/WebAudio can start without manual interaction. Page mouse/keyboard interaction is not part of v1.
+
+## Troubleshooting
+
+- **Monitor/Window selection** opens the desktop portal picker; the selection is persisted with a restore token. If a stored token is rejected it is cleared and an error notification is shown; pick the source again.
+- **Browser source rendering on NVIDIA**: if WebKit's Skia compositor misbehaves, try `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` or `WEBKIT_USE_SKIA_FOR_COMPOSITION=0`.
+- **Renderer / memory**: Camerino selects `GSK_RENDERER=cairo` by default to keep GTK's GL/Vulkan stacks from adding memory on top of the compositor; export another GSK renderer to override.
+- **Debug helpers**: `CAMERINO_DEBUG=1` (verbose diagnostics), `CAMERINO_RENDER_NODE=/dev/dri/renderD128` (pick another EGL render node), `CAMERINO_CONFIG_DIR=/path` (isolated config directory for testing).
+- Headless process logs: `~/.local/state/camerino/camerino.log`.
+
+## Architecture summary
+
+- `src/main.rs`, `src/app.rs`, `src/ipc.rs`: lifecycle, single instance socket, CLI, tray actions, output orchestration.
+- `src/config.rs`: global config and named profiles.
+- `src/engine/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), scenes/transitions/stinger, media and PipeWire capture (`pw_capture.c`), ffmpeg output pipelines, text/image helpers.
+- `src/audio/`: PipeWire/Pulse capture and monitoring (`pulse.c`), mixer thread, gate/compressor/RNNoise filters, device discovery through `pactl`.
+- `src/web/`: WPE WebKit 2.54 custom WPE Platform shim (`wpe_platform.c`).
+- `src/capture/portal.rs`: ScreenCast portal session via `ashpd`.
+- `src/gui.rs`: GTK4/libadwaita interface, editor, inspector, mixer, dialogs.
+- `src/tray.rs`: StatusNotifierItem + DBusMenu via `ksni`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

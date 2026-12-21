@@ -1,0 +1,3290 @@
+use crate::app::{outputs_active, App};
+use crate::config::{self, AudioChannelKind, FilterConfig, GlobalConfig, SourceKind, WindowClose};
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DragMode {
+    None,
+    Move,
+    Resize,
+}
+
+struct DragState {
+    active: bool,
+    mode: DragMode,
+    source_id: Option<String>,
+    start_canvas: (f32, f32),
+    orig: (f32, f32, f32, f32),
+}
+
+impl Default for DragState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            mode: DragMode::None,
+            source_id: None,
+            start_canvas: (0.0, 0.0),
+            orig: (0.0, 0.0, 0.0, 0.0),
+        }
+    }
+}
+
+pub struct Ui {
+    pub window: adw::ApplicationWindow,
+    record_button: gtk4::Button,
+    pause_button: gtk4::Button,
+    stream_button: gtk4::Button,
+    rec_status: gtk4::Label,
+    stream_status: gtk4::Label,
+    profile_label: gtk4::Label,
+    studio_toggle: gtk4::ToggleButton,
+    scenes_list: gtk4::ListBox,
+    sources_list: gtk4::ListBox,
+    scene_ids: Rc<RefCell<Vec<String>>>,
+    source_ids: Rc<RefCell<Vec<String>>>,
+    preview_picture: gtk4::Picture,
+    program_picture: gtk4::Picture,
+    program_pane: gtk4::Box,
+    preview_title: gtk4::Label,
+    program_title: gtk4::Label,
+    editor_overlay: gtk4::DrawingArea,
+    transition_box: gtk4::Box,
+    transition_dropdown: gtk4::DropDown,
+    duration_spin: gtk4::SpinButton,
+    inspector_box: gtk4::Box,
+    mixer_box: gtk4::Box,
+    mixer_vus: Rc<RefCell<HashMap<String, Rc<Cell<f32>>>>>,
+    toast_overlay: adw::ToastOverlay,
+    syncing_lists: Rc<Cell<bool>>,
+    syncing_toggle: Rc<Cell<bool>>,
+    syncing_transition: Rc<Cell<bool>>,
+    drag_state: Rc<RefCell<DragState>>,
+    inspector_status: Rc<RefCell<Option<(String, gtk4::Label)>>>,
+    last_rev: u64,
+    last_preview_scene: String,
+    last_program_scene: String,
+    last_editor_scene: String,
+    last_editor_scene_sources: Vec<String>,
+    last_selected_source: Option<String>,
+    last_selected_channel: Option<String>,
+    last_studio: bool,
+    last_preview_tick: Instant,
+    last_meter_tick: Instant,
+    last_slow_tick: Instant,
+}
+
+const TRANSITION_NAMES: [&str; 8] = [
+    "Cut",
+    "Fade",
+    "Slide Left",
+    "Slide Right",
+    "Slide Up",
+    "Slide Down",
+    "Random",
+    "Stinger",
+];
+const TRANSITION_IDS: [&str; 8] = [
+    "cut",
+    "fade",
+    "slide_left",
+    "slide_right",
+    "slide_up",
+    "slide_down",
+    "random",
+    "stinger",
+];
+
+fn toast(overlay: &adw::ToastOverlay, msg: &str) {
+    overlay.add_toast(adw::Toast::new(msg));
+}
+
+fn clear_box(box_: &gtk4::Box) {
+    while let Some(child) = box_.first_child() {
+        box_.remove(&child);
+    }
+}
+
+fn parent_window(app_rc: &Rc<RefCell<App>>) -> Option<adw::ApplicationWindow> {
+    app_rc.borrow().ui.as_ref().map(|u| u.window.clone())
+}
+
+fn choose_file<F: Fn(PathBuf) + 'static>(app_rc: &Rc<RefCell<App>>, title: &str, cb: F) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let dialog = gtk4::FileDialog::builder().title(title).modal(true).build();
+    dialog.open(Some(&parent), None::<&gio::Cancellable>, move |res| {
+        if let Ok(file) = res {
+            if let Some(path) = file.path() {
+                cb(path);
+            }
+        }
+    });
+}
+
+fn prompt_text<F: Fn(String) + 'static>(
+    app_rc: &Rc<RefCell<App>>,
+    title: &str,
+    initial: &str,
+    cb: F,
+) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let window = gtk4::Window::builder()
+        .title(title)
+        .transient_for(&parent)
+        .modal(true)
+        .default_width(360)
+        .resizable(false)
+        .build();
+    let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    bx.set_margin_top(14);
+    bx.set_margin_bottom(14);
+    bx.set_margin_start(14);
+    bx.set_margin_end(14);
+    let entry = gtk4::Entry::new();
+    entry.set_text(initial);
+    entry.set_activates_default(true);
+    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk4::Align::End);
+    let cancel = gtk4::Button::with_label("Cancel");
+    let ok = gtk4::Button::with_label("OK");
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    bx.append(&entry);
+    bx.append(&buttons);
+    window.set_child(Some(&bx));
+    let cb = Rc::new(cb);
+    let finish: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let entry = entry.clone();
+        let cb = cb.clone();
+        Rc::new(move || {
+            let text = entry.text().to_string();
+            window.close();
+            cb(text);
+        })
+    };
+    {
+        let finish = finish.clone();
+        ok.connect_clicked(move |_| finish());
+    }
+    {
+        let finish = finish.clone();
+        entry.connect_activate(move |_| finish());
+    }
+    {
+        let window = window.clone();
+        cancel.connect_clicked(move |_| window.close());
+    }
+    window.present();
+    entry.grab_focus();
+}
+
+fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
+    let (profile, preview_id, program_id, selected_source_now) = {
+        let app = app_rc.borrow();
+        (
+            app.profile.clone(),
+            app.engine.preview_scene_id.clone(),
+            app.engine.program_scene_id.clone(),
+            app.selected_source_id.clone(),
+        )
+    };
+    let editor_scene_id = if profile.studio_mode {
+        preview_id.clone()
+    } else {
+        program_id.clone()
+    };
+    let selected_scene = editor_scene_id.clone();
+
+    ui.syncing_lists.set(true);
+    // Scenes list
+    ui.scenes_list.remove_all();
+    let mut scene_ids = Vec::new();
+    for scene in &profile.scenes {
+        let row = gtk4::ListBoxRow::new();
+        let label = gtk4::Label::new(Some(&scene.name));
+        label.set_xalign(0.0);
+        label.set_margin_top(6);
+        label.set_margin_bottom(6);
+        label.set_margin_start(8);
+        label.set_margin_end(8);
+        row.set_child(Some(&label));
+        ui.scenes_list.append(&row);
+        scene_ids.push(scene.id.clone());
+        if scene.id == selected_scene {
+            ui.scenes_list.select_row(Some(&row));
+        }
+    }
+    *ui.scene_ids.borrow_mut() = scene_ids;
+
+    // Sources list (reverse order: topmost layer first)
+    ui.sources_list.remove_all();
+    let mut source_ids = Vec::new();
+    if let Some(scene) = profile.scene(&editor_scene_id) {
+        for src in scene.sources.iter().rev() {
+            let row = gtk4::ListBoxRow::new();
+            let label = gtk4::Label::new(Some(&src.name));
+            label.set_xalign(0.0);
+            label.set_margin_top(6);
+            label.set_margin_bottom(6);
+            label.set_margin_start(8);
+            label.set_margin_end(8);
+            row.set_child(Some(&label));
+            ui.sources_list.append(&row);
+            source_ids.push(src.id.clone());
+            let selected = selected_source_now
+                .as_ref()
+                .map(|s| s == &src.id)
+                .unwrap_or(false);
+            if selected {
+                ui.sources_list.select_row(Some(&row));
+            }
+        }
+    }
+    *ui.source_ids.borrow_mut() = source_ids;
+    ui.syncing_lists.set(false);
+
+    // Update title of preview/program panes
+    let preview_name = profile
+        .scene(&preview_id)
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    let program_name = profile
+        .scene(&program_id)
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    if profile.studio_mode {
+        ui.preview_title
+            .set_text(&format!("Preview — {preview_name}"));
+    } else {
+        ui.preview_title
+            .set_text(&format!("Canvas — {preview_name}"));
+    }
+    ui.program_title
+        .set_text(&format!("Program — {program_name}"));
+}
+
+fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
+    clear_box(&ui.mixer_box);
+    let (channels, master_volume, master_muted) = {
+        let app = app_rc.borrow();
+        (
+            app.profile.audio_channels.clone(),
+            app.profile.master_volume,
+            app.profile.master_muted,
+        )
+    };
+    let mut vus: HashMap<String, Rc<Cell<f32>>> = HashMap::new();
+
+    for ch in &channels {
+        let id = ch.id.clone();
+        let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        strip.set_size_request(150, -1);
+        let name = gtk4::Label::new(Some(&ch.name));
+        name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        name.add_css_class("heading");
+        strip.append(&name);
+
+        let level = Rc::new(Cell::new(0.0f32));
+        vus.insert(id.clone(), level.clone());
+        let vu = build_vu_meter(level.clone());
+        strip.append(&vu);
+
+        let volume = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.0, 0.01);
+        volume.set_draw_value(false);
+        volume.set_value(ch.volume as f64);
+        volume.set_hexpand(true);
+        strip.append(&volume);
+
+        let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let mute = gtk4::ToggleButton::with_label("Mute");
+        mute.set_active(ch.muted);
+        mute.set_tooltip_text(Some("Mute channel"));
+        let monitor = gtk4::ToggleButton::with_label("Mon");
+        monitor.set_active(ch.monitor);
+        monitor.set_tooltip_text(Some("Monitor this channel"));
+        let filters = gtk4::Button::with_label("Filters");
+        let remove = gtk4::Button::from_icon_name("user-trash-symbolic");
+        remove.set_tooltip_text(Some("Remove channel"));
+        btn_row.append(&mute);
+        btn_row.append(&monitor);
+        btn_row.append(&filters);
+        btn_row.append(&remove);
+        strip.append(&btn_row);
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            remove.connect_clicked(move |_| {
+                app_rc.borrow_mut().remove_audio_channel(&id);
+            });
+        }
+
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            volume.connect_value_changed(move |s| {
+                let v = s.value() as f32;
+                {
+                    let mut app = app_rc.borrow_mut();
+                    if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == id) {
+                        ch.volume = v;
+                    }
+                    app.apply_live();
+                }
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            mute.connect_toggled(move |b| {
+                let mut app = app_rc.borrow_mut();
+                if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == id) {
+                    ch.muted = b.is_active();
+                }
+                app.apply_live();
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            monitor.connect_toggled(move |b| {
+                let mut app = app_rc.borrow_mut();
+                if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == id) {
+                    ch.monitor = b.is_active();
+                }
+                app.apply_live();
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            filters.connect_clicked(move |_| {
+                open_filters_dialog(&app_rc, &id);
+            });
+        }
+        ui.mixer_box.append(&strip);
+    }
+
+    // Master strip
+    let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    strip.set_size_request(150, -1);
+    let name = gtk4::Label::new(Some("Master"));
+    name.add_css_class("heading");
+    strip.append(&name);
+    let level = Rc::new(Cell::new(0.0f32));
+    vus.insert("__master__".to_string(), level.clone());
+    let vu = build_vu_meter(level.clone());
+    strip.append(&vu);
+    let volume = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.0, 0.01);
+    volume.set_draw_value(false);
+    volume.set_value(master_volume as f64);
+    strip.append(&volume);
+    let mute = gtk4::ToggleButton::with_label("Mute");
+    mute.set_active(master_muted);
+    strip.append(&mute);
+    {
+        let app_rc = app_rc.clone();
+        volume.connect_value_changed(move |s| {
+            let v = s.value() as f32;
+            {
+                let mut app = app_rc.borrow_mut();
+                app.profile.master_volume = v;
+                app.apply_live();
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        mute.connect_toggled(move |b| {
+            let mut app = app_rc.borrow_mut();
+            app.profile.master_muted = b.is_active();
+            app.apply_live();
+        });
+    }
+    ui.mixer_box.append(&strip);
+    *ui.mixer_vus.borrow_mut() = vus;
+}
+
+fn build_vu_meter(level: Rc<Cell<f32>>) -> gtk4::DrawingArea {
+    let area = gtk4::DrawingArea::new();
+    area.set_content_height(14);
+    area.set_hexpand(true);
+    area.set_draw_func(move |_, cr, w, h| {
+        let w = w as f64;
+        let h = h as f64;
+        cr.set_source_rgb(0.14, 0.16, 0.20);
+        cr.rectangle(0.0, 0.0, w, h);
+        let _ = cr.fill();
+        let lv = level.get().clamp(0.0, 1.0) as f64;
+        let lv = (lv * 1.6).min(1.0);
+        cr.set_source_rgb(0.20, 0.78, 0.42);
+        cr.rectangle(0.0, 0.0, w * lv, h);
+        let _ = cr.fill();
+        if lv > 0.75 {
+            cr.set_source_rgb(0.95, 0.75, 0.20);
+            cr.rectangle(w * 0.75, 0.0, w * (lv - 0.75), h);
+            let _ = cr.fill();
+        }
+        if lv > 0.93 {
+            cr.set_source_rgb(0.95, 0.30, 0.30);
+            cr.rectangle(w * 0.93, 0.0, w * (lv - 0.93), h);
+            let _ = cr.fill();
+        }
+    });
+    area
+}
+
+fn helper_grid() -> gtk4::Grid {
+    let grid = gtk4::Grid::new();
+    grid.set_row_spacing(6);
+    grid.set_column_spacing(8);
+    grid
+}
+
+fn attach_row(grid: &gtk4::Grid, row: i32, label: &str, widget: &impl IsA<gtk4::Widget>) {
+    let lbl = gtk4::Label::new(Some(label));
+    lbl.set_xalign(0.0);
+    lbl.add_css_class("dim-label");
+    grid.attach(&lbl, 0, row, 1, 1);
+    widget.set_hexpand(true);
+    grid.attach(widget, 1, row, 1, 1);
+}
+
+fn spin_new(min: f64, max: f64, step: f64, digits: u32) -> gtk4::SpinButton {
+    let s = gtk4::SpinButton::with_range(min, max, step);
+    s.set_digits(digits);
+    s.set_numeric(true);
+    s
+}
+
+fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
+    clear_box(&ui.inspector_box);
+    *ui.inspector_status.borrow_mut() = None;
+    let (source, canvas_w, canvas_h, cameras) = {
+        let app = app_rc.borrow();
+        let src = app
+            .selected_source_id
+            .as_ref()
+            .and_then(|id| app.profile.source(id))
+            .cloned();
+        let cameras = if matches!(
+            src.as_ref().map(|s| &s.kind),
+            Some(SourceKind::Camera { .. })
+        ) {
+            app.list_cameras()
+        } else {
+            Vec::new()
+        };
+        (
+            src,
+            app.profile.canvas.width,
+            app.profile.canvas.height,
+            cameras,
+        )
+    };
+    let Some(src) = source else {
+        let hint = gtk4::Label::new(Some("Select a source to edit its properties."));
+        hint.set_wrap(true);
+        hint.add_css_class("dim-label");
+        hint.set_margin_top(12);
+        ui.inspector_box.append(&hint);
+        return;
+    };
+    let id = src.id.clone();
+    let title = gtk4::Label::new(Some(&src.name));
+    title.add_css_class("heading");
+    title.set_xalign(0.0);
+    ui.inspector_box.append(&title);
+
+    let name_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let name_entry = gtk4::Entry::new();
+    name_entry.set_text(&src.name);
+    name_entry.set_hexpand(true);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        name_entry.connect_changed(move |e| {
+            let name = e.text().to_string();
+            {
+                let mut app = app_rc.borrow_mut();
+                for scene in &mut app.profile.scenes {
+                    for s in &mut scene.sources {
+                        if s.id == id {
+                            s.name = name.clone();
+                        }
+                    }
+                }
+                app.apply_live();
+            }
+        });
+    }
+    name_row.append(&name_entry);
+    ui.inspector_box.append(&name_row);
+
+    let vis_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let vis_label = gtk4::Label::new(Some("Visible"));
+    vis_label.set_xalign(0.0);
+    vis_label.set_hexpand(true);
+    let vis_switch = gtk4::Switch::new();
+    vis_switch.set_active(src.visible);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        vis_switch.connect_state_set(move |_, active| {
+            let mut app = app_rc.borrow_mut();
+            for scene in &mut app.profile.scenes {
+                for s in &mut scene.sources {
+                    if s.id == id {
+                        s.visible = active;
+                    }
+                }
+            }
+            app.apply_live();
+            glib::Propagation::Proceed
+        });
+    }
+    vis_row.append(&vis_label);
+    vis_row.append(&vis_switch);
+    ui.inspector_box.append(&vis_row);
+
+    // Opacity
+    let op_label = gtk4::Label::new(Some("Opacity"));
+    op_label.set_xalign(0.0);
+    op_label.add_css_class("dim-label");
+    ui.inspector_box.append(&op_label);
+    let op_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.0, 0.01);
+    op_scale.set_draw_value(false);
+    op_scale.set_value(src.opacity as f64);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        op_scale.connect_value_changed(move |s| {
+            let v = s.value() as f32;
+            let mut app = app_rc.borrow_mut();
+            for scene in &mut app.profile.scenes {
+                for src in &mut scene.sources {
+                    if src.id == id {
+                        src.opacity = v;
+                    }
+                }
+            }
+            app.apply_live();
+        });
+    }
+    ui.inspector_box.append(&op_scale);
+
+    // Geometry grid
+    let geo_title = gtk4::Label::new(Some("Transform"));
+    geo_title.set_xalign(0.0);
+    geo_title.add_css_class("dim-label");
+    ui.inspector_box.append(&geo_title);
+    let grid = helper_grid();
+    let x_spin = spin_new(-10000.0, 20000.0, 1.0, 0);
+    let y_spin = spin_new(-10000.0, 20000.0, 1.0, 0);
+    let w_spin = spin_new(1.0, 20000.0, 1.0, 0);
+    let h_spin = spin_new(1.0, 20000.0, 1.0, 0);
+    x_spin.set_value(src.x as f64);
+    y_spin.set_value(src.y as f64);
+    w_spin.set_value(src.w as f64);
+    h_spin.set_value(src.h as f64);
+    for (row, label, spin, field) in [
+        (0, "X", &x_spin, 0),
+        (1, "Y", &y_spin, 1),
+        (2, "Width", &w_spin, 2),
+        (3, "Height", &h_spin, 3),
+    ] {
+        attach_row(&grid, row, label, spin);
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        spin.connect_value_changed(move |s| {
+            let v = s.value() as f32;
+            let mut app = app_rc.borrow_mut();
+            for scene in &mut app.profile.scenes {
+                for src in &mut scene.sources {
+                    if src.id == id {
+                        match field {
+                            0 => src.x = v,
+                            1 => src.y = v,
+                            2 => src.w = v.max(1.0),
+                            _ => src.h = v.max(1.0),
+                        }
+                    }
+                }
+            }
+            app.apply_live();
+        });
+    }
+    ui.inspector_box.append(&grid);
+
+    // Crop grid
+    let crop_title = gtk4::Label::new(Some("Crop (px)"));
+    crop_title.set_xalign(0.0);
+    crop_title.add_css_class("dim-label");
+    ui.inspector_box.append(&crop_title);
+    let crop_grid = helper_grid();
+    let cl = spin_new(0.0, 10000.0, 1.0, 0);
+    let ct = spin_new(0.0, 10000.0, 1.0, 0);
+    let cr = spin_new(0.0, 10000.0, 1.0, 0);
+    let cb = spin_new(0.0, 10000.0, 1.0, 0);
+    cl.set_value(src.crop_left as f64);
+    ct.set_value(src.crop_top as f64);
+    cr.set_value(src.crop_right as f64);
+    cb.set_value(src.crop_bottom as f64);
+    for (row, label, spin, field) in [
+        (0, "Left", &cl, 0),
+        (1, "Top", &ct, 1),
+        (2, "Right", &cr, 2),
+        (3, "Bottom", &cb, 3),
+    ] {
+        attach_row(&crop_grid, row, label, spin);
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        spin.connect_value_changed(move |s| {
+            let v = s.value() as f32;
+            let mut app = app_rc.borrow_mut();
+            for scene in &mut app.profile.scenes {
+                for src in &mut scene.sources {
+                    if src.id == id {
+                        match field {
+                            0 => src.crop_left = v,
+                            1 => src.crop_top = v,
+                            2 => src.crop_right = v,
+                            _ => src.crop_bottom = v,
+                        }
+                    }
+                }
+            }
+            app.apply_live();
+        });
+    }
+    ui.inspector_box.append(&crop_grid);
+
+    let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    ui.inspector_box.append(&sep);
+
+    // Kind-specific properties
+    match &src.kind {
+        SourceKind::SolidColor { color } => {
+            let grid = helper_grid();
+            let entry = gtk4::Entry::new();
+            entry.set_text(color);
+            entry.set_placeholder_text(Some("#RRGGBB"));
+            attach_row(&grid, 0, "Color", &entry);
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                entry.connect_changed(move |e| {
+                    let c = e.text().to_string();
+                    let mut app = app_rc.borrow_mut();
+                    for scene in &mut app.profile.scenes {
+                        for src in &mut scene.sources {
+                            if src.id == id {
+                                if let SourceKind::SolidColor { color } = &mut src.kind {
+                                    *color = c.clone();
+                                }
+                            }
+                        }
+                    }
+                    app.apply_live();
+                });
+            }
+            ui.inspector_box.append(&grid);
+        }
+        SourceKind::Text {
+            text,
+            font_family,
+            font_size,
+            color,
+            max_width,
+        } => {
+            let grid = helper_grid();
+            let text_entry = gtk4::Entry::new();
+            text_entry.set_text(text);
+            attach_row(&grid, 0, "Text", &text_entry);
+            let fam_entry = gtk4::Entry::new();
+            fam_entry.set_text(font_family);
+            attach_row(&grid, 1, "Font", &fam_entry);
+            let size_spin = spin_new(4.0, 400.0, 1.0, 0);
+            size_spin.set_value(*font_size as f64);
+            attach_row(&grid, 2, "Size", &size_spin);
+            let color_entry = gtk4::Entry::new();
+            color_entry.set_text(color);
+            attach_row(&grid, 3, "Color", &color_entry);
+            let wrap_spin = spin_new(0.0, 8000.0, 10.0, 0);
+            wrap_spin.set_value(*max_width as f64);
+            attach_row(&grid, 4, "Wrap width", &wrap_spin);
+            for (kind_field, widget) in [
+                (0, text_entry.clone().upcast::<gtk4::Widget>()),
+                (1, fam_entry.clone().upcast::<gtk4::Widget>()),
+                (3, color_entry.clone().upcast::<gtk4::Widget>()),
+            ] {
+                let _ = widget;
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                match kind_field {
+                    0 => {
+                        text_entry.connect_changed(move |e| {
+                            let v = e.text().to_string();
+                            let mut app = app_rc.borrow_mut();
+                            for scene in &mut app.profile.scenes {
+                                for src in &mut scene.sources {
+                                    if src.id == id {
+                                        if let SourceKind::Text { text, .. } = &mut src.kind {
+                                            *text = v.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            app.apply_live();
+                        });
+                    }
+                    1 => {
+                        fam_entry.connect_changed(move |e| {
+                            let v = e.text().to_string();
+                            let mut app = app_rc.borrow_mut();
+                            for scene in &mut app.profile.scenes {
+                                for src in &mut scene.sources {
+                                    if src.id == id {
+                                        if let SourceKind::Text { font_family, .. } = &mut src.kind
+                                        {
+                                            *font_family = v.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            app.apply_live();
+                        });
+                    }
+                    _ => {
+                        color_entry.connect_changed(move |e| {
+                            let v = e.text().to_string();
+                            let mut app = app_rc.borrow_mut();
+                            for scene in &mut app.profile.scenes {
+                                for src in &mut scene.sources {
+                                    if src.id == id {
+                                        if let SourceKind::Text { color, .. } = &mut src.kind {
+                                            *color = v.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            app.apply_live();
+                        });
+                    }
+                }
+            }
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                size_spin.connect_value_changed(move |s| {
+                    let v = s.value() as f32;
+                    let mut app = app_rc.borrow_mut();
+                    for scene in &mut app.profile.scenes {
+                        for src in &mut scene.sources {
+                            if src.id == id {
+                                if let SourceKind::Text { font_size, .. } = &mut src.kind {
+                                    *font_size = v;
+                                }
+                            }
+                        }
+                    }
+                    app.apply_live();
+                });
+            }
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                wrap_spin.connect_value_changed(move |s| {
+                    let v = s.value() as f32;
+                    let mut app = app_rc.borrow_mut();
+                    for scene in &mut app.profile.scenes {
+                        for src in &mut scene.sources {
+                            if src.id == id {
+                                if let SourceKind::Text { max_width, .. } = &mut src.kind {
+                                    *max_width = v;
+                                }
+                            }
+                        }
+                    }
+                    app.apply_live();
+                });
+            }
+            ui.inspector_box.append(&grid);
+        }
+        SourceKind::Image { path } => {
+            let path_label = gtk4::Label::new(Some(if path.is_empty() {
+                "No image selected"
+            } else {
+                path
+            }));
+            path_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            path_label.set_xalign(0.0);
+            ui.inspector_box.append(&path_label);
+            let btn = gtk4::Button::with_label("Choose image…");
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                btn.connect_clicked(move |_| {
+                    let app_rc2 = app_rc.clone();
+                    let id2 = id.clone();
+                    choose_file(&app_rc, "Choose image", move |path| {
+                        let path_str = path.to_string_lossy().to_string();
+                        let dims = crate::engine::render_util::load_image(&path_str)
+                            .map(|i| (i.width, i.height));
+                        let mut app = app_rc2.borrow_mut();
+                        let cw = app.profile.canvas.width as f32;
+                        let ch = app.profile.canvas.height as f32;
+                        for scene in &mut app.profile.scenes {
+                            for src in &mut scene.sources {
+                                if src.id == id2 {
+                                    if let SourceKind::Image { path } = &mut src.kind {
+                                        *path = path_str.clone();
+                                    }
+                                    if let Some((iw, ih)) = dims {
+                                        let scale = (cw * 0.8 / iw as f32)
+                                            .min(ch * 0.8 / ih as f32)
+                                            .min(1.0);
+                                        src.w = (iw as f32 * scale).max(16.0);
+                                        src.h = (ih as f32 * scale).max(16.0);
+                                        src.x = ((cw - src.w) / 2.0).max(0.0);
+                                        src.y = ((ch - src.h) / 2.0).max(0.0);
+                                    }
+                                }
+                            }
+                        }
+                        app.commit_profile();
+                    });
+                });
+            }
+            ui.inspector_box.append(&btn);
+        }
+        SourceKind::Media {
+            path,
+            loop_playback,
+        } => {
+            let path_label = gtk4::Label::new(Some(if path.is_empty() {
+                "No video selected"
+            } else {
+                path
+            }));
+            path_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            path_label.set_xalign(0.0);
+            ui.inspector_box.append(&path_label);
+            let choose_btn = gtk4::Button::with_label("Choose video…");
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                choose_btn.connect_clicked(move |_| {
+                    let app_rc2 = app_rc.clone();
+                    let id2 = id.clone();
+                    choose_file(&app_rc, "Choose video", move |path| {
+                        let path_str = path.to_string_lossy().to_string();
+                        let dims = App::probe_media(&path_str);
+                        let mut app = app_rc2.borrow_mut();
+                        let cw = app.profile.canvas.width as f32;
+                        let ch = app.profile.canvas.height as f32;
+                        for scene in &mut app.profile.scenes {
+                            for src in &mut scene.sources {
+                                if src.id == id2 {
+                                    if let SourceKind::Media { path, .. } = &mut src.kind {
+                                        *path = path_str.clone();
+                                    }
+                                    if let Some((iw, ih)) = dims {
+                                        let scale = (cw * 0.8 / iw as f32)
+                                            .min(ch * 0.8 / ih as f32)
+                                            .min(1.0);
+                                        src.w = (iw as f32 * scale).max(16.0);
+                                        src.h = (ih as f32 * scale).max(16.0);
+                                        src.x = ((cw - src.w) / 2.0).max(0.0);
+                                        src.y = ((ch - src.h) / 2.0).max(0.0);
+                                    }
+                                }
+                            }
+                        }
+                        app.commit_profile();
+                    });
+                });
+            }
+            ui.inspector_box.append(&choose_btn);
+            let loop_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let loop_lbl = gtk4::Label::new(Some("Loop"));
+            loop_lbl.set_xalign(0.0);
+            loop_lbl.set_hexpand(true);
+            let loop_switch = gtk4::Switch::new();
+            loop_switch.set_active(*loop_playback);
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                loop_switch.connect_state_set(move |_, active| {
+                    let mut app = app_rc.borrow_mut();
+                    for scene in &mut app.profile.scenes {
+                        for src in &mut scene.sources {
+                            if src.id == id {
+                                if let SourceKind::Media { loop_playback, .. } = &mut src.kind {
+                                    *loop_playback = active;
+                                }
+                            }
+                        }
+                    }
+                    app.commit_profile();
+                    glib::Propagation::Proceed
+                });
+            }
+            loop_row.append(&loop_lbl);
+            loop_row.append(&loop_switch);
+            ui.inspector_box.append(&loop_row);
+            let ctrl_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let pause_btn = gtk4::Button::with_label("Pause / Play");
+            let restart_btn = gtk4::Button::with_label("Restart");
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                pause_btn.connect_clicked(move |_| {
+                    let playing = app_rc
+                        .borrow()
+                        .engine
+                        .media_is_playing(&id)
+                        .unwrap_or(false);
+                    let mut app = app_rc.borrow_mut();
+                    if playing {
+                        app.engine.media_pause(&id);
+                    } else {
+                        app.engine.media_resume(&id);
+                    }
+                });
+            }
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                restart_btn.connect_clicked(move |_| {
+                    app_rc.borrow_mut().engine.media_restart(&id);
+                });
+            }
+            ctrl_row.append(&pause_btn);
+            ctrl_row.append(&restart_btn);
+            ui.inspector_box.append(&ctrl_row);
+        }
+        SourceKind::Browser {
+            url,
+            css,
+            js,
+            transparent,
+            muted,
+            base_width,
+            base_height,
+        } => {
+            let grid = helper_grid();
+            let url_entry = gtk4::Entry::new();
+            url_entry.set_text(url);
+            url_entry.set_placeholder_text(Some("https://example.com"));
+            attach_row(&grid, 0, "URL", &url_entry);
+            let bw = spin_new(16.0, 7680.0, 16.0, 0);
+            bw.set_value(*base_width as f64);
+            attach_row(&grid, 1, "Page width", &bw);
+            let bh = spin_new(16.0, 4320.0, 16.0, 0);
+            bh.set_value(*base_height as f64);
+            attach_row(&grid, 2, "Page height", &bh);
+            let css_label = gtk4::Label::new(Some("Custom CSS"));
+            css_label.set_xalign(0.0);
+            css_label.add_css_class("dim-label");
+            let css_view = gtk4::TextView::new();
+            css_view.buffer().set_text(css);
+            let css_scroll = gtk4::ScrolledWindow::new();
+            css_scroll.set_min_content_height(64);
+            css_scroll.set_child(Some(&css_view));
+            let js_label = gtk4::Label::new(Some("Custom JavaScript"));
+            js_label.set_xalign(0.0);
+            js_label.add_css_class("dim-label");
+            let js_view = gtk4::TextView::new();
+            js_view.buffer().set_text(js);
+            let js_scroll = gtk4::ScrolledWindow::new();
+            js_scroll.set_min_content_height(64);
+            js_scroll.set_child(Some(&js_view));
+            let trans_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let trans_lbl = gtk4::Label::new(Some("Transparent background"));
+            trans_lbl.set_xalign(0.0);
+            trans_lbl.set_hexpand(true);
+            let trans_switch = gtk4::Switch::new();
+            trans_switch.set_active(*transparent);
+            trans_row.append(&trans_lbl);
+            trans_row.append(&trans_switch);
+            let mute_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let mute_lbl = gtk4::Label::new(Some("Mute audio"));
+            mute_lbl.set_xalign(0.0);
+            mute_lbl.set_hexpand(true);
+            let mute_switch = gtk4::Switch::new();
+            mute_switch.set_active(*muted);
+            mute_row.append(&mute_lbl);
+            mute_row.append(&mute_switch);
+            let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let apply_btn = gtk4::Button::with_label("Apply");
+            apply_btn.add_css_class("suggested-action");
+            let reload_btn = gtk4::Button::with_label("Reload");
+            btn_row.append(&apply_btn);
+            btn_row.append(&reload_btn);
+
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                apply_btn.connect_clicked(move |_| {
+                    let url = url_entry.text().to_string();
+                    let css = css_view
+                        .buffer()
+                        .text(
+                            &css_view.buffer().start_iter(),
+                            &css_view.buffer().end_iter(),
+                            false,
+                        )
+                        .to_string();
+                    let js = js_view
+                        .buffer()
+                        .text(
+                            &js_view.buffer().start_iter(),
+                            &js_view.buffer().end_iter(),
+                            false,
+                        )
+                        .to_string();
+                    let bw = bw.value() as u32;
+                    let bh = bh.value() as u32;
+                    let transparent = trans_switch.is_active();
+                    let muted = mute_switch.is_active();
+                    let mut app = app_rc.borrow_mut();
+                    for scene in &mut app.profile.scenes {
+                        for src in &mut scene.sources {
+                            if src.id == id {
+                                src.kind = SourceKind::Browser {
+                                    url: url.clone(),
+                                    css: css.clone(),
+                                    js: js.clone(),
+                                    transparent,
+                                    muted,
+                                    base_width: bw.max(16),
+                                    base_height: bh.max(16),
+                                };
+                            }
+                        }
+                    }
+                    app.profile.ensure_browser_channel();
+                    app.commit_profile();
+                });
+            }
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                reload_btn.connect_clicked(move |_| {
+                    app_rc.borrow_mut().engine.browser_reload(&id);
+                });
+            }
+            ui.inspector_box.append(&grid);
+            ui.inspector_box.append(&css_label);
+            ui.inspector_box.append(&css_scroll);
+            ui.inspector_box.append(&js_label);
+            ui.inspector_box.append(&js_scroll);
+            ui.inspector_box.append(&trans_row);
+            ui.inspector_box.append(&mute_row);
+            ui.inspector_box.append(&btn_row);
+        }
+        SourceKind::Monitor { .. } => {
+            let status = gtk4::Label::new(Some("No monitor selected"));
+            status.set_xalign(0.0);
+            status.set_wrap(true);
+            status.add_css_class("dim-label");
+            *ui.inspector_status.borrow_mut() = Some((id.clone(), status.clone()));
+            let btn = gtk4::Button::with_label("Select monitor…");
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                btn.connect_clicked(move |_| {
+                    let res = {
+                        let mut app = app_rc.borrow_mut();
+                        app.engine.select_portal_source(&id)
+                    };
+                    if let Err(e) = res {
+                        notify_error(&app_rc, &e);
+                    }
+                });
+            }
+            ui.inspector_box.append(&status);
+            ui.inspector_box.append(&btn);
+        }
+        SourceKind::Window { .. } => {
+            let status = gtk4::Label::new(Some("No window selected"));
+            status.set_xalign(0.0);
+            status.set_wrap(true);
+            status.add_css_class("dim-label");
+            *ui.inspector_status.borrow_mut() = Some((id.clone(), status.clone()));
+            let btn = gtk4::Button::with_label("Select window…");
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                btn.connect_clicked(move |_| {
+                    let res = {
+                        let mut app = app_rc.borrow_mut();
+                        app.engine.select_portal_source(&id)
+                    };
+                    if let Err(e) = res {
+                        notify_error(&app_rc, &e);
+                    }
+                });
+            }
+            ui.inspector_box.append(&status);
+            ui.inspector_box.append(&btn);
+        }
+        SourceKind::Camera { node_id, .. } => {
+            let status = gtk4::Label::new(Some("No camera selected"));
+            status.set_xalign(0.0);
+            status.set_wrap(true);
+            status.add_css_class("dim-label");
+            *ui.inspector_status.borrow_mut() = Some((id.clone(), status.clone()));
+            ui.inspector_box.append(&status);
+            if cameras.is_empty() {
+                let lbl = gtk4::Label::new(Some("No cameras found in PipeWire"));
+                lbl.add_css_class("dim-label");
+                lbl.set_xalign(0.0);
+                ui.inspector_box.append(&lbl);
+            } else {
+                let names: Vec<String> = cameras.iter().map(|(_, _, d)| d.clone()).collect();
+                let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                let dropdown = gtk4::DropDown::from_strings(&refs);
+                let current_idx = cameras
+                    .iter()
+                    .position(|(cid, _, _)| cid == node_id)
+                    .unwrap_or(0);
+                dropdown.set_selected(current_idx as u32);
+                {
+                    let app_rc = app_rc.clone();
+                    let id = id.clone();
+                    let cameras = cameras.clone();
+                    dropdown.connect_selected_notify(move |dd| {
+                        let idx = dd.selected() as usize;
+                        let Some((node_id, node_name, _)) = cameras.get(idx).cloned() else {
+                            return;
+                        };
+                        let mut app = app_rc.borrow_mut();
+                        for scene in &mut app.profile.scenes {
+                            for src in &mut scene.sources {
+                                if src.id == id {
+                                    if let SourceKind::Camera {
+                                        node_id: nid,
+                                        node_name: nname,
+                                    } = &mut src.kind
+                                    {
+                                        *nid = node_id;
+                                        *nname = node_name.clone();
+                                    }
+                                }
+                            }
+                        }
+                        app.commit_profile();
+                    });
+                }
+                ui.inspector_box.append(&dropdown);
+            }
+        }
+    }
+    let _ = (canvas_w, canvas_h);
+}
+
+fn notify_error(app_rc: &Rc<RefCell<App>>, msg: &str) {
+    let toast_overlay = {
+        let app = app_rc.borrow();
+        app.ui.as_ref().map(|u| u.toast_overlay.clone())
+    };
+    if let Some(t) = toast_overlay {
+        toast(&t, msg);
+    } else {
+        crate::notify::notify("Camerino error", msg);
+    }
+}
+
+fn open_filters_dialog(app_rc: &Rc<RefCell<App>>, channel_id: &str) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let window = gtk4::Window::builder()
+        .title("Audio Filters")
+        .transient_for(&parent)
+        .modal(true)
+        .default_width(520)
+        .default_height(560)
+        .build();
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+    let add_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let add_gate = gtk4::Button::with_label("+ Noise Gate");
+    let add_rn = gtk4::Button::with_label("+ Noise Suppression");
+    let add_comp = gtk4::Button::with_label("+ Compressor");
+    add_row.append(&add_gate);
+    add_row.append(&add_rn);
+    add_row.append(&add_comp);
+    root.append(&add_row);
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_vexpand(true);
+    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    scroller.set_child(Some(&list_box));
+    root.append(&scroller);
+    let close = gtk4::Button::with_label("Close");
+    close.set_halign(gtk4::Align::End);
+    root.append(&close);
+    window.set_child(Some(&root));
+
+    {
+        let app_rc = app_rc.clone();
+        let list_box = list_box.clone();
+        let channel_id = channel_id.to_string();
+        add_gate.connect_clicked(move |_| {
+            app_rc
+                .borrow_mut()
+                .add_filter_to_channel(&channel_id, FilterConfig::new_noise_gate());
+            rebuild_filter_rows(&app_rc, &list_box, &channel_id);
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let list_box = list_box.clone();
+        let channel_id = channel_id.to_string();
+        add_rn.connect_clicked(move |_| {
+            app_rc
+                .borrow_mut()
+                .add_filter_to_channel(&channel_id, FilterConfig::new_noise_suppression());
+            rebuild_filter_rows(&app_rc, &list_box, &channel_id);
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let list_box = list_box.clone();
+        let channel_id = channel_id.to_string();
+        add_comp.connect_clicked(move |_| {
+            app_rc
+                .borrow_mut()
+                .add_filter_to_channel(&channel_id, FilterConfig::new_compressor());
+            rebuild_filter_rows(&app_rc, &list_box, &channel_id);
+        });
+    }
+    {
+        let window = window.clone();
+        close.connect_clicked(move |_| window.close());
+    }
+    rebuild_filter_rows(app_rc, &list_box, channel_id);
+    window.present();
+}
+
+fn rebuild_filter_rows(app_rc: &Rc<RefCell<App>>, container: &gtk4::Box, channel_id: &str) {
+    clear_box(container);
+    let filters = {
+        let app = app_rc.borrow();
+        app.profile
+            .audio_channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| c.filters.clone())
+            .unwrap_or_default()
+    };
+    if filters.is_empty() {
+        let hint = gtk4::Label::new(Some("No filters yet. Add one above."));
+        hint.add_css_class("dim-label");
+        container.append(&hint);
+        return;
+    }
+    for (idx, filter) in filters.iter().enumerate() {
+        let frame = gtk4::Frame::new(None);
+        let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        vbox.set_margin_top(8);
+        vbox.set_margin_bottom(8);
+        vbox.set_margin_start(8);
+        vbox.set_margin_end(8);
+        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let title = gtk4::Label::new(Some(filter.kind_name()));
+        title.add_css_class("heading");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        let up = gtk4::Button::from_icon_name("go-up-symbolic");
+        let down = gtk4::Button::from_icon_name("go-down-symbolic");
+        let remove = gtk4::Button::from_icon_name("user-trash-symbolic");
+        up.set_sensitive(idx > 0);
+        down.set_sensitive(idx + 1 < filters.len());
+        header.append(&title);
+        header.append(&up);
+        header.append(&down);
+        header.append(&remove);
+        vbox.append(&header);
+
+        let enabled = match filter {
+            FilterConfig::NoiseGate { enabled, .. }
+            | FilterConfig::NoiseSuppression { enabled }
+            | FilterConfig::Compressor { enabled, .. } => *enabled,
+        };
+        let en_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let en_lbl = gtk4::Label::new(Some("Enabled"));
+        en_lbl.set_xalign(0.0);
+        en_lbl.set_hexpand(true);
+        let en_switch = gtk4::Switch::new();
+        en_switch.set_active(enabled);
+        en_row.append(&en_lbl);
+        en_row.append(&en_switch);
+        vbox.append(&en_row);
+        {
+            let app_rc = app_rc.clone();
+            let cid = channel_id.to_string();
+            en_switch.connect_state_set(move |_, active| {
+                let mut app = app_rc.borrow_mut();
+                if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == cid) {
+                    if let Some(f) = ch.filters.get_mut(idx) {
+                        match f {
+                            FilterConfig::NoiseGate { enabled, .. }
+                            | FilterConfig::NoiseSuppression { enabled }
+                            | FilterConfig::Compressor { enabled, .. } => *enabled = active,
+                        }
+                    }
+                }
+                app.apply_live();
+                glib::Propagation::Proceed
+            });
+        }
+
+        match filter {
+            FilterConfig::NoiseGate {
+                threshold_db,
+                attack_ms,
+                release_ms,
+                ..
+            } => {
+                let grid = helper_grid();
+                let p1 = spin_new(-80.0, 0.0, 0.5, 1);
+                p1.set_value(*threshold_db as f64);
+                attach_row(&grid, 0, "Threshold (dB)", &p1);
+                let p2 = spin_new(0.0, 500.0, 1.0, 1);
+                p2.set_value(*attack_ms as f64);
+                attach_row(&grid, 1, "Attack (ms)", &p2);
+                let p3 = spin_new(0.0, 2000.0, 5.0, 1);
+                p3.set_value(*release_ms as f64);
+                attach_row(&grid, 2, "Release (ms)", &p3);
+                for (field, spin) in [(0, p1), (1, p2), (2, p3)] {
+                    let app_rc = app_rc.clone();
+                    let cid = channel_id.to_string();
+                    spin.connect_value_changed(move |s| {
+                        let v = s.value() as f32;
+                        let mut app = app_rc.borrow_mut();
+                        if let Some(ch) =
+                            app.profile.audio_channels.iter_mut().find(|c| c.id == cid)
+                        {
+                            if let Some(FilterConfig::NoiseGate {
+                                threshold_db,
+                                attack_ms,
+                                release_ms,
+                                ..
+                            }) = ch.filters.get_mut(idx)
+                            {
+                                match field {
+                                    0 => *threshold_db = v,
+                                    1 => *attack_ms = v,
+                                    _ => *release_ms = v,
+                                }
+                            }
+                        }
+                        app.apply_live();
+                    });
+                }
+                vbox.append(&grid);
+            }
+            FilterConfig::NoiseSuppression { .. } => {
+                let lbl = gtk4::Label::new(Some("RNNoise speech denoising (48 kHz)"));
+                lbl.set_xalign(0.0);
+                lbl.add_css_class("dim-label");
+                vbox.append(&lbl);
+            }
+            FilterConfig::Compressor {
+                threshold_db,
+                ratio,
+                attack_ms,
+                release_ms,
+                makeup_db,
+                ..
+            } => {
+                let grid = helper_grid();
+                let p1 = spin_new(-80.0, 0.0, 0.5, 1);
+                p1.set_value(*threshold_db as f64);
+                attach_row(&grid, 0, "Threshold (dB)", &p1);
+                let p2 = spin_new(1.0, 20.0, 0.1, 1);
+                p2.set_value(*ratio as f64);
+                attach_row(&grid, 1, "Ratio", &p2);
+                let p3 = spin_new(0.0, 500.0, 1.0, 1);
+                p3.set_value(*attack_ms as f64);
+                attach_row(&grid, 2, "Attack (ms)", &p3);
+                let p4 = spin_new(0.0, 3000.0, 5.0, 1);
+                p4.set_value(*release_ms as f64);
+                attach_row(&grid, 3, "Release (ms)", &p4);
+                let p5 = spin_new(-12.0, 24.0, 0.5, 1);
+                p5.set_value(*makeup_db as f64);
+                attach_row(&grid, 4, "Make-up (dB)", &p5);
+                for (field, spin) in [(0, p1), (1, p2), (2, p3), (3, p4), (4, p5)] {
+                    let app_rc = app_rc.clone();
+                    let cid = channel_id.to_string();
+                    spin.connect_value_changed(move |s| {
+                        let v = s.value() as f32;
+                        let mut app = app_rc.borrow_mut();
+                        if let Some(ch) =
+                            app.profile.audio_channels.iter_mut().find(|c| c.id == cid)
+                        {
+                            if let Some(FilterConfig::Compressor {
+                                threshold_db,
+                                ratio,
+                                attack_ms,
+                                release_ms,
+                                makeup_db,
+                                ..
+                            }) = ch.filters.get_mut(idx)
+                            {
+                                match field {
+                                    0 => *threshold_db = v,
+                                    1 => *ratio = v,
+                                    2 => *attack_ms = v,
+                                    3 => *release_ms = v,
+                                    _ => *makeup_db = v,
+                                }
+                            }
+                        }
+                        app.apply_live();
+                    });
+                }
+                vbox.append(&grid);
+            }
+        }
+
+        {
+            let app_rc = app_rc.clone();
+            let cid = channel_id.to_string();
+            let container = container.clone();
+            up.connect_clicked(move |_| {
+                {
+                    let mut app = app_rc.borrow_mut();
+                    if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == cid) {
+                        if idx > 0 && idx < ch.filters.len() {
+                            ch.filters.swap(idx, idx - 1);
+                        }
+                    }
+                    app.apply_live();
+                }
+                rebuild_filter_rows(&app_rc, &container, &cid);
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let cid = channel_id.to_string();
+            let container = container.clone();
+            down.connect_clicked(move |_| {
+                {
+                    let mut app = app_rc.borrow_mut();
+                    if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == cid) {
+                        if idx + 1 < ch.filters.len() {
+                            ch.filters.swap(idx, idx + 1);
+                        }
+                    }
+                    app.apply_live();
+                }
+                rebuild_filter_rows(&app_rc, &container, &cid);
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let cid = channel_id.to_string();
+            let container = container.clone();
+            remove.connect_clicked(move |_| {
+                {
+                    let mut app = app_rc.borrow_mut();
+                    if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == cid) {
+                        if idx < ch.filters.len() {
+                            ch.filters.remove(idx);
+                        }
+                    }
+                    app.apply_live();
+                }
+                rebuild_filter_rows(&app_rc, &container, &cid);
+            });
+        }
+        frame.set_child(Some(&vbox));
+        container.append(&frame);
+    }
+}
+
+fn open_stinger_dialog(app_rc: &Rc<RefCell<App>>) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let (path, point_ms, audio) = {
+        let app = app_rc.borrow();
+        (
+            app.profile.transitions.stinger_path.clone(),
+            app.profile.transitions.stinger_transition_point_ms,
+            app.profile.transitions.stinger_audio,
+        )
+    };
+    let window = gtk4::Window::builder()
+        .title("Stinger Transition")
+        .transient_for(&parent)
+        .modal(true)
+        .default_width(460)
+        .resizable(false)
+        .build();
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    root.set_margin_top(14);
+    root.set_margin_bottom(14);
+    root.set_margin_start(14);
+    root.set_margin_end(14);
+    let grid = helper_grid();
+    let file_entry = gtk4::Entry::new();
+    file_entry.set_text(&path);
+    file_entry.set_placeholder_text(Some("Video file (any format FFmpeg decodes)"));
+    attach_row(&grid, 0, "File", &file_entry);
+    let choose = gtk4::Button::with_label("Choose…");
+    {
+        let app_rc = app_rc.clone();
+        let file_entry = file_entry.clone();
+        choose.connect_clicked(move |_| {
+            let app_rc2 = app_rc.clone();
+            let file_entry2 = file_entry.clone();
+            choose_file(&app_rc, "Choose stinger video", move |p| {
+                file_entry2.set_text(&p.to_string_lossy());
+                let mut app = app_rc2.borrow_mut();
+                app.profile.transitions.stinger_path = p.to_string_lossy().to_string();
+                app.apply_live();
+            });
+        });
+    }
+    grid.attach(&choose, 2, 0, 1, 1);
+    let point_spin = spin_new(0.0, 60000.0, 10.0, 0);
+    point_spin.set_value(point_ms as f64);
+    attach_row(&grid, 1, "Transition point (ms)", &point_spin);
+    let audio_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let audio_lbl = gtk4::Label::new(Some("Play stinger audio"));
+    audio_lbl.set_xalign(0.0);
+    audio_lbl.set_hexpand(true);
+    let audio_switch = gtk4::Switch::new();
+    audio_switch.set_active(audio);
+    audio_row.append(&audio_lbl);
+    audio_row.append(&audio_switch);
+    {
+        let app_rc = app_rc.clone();
+        file_entry.connect_changed(move |e| {
+            let mut app = app_rc.borrow_mut();
+            app.profile.transitions.stinger_path = e.text().to_string();
+            app.apply_live();
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        point_spin.connect_value_changed(move |s| {
+            let mut app = app_rc.borrow_mut();
+            app.profile.transitions.stinger_transition_point_ms = s.value() as u32;
+            app.apply_live();
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        audio_switch.connect_state_set(move |_, active| {
+            let mut app = app_rc.borrow_mut();
+            app.profile.transitions.stinger_audio = active;
+            app.apply_live();
+            glib::Propagation::Proceed
+        });
+    }
+    let close = gtk4::Button::with_label("Close");
+    close.set_halign(gtk4::Align::End);
+    {
+        let window = window.clone();
+        close.connect_clicked(move |_| window.close());
+    }
+    root.append(&grid);
+    root.append(&audio_row);
+    root.append(&close);
+    window.set_child(Some(&root));
+    window.present();
+}
+
+fn open_preferences(app_rc: &Rc<RefCell<App>>) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let app = app_rc.borrow();
+    let profile = app.profile.clone();
+    let global = app.global.clone();
+    let profile_name = app.profile_name.clone();
+    let profiles = config::list_profiles();
+    drop(app);
+
+    let window = gtk4::Window::builder()
+        .title("Camerino Preferences")
+        .transient_for(&parent)
+        .modal(true)
+        .default_width(620)
+        .default_height(760)
+        .build();
+    let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_vexpand(true);
+    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+
+    // Profiles section
+    let prof_title = gtk4::Label::new(Some("Profiles"));
+    prof_title.add_css_class("heading");
+    prof_title.set_xalign(0.0);
+    content.append(&prof_title);
+    let prof_grid = helper_grid();
+    let prof_refs: Vec<&str> = profiles.iter().map(|s| s.as_str()).collect();
+    let prof_dropdown = gtk4::DropDown::from_strings(&prof_refs);
+    if let Some(idx) = profiles.iter().position(|p| p == &profile_name) {
+        prof_dropdown.set_selected(idx as u32);
+    }
+    attach_row(&prof_grid, 0, "Active profile", &prof_dropdown);
+    let prof_buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let switch_btn = gtk4::Button::with_label("Switch");
+    let new_btn = gtk4::Button::with_label("New…");
+    let dup_btn = gtk4::Button::with_label("Duplicate…");
+    let rename_btn = gtk4::Button::with_label("Rename…");
+    let delete_btn = gtk4::Button::with_label("Delete");
+    prof_buttons.append(&switch_btn);
+    prof_buttons.append(&new_btn);
+    prof_buttons.append(&dup_btn);
+    prof_buttons.append(&rename_btn);
+    prof_buttons.append(&delete_btn);
+    prof_grid.attach(&prof_buttons, 0, 1, 2, 1);
+    content.append(&prof_grid);
+
+    // Canvas
+    let canvas_title = gtk4::Label::new(Some("Canvas"));
+    canvas_title.add_css_class("heading");
+    canvas_title.set_xalign(0.0);
+    content.append(&canvas_title);
+    let canvas_grid = helper_grid();
+    let cw = spin_new(160.0, 7680.0, 16.0, 0);
+    cw.set_value(profile.canvas.width as f64);
+    attach_row(&canvas_grid, 0, "Width", &cw);
+    let ch = spin_new(90.0, 4320.0, 16.0, 0);
+    ch.set_value(profile.canvas.height as f64);
+    attach_row(&canvas_grid, 1, "Height", &ch);
+    let cfps = spin_new(1.0, 240.0, 1.0, 0);
+    cfps.set_value(profile.canvas.fps as f64);
+    attach_row(&canvas_grid, 2, "FPS", &cfps);
+    content.append(&canvas_grid);
+
+    // Recording
+    let rec_title = gtk4::Label::new(Some("Recording"));
+    rec_title.add_css_class("heading");
+    rec_title.set_xalign(0.0);
+    content.append(&rec_title);
+    let rec_grid = helper_grid();
+    let dir_entry = gtk4::Entry::new();
+    dir_entry.set_text(&profile.recording.directory);
+    dir_entry.set_placeholder_text(Some("~/Videos/camerino"));
+    attach_row(&rec_grid, 0, "Directory", &dir_entry);
+    let pattern_entry = gtk4::Entry::new();
+    pattern_entry.set_text(&profile.recording.filename_pattern);
+    attach_row(&rec_grid, 1, "Filename pattern", &pattern_entry);
+    let codec_names = ["H.264 NVENC", "HEVC NVENC", "H.264 x264 (CPU)"];
+    let codec_ids = ["h264_nvenc", "hevc_nvenc", "libx264"];
+    let rec_codec = gtk4::DropDown::from_strings(&codec_names);
+    let rec_codec_idx = codec_ids
+        .iter()
+        .position(|c| *c == profile.recording.codec)
+        .unwrap_or(0);
+    rec_codec.set_selected(rec_codec_idx as u32);
+    attach_row(&rec_grid, 2, "Video codec", &rec_codec);
+    let rec_cq = spin_new(0.0, 51.0, 1.0, 0);
+    rec_cq.set_value(profile.recording.cq as f64);
+    attach_row(&rec_grid, 3, "Quality (CQ/CRF)", &rec_cq);
+    let rec_fps = spin_new(1.0, 120.0, 1.0, 0);
+    rec_fps.set_value(profile.recording.fps as f64);
+    attach_row(&rec_grid, 4, "FPS", &rec_fps);
+    let rec_w = spin_new(0.0, 7680.0, 16.0, 0);
+    rec_w.set_value(profile.recording.width as f64);
+    attach_row(&rec_grid, 5, "Width (0 = canvas)", &rec_w);
+    let rec_h = spin_new(0.0, 4320.0, 16.0, 0);
+    rec_h.set_value(profile.recording.height as f64);
+    attach_row(&rec_grid, 6, "Height (0 = canvas)", &rec_h);
+    let rec_ab = spin_new(32.0, 512.0, 8.0, 0);
+    rec_ab.set_value(profile.recording.audio_bitrate_kbps as f64);
+    attach_row(&rec_grid, 7, "Audio bitrate (kbps)", &rec_ab);
+    let rec_tracks_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let rec_tracks_lbl = gtk4::Label::new(Some("Separate audio tracks"));
+    rec_tracks_lbl.set_xalign(0.0);
+    rec_tracks_lbl.set_hexpand(true);
+    let rec_tracks = gtk4::Switch::new();
+    rec_tracks.set_active(profile.recording.separate_audio_tracks);
+    rec_tracks_row.append(&rec_tracks_lbl);
+    rec_tracks_row.append(&rec_tracks);
+    rec_grid.attach(&rec_tracks_row, 0, 8, 2, 1);
+    content.append(&rec_grid);
+
+    // Streaming
+    let stream_title = gtk4::Label::new(Some("Streaming (RTMP/RTMPS)"));
+    stream_title.add_css_class("heading");
+    stream_title.set_xalign(0.0);
+    content.append(&stream_title);
+    let st_grid = helper_grid();
+    let url_entry = gtk4::Entry::new();
+    url_entry.set_text(&profile.stream.url);
+    url_entry.set_placeholder_text(Some("rtmp://server/app"));
+    attach_row(&st_grid, 0, "Server URL", &url_entry);
+    let key_entry = gtk4::Entry::new();
+    key_entry.set_text(&profile.stream.key);
+    key_entry.set_visibility(false);
+    attach_row(&st_grid, 1, "Stream key", &key_entry);
+    let st_codec = gtk4::DropDown::from_strings(&codec_names);
+    let st_codec_idx = codec_ids
+        .iter()
+        .position(|c| *c == profile.stream.codec)
+        .unwrap_or(0);
+    st_codec.set_selected(st_codec_idx as u32);
+    attach_row(&st_grid, 2, "Video codec", &st_codec);
+    let st_w = spin_new(160.0, 7680.0, 16.0, 0);
+    st_w.set_value(profile.stream.width as f64);
+    attach_row(&st_grid, 3, "Width", &st_w);
+    let st_h = spin_new(90.0, 4320.0, 16.0, 0);
+    st_h.set_value(profile.stream.height as f64);
+    attach_row(&st_grid, 4, "Height", &st_h);
+    let st_fps = spin_new(1.0, 120.0, 1.0, 0);
+    st_fps.set_value(profile.stream.fps as f64);
+    attach_row(&st_grid, 5, "FPS", &st_fps);
+    let st_br = spin_new(500.0, 60000.0, 100.0, 0);
+    st_br.set_value(profile.stream.bitrate_kbps as f64);
+    attach_row(&st_grid, 6, "Bitrate (kbps)", &st_br);
+    let st_kf = spin_new(1.0, 10.0, 1.0, 0);
+    st_kf.set_value(profile.stream.keyframe_seconds as f64);
+    attach_row(&st_grid, 7, "Keyframe interval (s)", &st_kf);
+    let st_ab = spin_new(32.0, 512.0, 8.0, 0);
+    st_ab.set_value(profile.stream.audio_bitrate_kbps as f64);
+    attach_row(&st_grid, 8, "Audio bitrate (kbps)", &st_ab);
+    content.append(&st_grid);
+
+    // Global behavior
+    let glob_title = gtk4::Label::new(Some("Window & Tray"));
+    glob_title.add_css_class("heading");
+    glob_title.set_xalign(0.0);
+    content.append(&glob_title);
+    let glob_grid = helper_grid();
+    let close_dd =
+        gtk4::DropDown::from_strings(&["Keep running in background", "Quit application"]);
+    close_dd.set_selected(if global.on_window_close == WindowClose::Background {
+        0
+    } else {
+        1
+    });
+    attach_row(&glob_grid, 0, "On window close", &close_dd);
+    let headless_tray_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let ht_lbl = gtk4::Label::new(Some("Tray icon for headless instances"));
+    ht_lbl.set_xalign(0.0);
+    ht_lbl.set_hexpand(true);
+    let ht_switch = gtk4::Switch::new();
+    ht_switch.set_active(global.tray.headless);
+    headless_tray_row.append(&ht_lbl);
+    headless_tray_row.append(&ht_switch);
+    glob_grid.attach(&headless_tray_row, 0, 1, 2, 1);
+    content.append(&glob_grid);
+
+    scroller.set_child(Some(&content));
+    root_box.append(&scroller);
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    footer.set_margin_top(8);
+    footer.set_margin_bottom(10);
+    footer.set_margin_start(14);
+    footer.set_margin_end(14);
+    let msg_label = gtk4::Label::new(None);
+    msg_label.set_xalign(0.0);
+    msg_label.set_hexpand(true);
+    msg_label.add_css_class("dim-label");
+    let cancel_btn = gtk4::Button::with_label("Close");
+    let apply_btn = gtk4::Button::with_label("Apply");
+    apply_btn.add_css_class("suggested-action");
+    footer.append(&msg_label);
+    footer.append(&cancel_btn);
+    footer.append(&apply_btn);
+    root_box.append(&footer);
+    window.set_child(Some(&root_box));
+
+    // Profile buttons
+    {
+        let app_rc = app_rc.clone();
+        let window = window.clone();
+        let prof_dropdown = prof_dropdown.clone();
+        let profiles = profiles.clone();
+        switch_btn.connect_clicked(move |_| {
+            let idx = prof_dropdown.selected() as usize;
+            if let Some(name) = profiles.get(idx) {
+                let res = { app_rc.borrow_mut().switch_profile(name) };
+                match res {
+                    Ok(msg) => {
+                        crate::notify::notify("Camerino", &msg);
+                        window.close();
+                    }
+                    Err(e) => {
+                        crate::notify::notify("Camerino error", &e);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let window = window.clone();
+        new_btn.connect_clicked(move |_| {
+            let app_rc2 = app_rc.clone();
+            let window2 = window.clone();
+            prompt_text(&app_rc, "New Profile", "new-profile", move |name| {
+                let res = { app_rc2.borrow_mut().create_named_profile(&name) };
+                match res {
+                    Ok(_) => {
+                        crate::notify::notify("Camerino", &format!("Profile '{name}' created"));
+                        window2.close();
+                        open_preferences(&app_rc2);
+                    }
+                    Err(e) => {
+                        crate::notify::notify("Camerino error", &e);
+                    }
+                }
+            });
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let window = window.clone();
+        let profile_name = profile_name.clone();
+        dup_btn.connect_clicked(move |_| {
+            let app_rc2 = app_rc.clone();
+            let window2 = window.clone();
+            let source_name = profile_name.clone();
+            prompt_text(
+                &app_rc,
+                "Duplicate Profile",
+                "copy-of-profile",
+                move |name| {
+                    let res = {
+                        app_rc2
+                            .borrow_mut()
+                            .duplicate_named_profile(&source_name, &name)
+                    };
+                    match res {
+                        Ok(_) => {
+                            crate::notify::notify("Camerino", &format!("Profile '{name}' created"));
+                            window2.close();
+                            open_preferences(&app_rc2);
+                        }
+                        Err(e) => {
+                            crate::notify::notify("Camerino error", &e);
+                        }
+                    }
+                },
+            );
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let window = window.clone();
+        let profile_name = profile_name.clone();
+        rename_btn.connect_clicked(move |_| {
+            let app_rc2 = app_rc.clone();
+            let window2 = window.clone();
+            let old = profile_name.clone();
+            let initial = old.clone();
+            prompt_text(&app_rc, "Rename Profile", &initial, move |name| {
+                let res = { app_rc2.borrow_mut().rename_named_profile(&old, &name) };
+                match res {
+                    Ok(_) => {
+                        crate::notify::notify("Camerino", &format!("Profile renamed to '{name}'"));
+                        window2.close();
+                        open_preferences(&app_rc2);
+                    }
+                    Err(e) => {
+                        crate::notify::notify("Camerino error", &e);
+                    }
+                }
+            });
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let window = window.clone();
+        let profiles = profiles.clone();
+        delete_btn.connect_clicked(move |_| {
+            let idx = prof_dropdown.selected() as usize;
+            if let Some(name) = profiles.get(idx) {
+                let res = { app_rc.borrow_mut().delete_named_profile(name) };
+                match res {
+                    Ok(_) => {
+                        crate::notify::notify("Camerino", &format!("Profile '{name}' deleted"));
+                        window.close();
+                        open_preferences(&app_rc);
+                    }
+                    Err(e) => {
+                        crate::notify::notify("Camerino error", &e);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let window = window.clone();
+        cancel_btn.connect_clicked(move |_| window.close());
+    }
+    {
+        let app_rc = app_rc.clone();
+        let window = window.clone();
+        let msg_label = msg_label.clone();
+        apply_btn.connect_clicked(move |_| {
+            let active = outputs_active(&app_rc);
+            let new_canvas = (cw.value() as u32, ch.value() as u32, cfps.value() as u32);
+            let mut app = app_rc.borrow_mut();
+            if active
+                && new_canvas
+                    != (
+                        app.profile.canvas.width,
+                        app.profile.canvas.height,
+                        app.profile.canvas.fps,
+                    )
+            {
+                msg_label.set_text("Canvas settings cannot change while recording or streaming.");
+                return;
+            }
+            app.profile.canvas.width = new_canvas.0.max(160);
+            app.profile.canvas.height = new_canvas.1.max(90);
+            app.profile.canvas.fps = new_canvas.2.max(1);
+            app.profile.recording.directory = dir_entry.text().to_string();
+            app.profile.recording.filename_pattern = pattern_entry.text().to_string();
+            app.profile.recording.codec =
+                codec_ids[rec_codec.selected() as usize % codec_ids.len()].to_string();
+            app.profile.recording.cq = rec_cq.value() as u32;
+            app.profile.recording.fps = rec_fps.value() as u32;
+            app.profile.recording.width = rec_w.value() as u32;
+            app.profile.recording.height = rec_h.value() as u32;
+            app.profile.recording.audio_bitrate_kbps = rec_ab.value() as u32;
+            app.profile.recording.separate_audio_tracks = rec_tracks.is_active();
+            app.profile.stream.url = url_entry.text().to_string();
+            app.profile.stream.key = key_entry.text().to_string();
+            app.profile.stream.codec =
+                codec_ids[st_codec.selected() as usize % codec_ids.len()].to_string();
+            app.profile.stream.width = st_w.value() as u32;
+            app.profile.stream.height = st_h.value() as u32;
+            app.profile.stream.fps = st_fps.value() as u32;
+            app.profile.stream.bitrate_kbps = st_br.value() as u32;
+            app.profile.stream.keyframe_seconds = st_kf.value() as u32;
+            app.profile.stream.audio_bitrate_kbps = st_ab.value() as u32;
+            app.global.on_window_close = if close_dd.selected() == 0 {
+                WindowClose::Background
+            } else {
+                WindowClose::Quit
+            };
+            app.global.tray.headless = ht_switch.is_active();
+            let global_copy: GlobalConfig = app.global.clone();
+            app.commit_profile();
+            if let Err(e) = config::save_global(&global_copy) {
+                msg_label.set_text(&format!("Failed to save global config: {e}"));
+            } else {
+                crate::notify::notify("Camerino", "Preferences saved");
+                window.close();
+            }
+        });
+    }
+    window.present();
+}
+
+pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
+    let (application, initial_studio, profile_name) = {
+        let app = app_rc.borrow();
+        let app_obj = app
+            .application
+            .clone()
+            .expect("application must be set before building UI");
+        (app_obj, app.profile.studio_mode, app.profile_name.clone())
+    };
+    let window = adw::ApplicationWindow::new(&application);
+    window.set_title(Some("Camerino"));
+    window.set_default_width(1280);
+    window.set_default_height(800);
+    window.set_size_request(960, 620);
+
+    let header = adw::HeaderBar::new();
+    let profile_label = gtk4::Label::new(Some(&format!("Profile: {profile_name}")));
+    profile_label.add_css_class("dim-label");
+    header.set_title_widget(Some(&profile_label));
+
+    let record_button = gtk4::Button::with_label("Record");
+    record_button.set_tooltip_text(Some("Start or stop recording"));
+    let pause_button = gtk4::Button::from_icon_name("media-playback-pause-symbolic");
+    pause_button.set_tooltip_text(Some("Pause or resume recording"));
+    pause_button.set_visible(false);
+    let stream_button = gtk4::Button::with_label("Stream");
+    stream_button.set_tooltip_text(Some("Start or stop streaming"));
+    let rec_status = gtk4::Label::new(None);
+    rec_status.add_css_class("dim-label");
+    let stream_status = gtk4::Label::new(None);
+    stream_status.add_css_class("dim-label");
+    header.pack_start(&record_button);
+    header.pack_start(&pause_button);
+    header.pack_start(&stream_button);
+    header.pack_start(&rec_status);
+    header.pack_start(&stream_status);
+
+    let studio_toggle = gtk4::ToggleButton::with_label("Studio Mode");
+    studio_toggle.set_active(initial_studio);
+    studio_toggle.set_tooltip_text(Some("Toggle Preview/Program studio mode"));
+    let prefs_button = gtk4::Button::from_icon_name("preferences-system-symbolic");
+    prefs_button.set_tooltip_text(Some("Preferences"));
+    let quit_button = gtk4::Button::from_icon_name("application-exit-symbolic");
+    quit_button.set_tooltip_text(Some("Quit Camerino"));
+    header.pack_end(&quit_button);
+    header.pack_end(&prefs_button);
+    header.pack_end(&studio_toggle);
+
+    let toast_overlay = adw::ToastOverlay::new();
+
+    // Main layout
+    let main_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    main_box.set_vexpand(true);
+
+    // Left panel
+    let left = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    left.set_size_request(230, -1);
+    left.set_margin_top(6);
+    left.set_margin_bottom(6);
+    left.set_margin_start(6);
+    left.set_margin_end(6);
+
+    let scenes_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let scenes_title = gtk4::Label::new(Some("Scenes"));
+    scenes_title.add_css_class("heading");
+    scenes_title.set_xalign(0.0);
+    scenes_title.set_hexpand(true);
+    let add_scene_btn = gtk4::Button::from_icon_name("list-add-symbolic");
+    add_scene_btn.set_tooltip_text(Some("Add scene"));
+    let remove_scene_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
+    remove_scene_btn.set_tooltip_text(Some("Remove selected scene"));
+    scenes_header.append(&scenes_title);
+    scenes_header.append(&add_scene_btn);
+    scenes_header.append(&remove_scene_btn);
+    left.append(&scenes_header);
+
+    let scenes_list = gtk4::ListBox::new();
+    scenes_list.set_selection_mode(gtk4::SelectionMode::Single);
+    let scenes_scroll = gtk4::ScrolledWindow::new();
+    scenes_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scenes_scroll.set_min_content_height(130);
+    scenes_scroll.set_max_content_height(190);
+    scenes_scroll.set_propagate_natural_height(true);
+    scenes_scroll.set_child(Some(&scenes_list));
+    left.append(&scenes_scroll);
+
+    let sources_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let sources_title = gtk4::Label::new(Some("Sources"));
+    sources_title.add_css_class("heading");
+    sources_title.set_xalign(0.0);
+    sources_title.set_hexpand(true);
+    let add_source_btn = gtk4::MenuButton::new();
+    add_source_btn.set_icon_name("list-add-symbolic");
+    add_source_btn.set_tooltip_text(Some("Add source"));
+    let remove_source_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
+    remove_source_btn.set_tooltip_text(Some("Remove selected source"));
+    let up_source_btn = gtk4::Button::from_icon_name("go-up-symbolic");
+    up_source_btn.set_tooltip_text(Some("Move source up a layer"));
+    let down_source_btn = gtk4::Button::from_icon_name("go-down-symbolic");
+    down_source_btn.set_tooltip_text(Some("Move source down a layer"));
+    sources_header.append(&sources_title);
+    sources_header.append(&add_source_btn);
+    sources_header.append(&remove_source_btn);
+    sources_header.append(&up_source_btn);
+    sources_header.append(&down_source_btn);
+    left.append(&sources_header);
+
+    // Add source popover
+    let source_popover = gtk4::Popover::new();
+    let source_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    source_pop_box.set_margin_top(6);
+    source_pop_box.set_margin_bottom(6);
+    source_pop_box.set_margin_start(6);
+    source_pop_box.set_margin_end(6);
+    for (idx, name) in [
+        "Monitor",
+        "Window",
+        "Camera",
+        "Image",
+        "Text",
+        "Solid Color",
+        "Media",
+        "Browser",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let btn = gtk4::Button::with_label(name);
+        btn.add_css_class("flat");
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        let popover_close = source_popover.clone();
+        btn.connect_clicked(move |_| {
+            let res = add_source_by_index(&app_rc, idx);
+            if let Err(e) = res {
+                toast(&overlay, &e);
+            }
+            popover_close.popdown();
+        });
+        source_pop_box.append(&btn);
+    }
+    source_popover.set_child(Some(&source_pop_box));
+    add_source_btn.set_popover(Some(&source_popover));
+
+    let sources_list = gtk4::ListBox::new();
+    sources_list.set_selection_mode(gtk4::SelectionMode::Single);
+    let sources_scroll = gtk4::ScrolledWindow::new();
+    sources_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    sources_scroll.set_vexpand(true);
+    sources_scroll.set_child(Some(&sources_list));
+    left.append(&sources_scroll);
+    main_box.append(&left);
+
+    // Center
+    let center = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    center.set_hexpand(true);
+    center.set_vexpand(true);
+    center.set_margin_top(6);
+    center.set_margin_bottom(6);
+    center.set_margin_start(6);
+    center.set_margin_end(6);
+
+    let panes_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    panes_box.set_vexpand(true);
+    panes_box.set_hexpand(true);
+    panes_box.set_homogeneous(true);
+
+    let preview_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    preview_pane.set_hexpand(true);
+    preview_pane.set_vexpand(true);
+    let preview_title = gtk4::Label::new(Some("Preview"));
+    preview_title.add_css_class("dim-label");
+    preview_title.set_xalign(0.0);
+    let preview_picture = gtk4::Picture::new();
+    preview_picture.set_content_fit(gtk4::ContentFit::Contain);
+    preview_picture.set_can_shrink(true);
+    preview_picture.set_hexpand(true);
+    preview_picture.set_vexpand(true);
+    preview_picture.set_size_request(300, 170);
+    let editor_overlay = gtk4::DrawingArea::new();
+    editor_overlay.set_hexpand(true);
+    editor_overlay.set_vexpand(true);
+    editor_overlay.set_can_target(true);
+    let preview_overlay = gtk4::Overlay::new();
+    preview_overlay.set_child(Some(&preview_picture));
+    preview_overlay.add_overlay(&editor_overlay);
+    preview_overlay.set_vexpand(true);
+    preview_overlay.set_hexpand(true);
+    preview_pane.append(&preview_title);
+    preview_pane.append(&preview_overlay);
+    panes_box.append(&preview_pane);
+
+    let program_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    program_pane.set_hexpand(true);
+    program_pane.set_vexpand(true);
+    let program_title = gtk4::Label::new(Some("Program"));
+    program_title.add_css_class("dim-label");
+    program_title.set_xalign(0.0);
+    let program_picture = gtk4::Picture::new();
+    program_picture.set_content_fit(gtk4::ContentFit::Contain);
+    program_picture.set_can_shrink(true);
+    program_picture.set_hexpand(true);
+    program_picture.set_vexpand(true);
+    program_picture.set_size_request(300, 170);
+    program_pane.append(&program_title);
+    program_pane.append(&program_picture);
+    panes_box.append(&program_pane);
+    center.append(&panes_box);
+
+    // Transition controls
+    let transition_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    transition_box.set_margin_top(2);
+    let tr_lbl = gtk4::Label::new(Some("Transition"));
+    transition_box.append(&tr_lbl);
+    let transition_dropdown = gtk4::DropDown::from_strings(&TRANSITION_NAMES);
+    transition_box.append(&transition_dropdown);
+    let dur_lbl = gtk4::Label::new(Some("Duration (ms)"));
+    transition_box.append(&dur_lbl);
+    let duration_spin = spin_new(0.0, 10000.0, 50.0, 0);
+    duration_spin.set_value(300.0);
+    transition_box.append(&duration_spin);
+    let stinger_button = gtk4::Button::with_label("Stinger…");
+    transition_box.append(&stinger_button);
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    transition_box.append(&spacer);
+    let cut_button = gtk4::Button::with_label("Cut");
+    let transition_button = gtk4::Button::with_label("Transition");
+    transition_button.add_css_class("suggested-action");
+    transition_box.append(&cut_button);
+    transition_box.append(&transition_button);
+    center.append(&transition_box);
+    main_box.append(&center);
+
+    // Right inspector
+    let inspector_scroll = gtk4::ScrolledWindow::new();
+    inspector_scroll.set_size_request(310, -1);
+    inspector_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    let inspector_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    inspector_box.set_margin_top(8);
+    inspector_box.set_margin_bottom(8);
+    inspector_box.set_margin_start(8);
+    inspector_box.set_margin_end(8);
+    inspector_scroll.set_child(Some(&inspector_box));
+    main_box.append(&inspector_scroll);
+
+    // Mixer panel
+    let mixer_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    mixer_panel.set_margin_top(4);
+    mixer_panel.set_margin_bottom(6);
+    mixer_panel.set_margin_start(6);
+    mixer_panel.set_margin_end(6);
+    let mixer_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let mixer_title = gtk4::Label::new(Some("Audio Mixer"));
+    mixer_title.add_css_class("heading");
+    mixer_title.set_xalign(0.0);
+    mixer_title.set_hexpand(true);
+    let add_channel_btn = gtk4::MenuButton::new();
+    add_channel_btn.set_label("Add Channel");
+    let channel_popover = gtk4::Popover::new();
+    let channel_pop_scroll = gtk4::ScrolledWindow::new();
+    channel_pop_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    channel_pop_scroll.set_max_content_height(320);
+    channel_pop_scroll.set_propagate_natural_height(true);
+    let channel_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    channel_pop_box.set_margin_top(6);
+    channel_pop_box.set_margin_bottom(6);
+    channel_pop_box.set_margin_start(6);
+    channel_pop_box.set_margin_end(6);
+    {
+        let (sources, sinks) = {
+            let app = app_rc.borrow();
+            app.list_audio_sources()
+        };
+        let app_rc_sys = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        let add_sys = gtk4::Button::with_label("System audio (default output)");
+        add_sys.add_css_class("flat");
+        add_sys.connect_clicked(move |_| {
+            let res = {
+                let mut app = app_rc_sys.borrow_mut();
+                app.add_audio_channel(AudioChannelKind::System, "System Audio".to_string(), None)
+            };
+            if res.is_none() {
+                toast(&overlay, "Could not add system audio channel");
+            }
+        });
+        channel_pop_box.append(&add_sys);
+        for sink in &sinks {
+            let monitor = format!("{}.monitor", sink.name);
+            let label = format!("System: {}", sink.description);
+            let btn = gtk4::Button::with_label(&label);
+            btn.add_css_class("flat");
+            let app_rc = app_rc.clone();
+            let overlay = toast_overlay.clone();
+            let desc = sink.description.clone();
+            let name = format!("System: {}", truncate_chars(&desc, 26));
+            btn.connect_clicked(move |_| {
+                let res = {
+                    let mut app = app_rc.borrow_mut();
+                    app.add_audio_channel(
+                        AudioChannelKind::System,
+                        name.clone(),
+                        Some(monitor.clone()),
+                    )
+                };
+                if res.is_none() {
+                    toast(&overlay, "Could not add audio channel");
+                }
+            });
+            channel_pop_box.append(&btn);
+        }
+        for src in sources.iter().filter(|s| !s.is_monitor) {
+            let label = format!("Microphone: {}", src.description);
+            let btn = gtk4::Button::with_label(&label);
+            btn.add_css_class("flat");
+            let app_rc = app_rc.clone();
+            let overlay = toast_overlay.clone();
+            let desc = src.description.clone();
+            let name = truncate_chars(&desc, 26);
+            let device = src.name.clone();
+            btn.connect_clicked(move |_| {
+                let res = {
+                    let mut app = app_rc.borrow_mut();
+                    app.add_audio_channel(
+                        AudioChannelKind::Microphone,
+                        name.clone(),
+                        Some(device.clone()),
+                    )
+                };
+                if res.is_none() {
+                    toast(&overlay, "Could not add audio channel");
+                }
+            });
+            channel_pop_box.append(&btn);
+        }
+        let add_browser = gtk4::Button::with_label("Browser audio");
+        add_browser.add_css_class("flat");
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        add_browser.connect_clicked(move |_| {
+            let res = {
+                let mut app = app_rc.borrow_mut();
+                app.add_audio_channel(AudioChannelKind::Browser, "Browser".to_string(), None)
+            };
+            if res.is_none() {
+                toast(&overlay, "Could not add browser audio channel");
+            }
+        });
+        channel_pop_box.append(&add_browser);
+    }
+    channel_pop_scroll.set_child(Some(&channel_pop_box));
+    channel_popover.set_child(Some(&channel_pop_scroll));
+    add_channel_btn.set_popover(Some(&channel_popover));
+    mixer_header.append(&mixer_title);
+    mixer_header.append(&add_channel_btn);
+    mixer_panel.append(&mixer_header);
+    let mixer_scroll = gtk4::ScrolledWindow::new();
+    mixer_scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+    mixer_scroll.set_min_content_height(150);
+    mixer_scroll.set_max_content_height(170);
+    mixer_scroll.set_propagate_natural_height(true);
+    let mixer_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    mixer_box.set_margin_top(4);
+    mixer_box.set_margin_bottom(4);
+    mixer_box.set_margin_start(4);
+    mixer_box.set_margin_end(4);
+    mixer_scroll.set_child(Some(&mixer_box));
+    mixer_panel.append(&mixer_scroll);
+
+    let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    content_box.append(&main_box);
+    content_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    content_box.append(&mixer_panel);
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&content_box));
+    toast_overlay.set_child(Some(&toolbar));
+    window.set_content(Some(&toast_overlay));
+
+    let ui = Ui {
+        window: window.clone(),
+        record_button: record_button.clone(),
+        pause_button: pause_button.clone(),
+        stream_button: stream_button.clone(),
+        rec_status: rec_status.clone(),
+        stream_status: stream_status.clone(),
+        profile_label: profile_label.clone(),
+        studio_toggle: studio_toggle.clone(),
+        scenes_list: scenes_list.clone(),
+        sources_list: sources_list.clone(),
+        scene_ids: Rc::new(RefCell::new(Vec::new())),
+        source_ids: Rc::new(RefCell::new(Vec::new())),
+        preview_picture: preview_picture.clone(),
+        program_picture: program_picture.clone(),
+        program_pane: program_pane.clone(),
+        preview_title: preview_title.clone(),
+        program_title: program_title.clone(),
+        editor_overlay: editor_overlay.clone(),
+        transition_box: transition_box.clone(),
+        transition_dropdown: transition_dropdown.clone(),
+        duration_spin: duration_spin.clone(),
+        inspector_box: inspector_box.clone(),
+        mixer_box: mixer_box.clone(),
+        mixer_vus: Rc::new(RefCell::new(HashMap::new())),
+        toast_overlay: toast_overlay.clone(),
+        syncing_lists: Rc::new(Cell::new(false)),
+        syncing_toggle: Rc::new(Cell::new(false)),
+        syncing_transition: Rc::new(Cell::new(false)),
+        drag_state: Rc::new(RefCell::new(DragState::default())),
+        inspector_status: Rc::new(RefCell::new(None)),
+        last_rev: u64::MAX,
+        last_preview_scene: String::new(),
+        last_program_scene: String::new(),
+        last_editor_scene: String::new(),
+        last_editor_scene_sources: Vec::new(),
+        last_selected_source: None,
+        last_selected_channel: None,
+        last_studio: !initial_studio,
+        last_preview_tick: Instant::now() - Duration::from_secs(1),
+        last_meter_tick: Instant::now() - Duration::from_secs(1),
+        last_slow_tick: Instant::now() - Duration::from_secs(1),
+    };
+
+    // ---- Callbacks ----
+
+    // Header buttons
+    {
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        record_button.connect_clicked(move |_| {
+            let res = { app_rc.borrow_mut().do_record_action("toggle") };
+            if let Err(e) = res {
+                toast(&overlay, &e);
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        pause_button.connect_clicked(move |_| {
+            let res = {
+                let mut app = app_rc.borrow_mut();
+                let paused = app
+                    .engine
+                    .recording
+                    .as_ref()
+                    .map(|h| h.is_paused())
+                    .unwrap_or(false);
+                if paused {
+                    app.do_record_action("resume")
+                } else {
+                    app.do_record_action("pause")
+                }
+            };
+            if let Err(e) = res {
+                toast(&overlay, &e);
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        stream_button.connect_clicked(move |_| {
+            let res = { app_rc.borrow_mut().do_stream_action("toggle") };
+            if let Err(e) = res {
+                toast(&overlay, &e);
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let syncing = ui.syncing_toggle.clone();
+        studio_toggle.connect_toggled(move |btn| {
+            if syncing.get() {
+                return;
+            }
+            let mut app = app_rc.borrow_mut();
+            if app.profile.studio_mode != btn.is_active() {
+                app.profile.studio_mode = btn.is_active();
+                app.commit_profile();
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        prefs_button.connect_clicked(move |_| open_preferences(&app_rc));
+    }
+    {
+        let app_rc = app_rc.clone();
+        quit_button.connect_clicked(move |_| {
+            let _ = App::handle_request(&app_rc, crate::ipc::Request::Quit);
+        });
+    }
+
+    // Window close
+    {
+        let app_rc = app_rc.clone();
+        window.connect_close_request(move |_| {
+            let mode = { app_rc.borrow().global.on_window_close.clone() };
+            match mode {
+                WindowClose::Background => {
+                    app_rc.borrow_mut().hide_window();
+                    glib::Propagation::Stop
+                }
+                WindowClose::Quit => {
+                    let _ = App::handle_request(&app_rc, crate::ipc::Request::Quit);
+                    glib::Propagation::Stop
+                }
+            }
+        });
+    }
+
+    // Scenes list
+    {
+        let app_rc = app_rc.clone();
+        let ui_scene_ids = ui.scene_ids.clone();
+        let syncing = ui.syncing_lists.clone();
+        scenes_list.connect_row_selected(move |_, row| {
+            if syncing.get() {
+                return;
+            }
+            let Some(row) = row else { return };
+            let idx = row.index() as usize;
+            let id = { ui_scene_ids.borrow().get(idx).cloned() };
+            if let Some(id) = id {
+                let mut app = app_rc.borrow_mut();
+                if let Err(e) = app.engine.select_scene_preview(&id) {
+                    eprintln!("camerino: {e}");
+                }
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        add_scene_btn.connect_clicked(move |_| {
+            let app_rc2 = app_rc.clone();
+            let default_name = {
+                let app = app_rc.borrow();
+                format!("Scene {}", app.profile.scenes.len() + 1)
+            };
+            let initial = default_name.clone();
+            prompt_text(&app_rc, "New Scene", &initial, move |name| {
+                let name = if name.trim().is_empty() {
+                    default_name.clone()
+                } else {
+                    name
+                };
+                app_rc2.borrow_mut().add_scene(&name);
+            });
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        remove_scene_btn.connect_clicked(move |_| {
+            let res = {
+                let mut app = app_rc.borrow_mut();
+                let id = if app.profile.studio_mode {
+                    app.engine.preview_scene_id.clone()
+                } else {
+                    app.engine.program_scene_id.clone()
+                };
+                app.remove_scene(&id)
+            };
+            if let Err(e) = res {
+                toast(&overlay, &e);
+            }
+        });
+    }
+
+    // Sources list selection
+    {
+        let app_rc = app_rc.clone();
+        let ui_source_ids = ui.source_ids.clone();
+        let syncing = ui.syncing_lists.clone();
+        sources_list.connect_row_selected(move |_, row| {
+            if syncing.get() {
+                return;
+            }
+            let Some(row) = row else { return };
+            let idx = row.index() as usize;
+            let id = { ui_source_ids.borrow().get(idx).cloned() };
+            if let Some(id) = id {
+                app_rc.borrow_mut().selected_source_id = Some(id);
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        remove_source_btn.connect_clicked(move |_| {
+            let mut app = app_rc.borrow_mut();
+            if let Some(id) = app.selected_source_id.clone() {
+                app.remove_source(&id);
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        up_source_btn.connect_clicked(move |_| {
+            let mut app = app_rc.borrow_mut();
+            let Some(id) = app.selected_source_id.clone() else {
+                return;
+            };
+            let editor_scene = if app.profile.studio_mode {
+                app.engine.preview_scene_id.clone()
+            } else {
+                app.engine.program_scene_id.clone()
+            };
+            if let Some(scene) = app.profile.scene_mut(&editor_scene) {
+                if let Some(pos) = scene.sources.iter().position(|s| s.id == id) {
+                    if pos + 1 < scene.sources.len() {
+                        scene.sources.swap(pos, pos + 1);
+                        drop(app);
+                        app_rc.borrow_mut().commit_profile();
+                    }
+                }
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        down_source_btn.connect_clicked(move |_| {
+            let mut app = app_rc.borrow_mut();
+            let Some(id) = app.selected_source_id.clone() else {
+                return;
+            };
+            let editor_scene = if app.profile.studio_mode {
+                app.engine.preview_scene_id.clone()
+            } else {
+                app.engine.program_scene_id.clone()
+            };
+            if let Some(scene) = app.profile.scene_mut(&editor_scene) {
+                if let Some(pos) = scene.sources.iter().position(|s| s.id == id) {
+                    if pos > 0 {
+                        scene.sources.swap(pos, pos - 1);
+                        drop(app);
+                        app_rc.borrow_mut().commit_profile();
+                    }
+                }
+            }
+        });
+    }
+
+    // Transition controls
+    {
+        let app_rc = app_rc.clone();
+        let syncing = ui.syncing_transition.clone();
+        transition_dropdown.connect_selected_notify(move |dd| {
+            if syncing.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            if let Some(id) = TRANSITION_IDS.get(idx) {
+                let mut app = app_rc.borrow_mut();
+                app.profile.transitions.selected = id.to_string();
+                app.apply_live();
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let syncing = ui.syncing_transition.clone();
+        duration_spin.connect_value_changed(move |s| {
+            if syncing.get() {
+                return;
+            }
+            let v = s.value() as u32;
+            let mut app = app_rc.borrow_mut();
+            let sel = app.profile.transitions.selected.clone();
+            if sel.starts_with("slide_") {
+                app.profile.transitions.slide_duration_ms = v;
+            } else if sel == "fade" || sel == "random" {
+                app.profile.transitions.fade_duration_ms = v;
+            }
+            app.apply_live();
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        stinger_button.connect_clicked(move |_| open_stinger_dialog(&app_rc));
+    }
+    {
+        let app_rc = app_rc.clone();
+        cut_button.connect_clicked(move |_| {
+            let mut app = app_rc.borrow_mut();
+            app.engine.cut_to_preview();
+            app.profile_rev = app.profile_rev.wrapping_add(1);
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        transition_button.connect_clicked(move |_| {
+            let res = { app_rc.borrow_mut().engine.take_transition() };
+            match res {
+                Ok(()) => {
+                    let mut app = app_rc.borrow_mut();
+                    app.profile_rev = app.profile_rev.wrapping_add(1);
+                }
+                Err(e) => toast(&overlay, &e),
+            }
+        });
+    }
+
+    // Preview editor draw + input
+    {
+        let app_rc = app_rc.clone();
+        editor_overlay.set_draw_func(move |_, cr, w, h| {
+            let (source, canvas_w, canvas_h) = {
+                let app = app_rc.borrow();
+                let editor_scene = if app.profile.studio_mode {
+                    app.engine.preview_scene_id.clone()
+                } else {
+                    app.engine.program_scene_id.clone()
+                };
+                let source = app
+                    .selected_source_id
+                    .as_ref()
+                    .and_then(|id| {
+                        app.profile
+                            .scene(&editor_scene)
+                            .and_then(|s| s.sources.iter().find(|x| &x.id == id))
+                    })
+                    .cloned();
+                (
+                    source,
+                    app.profile.canvas.width as f64,
+                    app.profile.canvas.height as f64,
+                )
+            };
+            let Some(src) = source else { return };
+            let aw = w as f64;
+            let ah = h as f64;
+            let scale = (aw / canvas_w).min(ah / canvas_h).max(1e-6);
+            let off_x = (aw - canvas_w * scale) / 2.0;
+            let off_y = (ah - canvas_h * scale) / 2.0;
+            let x = off_x + src.x as f64 * scale;
+            let y = off_y + src.y as f64 * scale;
+            let sw = src.w as f64 * scale;
+            let sh = src.h as f64 * scale;
+            cr.set_source_rgba(0.25, 0.65, 0.98, 0.95);
+            cr.set_line_width(2.0);
+            cr.rectangle(x, y, sw, sh);
+            let _ = cr.stroke();
+            cr.set_source_rgba(0.25, 0.65, 0.98, 1.0);
+            cr.rectangle(x + sw - 5.0, y + sh - 5.0, 10.0, 10.0);
+            let _ = cr.fill();
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let drag = ui.drag_state.clone();
+        let area = editor_overlay.clone();
+        let gesture = gtk4::GestureClick::new();
+        gesture.set_button(1);
+        let app_rc_pressed = app_rc.clone();
+        let drag_pressed = drag.clone();
+        let area_pressed = area.clone();
+        gesture.connect_pressed(move |_, _n, px, py| {
+            let (source_hit, selected_before) = {
+                let mut app = app_rc_pressed.borrow_mut();
+                let editor_scene = if app.profile.studio_mode {
+                    app.engine.preview_scene_id.clone()
+                } else {
+                    app.engine.program_scene_id.clone()
+                };
+                let cw = app.profile.canvas.width as f64;
+                let ch = app.profile.canvas.height as f64;
+                let aw = area_pressed.width() as f64;
+                let ah = area_pressed.height() as f64;
+                let scale = (aw / cw).min(ah / ch).max(1e-6);
+                let off_x = (aw - cw * scale) / 2.0;
+                let off_y = (ah - ch * scale) / 2.0;
+                let cx = (px - off_x) / scale;
+                let cy = (py - off_y) / scale;
+                let mut hit: Option<(String, f32, f32, f32, f32)> = None;
+                if let Some(scene) = app.profile.scene(&editor_scene) {
+                    for s in scene.sources.iter().rev() {
+                        if !s.visible {
+                            continue;
+                        }
+                        if cx >= s.x as f64
+                            && cx <= (s.x + s.w) as f64
+                            && cy >= s.y as f64
+                            && cy <= (s.y + s.h) as f64
+                        {
+                            hit = Some((s.id.clone(), s.x, s.y, s.w, s.h));
+                            break;
+                        }
+                    }
+                }
+                let selected_before = app.selected_source_id.clone();
+                if let Some((id, _, _, _, _)) = &hit {
+                    app.selected_source_id = Some(id.clone());
+                }
+                (hit, selected_before)
+            };
+            let _ = selected_before;
+            if let Some((id, sx, sy, sw, sh)) = source_hit {
+                let (cw, ch) = {
+                    let app = app_rc_pressed.borrow();
+                    (
+                        app.profile.canvas.width as f64,
+                        app.profile.canvas.height as f64,
+                    )
+                };
+                let aw = area_pressed.width() as f64;
+                let ah = area_pressed.height() as f64;
+                let scale = (aw / cw).min(ah / ch).max(1e-6);
+                let off_x = (aw - cw * scale) / 2.0;
+                let off_y = (ah - ch * scale) / 2.0;
+                let cx = (px - off_x) / scale;
+                let cy = (py - off_y) / scale;
+                let near_handle = (cx as f32 - (sx + sw)).abs() <= 24.0 / scale as f32
+                    && (cy as f32 - (sy + sh)).abs() <= 24.0 / scale as f32;
+                let mut d = drag_pressed.borrow_mut();
+                d.active = true;
+                d.mode = if near_handle {
+                    DragMode::Resize
+                } else {
+                    DragMode::Move
+                };
+                d.source_id = Some(id);
+                d.start_canvas = (cx as f32, cy as f32);
+                d.orig = (sx, sy, sw, sh);
+            }
+            area_pressed.queue_draw();
+        });
+        editor_overlay.add_controller(gesture);
+    }
+    {
+        let app_rc = app_rc.clone();
+        let drag = ui.drag_state.clone();
+        let area = editor_overlay.clone();
+        let motion = gtk4::EventControllerMotion::new();
+        motion.connect_motion(move |_, px, py| {
+            let (mode, id, start_canvas, orig) = {
+                let d = drag.borrow();
+                if !d.active {
+                    return;
+                }
+                (d.mode, d.source_id.clone(), d.start_canvas, d.orig)
+            };
+            let Some(id) = id else { return };
+            let (cw, ch) = {
+                let app = app_rc.borrow();
+                (
+                    app.profile.canvas.width as f64,
+                    app.profile.canvas.height as f64,
+                )
+            };
+            let aw = area.width() as f64;
+            let ah = area.height() as f64;
+            let scale = (aw / cw).min(ah / ch).max(1e-6);
+            let off_x = (aw - cw * scale) / 2.0;
+            let off_y = (ah - ch * scale) / 2.0;
+            let cx = (px - off_x) / scale;
+            let cy = (py - off_y) / scale;
+            let dx = cx as f32 - start_canvas.0;
+            let dy = cy as f32 - start_canvas.1;
+            let mut app = app_rc.borrow_mut();
+            let mut changed = false;
+            for scene in &mut app.profile.scenes {
+                for src in &mut scene.sources {
+                    if src.id == id {
+                        match mode {
+                            DragMode::Move => {
+                                src.x = orig.0 + dx;
+                                src.y = orig.1 + dy;
+                            }
+                            DragMode::Resize => {
+                                src.w = (orig.2 + dx).max(16.0);
+                                src.h = (orig.3 + dy).max(16.0);
+                            }
+                            DragMode::None => {}
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            drop(app);
+            if changed {
+                let mut app = app_rc.borrow_mut();
+                let profile = app.profile.clone();
+                app.engine.apply_profile(&profile);
+            }
+            area.queue_draw();
+        });
+        editor_overlay.add_controller(motion);
+    }
+    {
+        let app_rc = app_rc.clone();
+        let drag = ui.drag_state.clone();
+        let area = editor_overlay.clone();
+        let gesture = gtk4::GestureClick::new();
+        gesture.set_button(1);
+        gesture.connect_released(move |_, _, _, _| {
+            let was_active = {
+                let mut d = drag.borrow_mut();
+                let active = d.active;
+                d.active = false;
+                d.mode = DragMode::None;
+                d.source_id = None;
+                active
+            };
+            if was_active {
+                app_rc.borrow_mut().commit_profile();
+                area.queue_draw();
+            }
+        });
+        editor_overlay.add_controller(gesture);
+    }
+
+    ui
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn add_source_by_index(app_rc: &Rc<RefCell<App>>, idx: usize) -> Result<(), String> {
+    let mut app = app_rc.borrow_mut();
+    let canvas_w = app.profile.canvas.width;
+    let canvas_h = app.profile.canvas.height;
+    let (kind, name): (SourceKind, String) = match idx {
+        0 => (
+            SourceKind::Monitor {
+                restore_token: None,
+            },
+            "Monitor".to_string(),
+        ),
+        1 => (
+            SourceKind::Window {
+                restore_token: None,
+            },
+            "Window".to_string(),
+        ),
+        2 => {
+            let cams = app.list_cameras();
+            if let Some((id, nname, desc)) = cams.first() {
+                (
+                    SourceKind::Camera {
+                        node_id: *id,
+                        node_name: nname.clone(),
+                    },
+                    format!("Camera: {}", truncate_chars(desc, 20)),
+                )
+            } else {
+                (
+                    SourceKind::Camera {
+                        node_id: 0,
+                        node_name: String::new(),
+                    },
+                    "Camera".to_string(),
+                )
+            }
+        }
+        3 => (
+            SourceKind::Image {
+                path: String::new(),
+            },
+            "Image".to_string(),
+        ),
+        4 => (
+            SourceKind::Text {
+                text: "Camerino".to_string(),
+                font_family: "Sans".to_string(),
+                font_size: 72.0,
+                color: "#ffffff".to_string(),
+                max_width: 0.0,
+            },
+            "Text".to_string(),
+        ),
+        5 => (
+            SourceKind::SolidColor {
+                color: "#204a87".to_string(),
+            },
+            "Solid Color".to_string(),
+        ),
+        6 => (
+            SourceKind::Media {
+                path: String::new(),
+                loop_playback: false,
+            },
+            "Media".to_string(),
+        ),
+        _ => (
+            SourceKind::Browser {
+                url: String::new(),
+                css: String::new(),
+                js: String::new(),
+                transparent: false,
+                muted: false,
+                base_width: 1280,
+                base_height: 720,
+            },
+            "Browser".to_string(),
+        ),
+    };
+    let _ = (canvas_w, canvas_h);
+    app.add_source_to_preview_scene(kind, &name)?;
+    Ok(())
+}
+
+pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
+    let ui_opt = { app_rc.borrow_mut().ui.take() };
+    let Some(mut ui) = ui_opt else {
+        return;
+    };
+
+    let (rev, preview_id, program_id, studio, selected_source, selected_channel, profile_snapshot) = {
+        let app = app_rc.borrow();
+        (
+            app.profile_rev,
+            app.engine.preview_scene_id.clone(),
+            app.engine.program_scene_id.clone(),
+            app.profile.studio_mode,
+            app.selected_source_id.clone(),
+            app.selected_audio_channel.clone(),
+            app.profile.clone(),
+        )
+    };
+    let editor_scene_id = if studio {
+        preview_id.clone()
+    } else {
+        program_id.clone()
+    };
+    let editor_sources: Vec<String> = profile_snapshot
+        .scene(&editor_scene_id)
+        .map(|s| s.sources.iter().map(|x| x.id.clone()).collect())
+        .unwrap_or_default();
+
+    let rev_changed = rev != ui.last_rev;
+    let need_lists = rev_changed
+        || preview_id != ui.last_preview_scene
+        || program_id != ui.last_program_scene
+        || editor_scene_id != ui.last_editor_scene
+        || editor_sources != ui.last_editor_scene_sources
+        || studio != ui.last_studio
+        || selected_source != ui.last_selected_source;
+    if need_lists {
+        // If editor scene changed and selected source is not part of it, clear selection.
+        if editor_scene_id != ui.last_editor_scene {
+            if let Some(sel) = app_rc.borrow().selected_source_id.clone() {
+                if !editor_sources.contains(&sel) {
+                    let mut app = app_rc.borrow_mut();
+                    app.selected_source_id = None;
+                }
+            }
+        }
+        rebuild_lists(&ui, app_rc);
+        let selected_now = app_rc.borrow().selected_source_id.clone();
+        rebuild_inspector(&ui, app_rc);
+        ui.last_selected_source = selected_now;
+        ui.last_rev = rev;
+        ui.last_preview_scene = preview_id.clone();
+        ui.last_program_scene = program_id.clone();
+        ui.last_editor_scene = editor_scene_id.clone();
+        ui.last_editor_scene_sources = editor_sources.clone();
+        ui.last_studio = studio;
+    }
+    if rev_changed || ui.last_selected_channel != selected_channel {
+        rebuild_mixer(&ui, app_rc);
+        ui.last_selected_channel = selected_channel;
+    }
+
+    // Studio mode + pane visibility
+    if !ui.syncing_toggle.get() && ui.studio_toggle.is_active() != studio {
+        ui.syncing_toggle.set(true);
+        ui.studio_toggle.set_active(studio);
+        ui.syncing_toggle.set(false);
+    }
+    ui.program_pane.set_visible(studio);
+    ui.transition_box.set_visible(studio);
+
+    // Header status
+    let (rec_active, rec_paused, rec_elapsed, stream_active, stream_elapsed, profile_name) = {
+        let app = app_rc.borrow();
+        (
+            app.engine.recording.is_some(),
+            app.engine
+                .recording
+                .as_ref()
+                .map(|h| h.is_paused())
+                .unwrap_or(false),
+            app.engine
+                .recording
+                .as_ref()
+                .map(|h| h.elapsed())
+                .unwrap_or(Duration::ZERO),
+            app.engine.stream.is_some(),
+            app.engine
+                .stream
+                .as_ref()
+                .map(|h| h.elapsed())
+                .unwrap_or(Duration::ZERO),
+            app.profile_name.clone(),
+        )
+    };
+    if rec_active {
+        ui.record_button.set_label("Stop");
+        if !ui.record_button.has_css_class("destructive-action") {
+            ui.record_button.add_css_class("destructive-action");
+        }
+        ui.pause_button.set_visible(true);
+        ui.pause_button.set_icon_name(if rec_paused {
+            "media-playback-start-symbolic"
+        } else {
+            "media-playback-pause-symbolic"
+        });
+        ui.rec_status.set_text(&format!(
+            "REC {} {}",
+            if rec_paused { "(paused)" } else { "" },
+            crate::app::fmt_duration(rec_elapsed)
+        ));
+    } else {
+        ui.record_button.set_label("Record");
+        ui.record_button.remove_css_class("destructive-action");
+        ui.pause_button.set_visible(false);
+        ui.rec_status.set_text("");
+    }
+    if stream_active {
+        ui.stream_button.set_label("Stop Stream");
+        if !ui.stream_button.has_css_class("destructive-action") {
+            ui.stream_button.add_css_class("destructive-action");
+        }
+        ui.stream_status.set_text(&format!(
+            "LIVE {}",
+            crate::app::fmt_duration(stream_elapsed)
+        ));
+    } else {
+        ui.stream_button.set_label("Stream");
+        ui.stream_button.remove_css_class("destructive-action");
+        ui.stream_status.set_text("");
+    }
+    let profile_text = format!("Profile: {profile_name}");
+    if ui.profile_label.text() != profile_text {
+        ui.profile_label.set_text(&profile_text);
+    }
+
+    // Transition controls sync
+    let selected_idx = TRANSITION_IDS
+        .iter()
+        .position(|id| *id == profile_snapshot.transitions.selected)
+        .unwrap_or(1) as u32;
+    ui.syncing_transition.set(true);
+    if ui.transition_dropdown.selected() != selected_idx {
+        ui.transition_dropdown.set_selected(selected_idx);
+    }
+    let sel_id = TRANSITION_IDS[selected_idx as usize];
+    let dur_val = if sel_id.starts_with("slide_") {
+        profile_snapshot.transitions.slide_duration_ms
+    } else {
+        profile_snapshot.transitions.fade_duration_ms
+    } as f64;
+    if (ui.duration_spin.value() - dur_val).abs() > 0.5 {
+        ui.duration_spin.set_value(dur_val);
+    }
+    ui.duration_spin.set_sensitive(matches!(
+        sel_id,
+        "fade" | "random" | "slide_left" | "slide_right" | "slide_up" | "slide_down"
+    ));
+    ui.syncing_transition.set(false);
+
+    // Mute status label in inspector
+    {
+        let status_info = ui.inspector_status.borrow().clone();
+        if let Some((sid, label)) = status_info {
+            let status = app_rc
+                .borrow()
+                .engine
+                .capture_status(&sid)
+                .unwrap_or_default();
+            if label.text() != status {
+                label.set_text(&status);
+            }
+        }
+    }
+
+    let visible_now = app_rc.borrow().window_visible;
+    // Preview textures (~30 fps), only while the window is visible.
+    if visible_now && now.duration_since(ui.last_preview_tick) >= Duration::from_millis(33) {
+        ui.last_preview_tick = now;
+        let (changed, pv, prog) = {
+            let mut app = app_rc.borrow_mut();
+            let changed = app.engine.render_previews(studio);
+            if changed {
+                let pv = app.engine.read_preview();
+                let prog = if studio {
+                    app.engine.read_program_preview()
+                } else {
+                    None
+                };
+                (true, pv, prog)
+            } else {
+                (false, None, None)
+            }
+        };
+        if changed {
+            if let Some((data, w, h)) = pv {
+                let bytes = glib::Bytes::from_owned(data);
+                let tex = gtk4::gdk::MemoryTexture::new(
+                    w as i32,
+                    h as i32,
+                    gtk4::gdk::MemoryFormat::R8g8b8a8,
+                    &bytes,
+                    (w * 4) as usize,
+                );
+                ui.preview_picture.set_paintable(Some(&tex));
+            }
+            if let Some((data, w, h)) = prog {
+                let bytes = glib::Bytes::from_owned(data);
+                let tex = gtk4::gdk::MemoryTexture::new(
+                    w as i32,
+                    h as i32,
+                    gtk4::gdk::MemoryFormat::R8g8b8a8,
+                    &bytes,
+                    (w * 4) as usize,
+                );
+                ui.program_picture.set_paintable(Some(&tex));
+            }
+            ui.editor_overlay.queue_draw();
+        }
+    }
+
+    // VU meters (~10 fps)
+    if visible_now && now.duration_since(ui.last_meter_tick) >= Duration::from_millis(50) {
+        ui.last_meter_tick = now;
+        let peaks = app_rc.borrow().engine.audio.peaks();
+        let vus = ui.mixer_vus.borrow();
+        let mut any_changed = false;
+        for (id, cell) in vus.iter() {
+            let lv = if id == "__master__" {
+                peaks.master
+            } else {
+                peaks.channels.get(id).copied().unwrap_or(0.0)
+            };
+            if (cell.get() - lv).abs() > 0.002 {
+                cell.set(lv);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            redraw_mixer_vus(&ui);
+        }
+    }
+
+    // Slow tick: window title etc.
+    if now.duration_since(ui.last_slow_tick) >= Duration::from_millis(500) {
+        ui.last_slow_tick = now;
+    }
+
+    {
+        let mut app = app_rc.borrow_mut();
+        app.ui = Some(ui);
+    }
+}
+
+fn redraw_mixer_vus(ui: &Ui) {
+    // Find DrawingAreas inside channel strips (the second child of each strip).
+    let mut child = ui.mixer_box.first_child();
+    while let Some(widget) = child {
+        if let Some(strip) = widget.downcast_ref::<gtk4::Box>() {
+            let mut c = strip.first_child();
+            while let Some(inner) = c {
+                if let Some(area) = inner.downcast_ref::<gtk4::DrawingArea>() {
+                    area.queue_draw();
+                }
+                c = inner.next_sibling();
+            }
+        }
+        child = widget.next_sibling();
+    }
+}
