@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -495,6 +495,7 @@ struct SinkEntry {
     tx: SyncSender<Arc<TsChunk>>,
     resync: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
     awaiting_keyframe: bool,
 }
 
@@ -502,6 +503,7 @@ struct TsSinkClient {
     tx: SyncSender<Arc<TsChunk>>,
     resync: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
 }
 
 struct TsSinkWriter {
@@ -518,6 +520,7 @@ fn spawn_ts_sink(stdin: ChildStdin) -> Result<(TsSinkClient, TsSinkWriter), Stri
     let (tx, rx) = sync_channel::<Arc<TsChunk>>(TS_CHUNK_QUEUE);
     let resync = Arc::new(AtomicBool::new(false));
     let started = Arc::new(AtomicBool::new(false));
+    let progress = Arc::new(AtomicU64::new(0));
     let writer_resync = resync.clone();
     let handle = thread::Builder::new()
         .name("camerino-ts-writer".into())
@@ -542,6 +545,7 @@ fn spawn_ts_sink(stdin: ChildStdin) -> Result<(TsSinkClient, TsSinkWriter), Stri
             tx,
             resync,
             started,
+            progress,
         },
         TsSinkWriter { handle },
     ))
@@ -752,6 +756,7 @@ fn send_chunk(sinks: &Arc<Mutex<HashMap<u64, SinkEntry>>>, chunk: &Arc<TsChunk>)
         }
         match sink.tx.try_send(chunk.clone()) {
             Ok(()) => {
+                sink.progress.fetch_add(1, Ordering::Relaxed);
                 if chunk.keyframe_start {
                     sink.awaiting_keyframe = false;
                     sink.started.store(true, Ordering::Relaxed);
@@ -946,6 +951,7 @@ impl SharedVideoEncoder {
                 tx: client.tx,
                 resync: client.resync,
                 started: client.started,
+                progress: client.progress,
                 awaiting_keyframe: true,
             },
         );
@@ -1000,23 +1006,94 @@ fn wait_child_exit(child: &mut Child, timeout: Duration) {
     }
 }
 
+/// Minimum time without progress in the video pipe before a Stream sink is
+/// considered stalled and reconnected.
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout used to detect a stalled or hung Stream sink. It is at least
+/// `STREAM_STALL_TIMEOUT` and long enough to cover one keyframe interval while
+/// a replacement sink waits for its first keyframe.
+pub fn stream_stall_timeout(profile: &Profile) -> Duration {
+    let keyframe_wait = Duration::from_secs(profile.stream.keyframe_seconds.max(1) as u64 + 5);
+    STREAM_STALL_TIMEOUT.max(keyframe_wait)
+}
+
+struct SinkProgress {
+    progress: Arc<AtomicU64>,
+    last_value: u64,
+    last_change: Instant,
+}
+
+impl SinkProgress {
+    fn new(progress: Arc<AtomicU64>, now: Instant) -> Self {
+        let last_value = progress.load(Ordering::Relaxed);
+        Self {
+            progress,
+            last_value,
+            last_change: now,
+        }
+    }
+
+    fn stalled(&mut self, now: Instant, timeout: Duration) -> bool {
+        let value = self.progress.load(Ordering::Relaxed);
+        if value != self.last_value {
+            self.last_value = value;
+            self.last_change = now;
+            return false;
+        }
+        now.saturating_duration_since(self.last_change) >= timeout
+    }
+}
+
 pub struct StreamSinkHandle {
     sink_id: u64,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
-    started_at: Instant,
+    started: Arc<AtomicBool>,
+    progress: SinkProgress,
     ts_writer: Option<TsSinkWriter>,
     threads: Vec<JoinHandle<()>>,
     child: Child,
 }
 
 impl StreamSinkHandle {
-    pub fn elapsed(&self) -> Duration {
-        Instant::now().saturating_duration_since(self.started_at)
+    /// True once the sink has accepted its first video keyframe.
+    pub fn has_started(&self) -> bool {
+        self.started.load(Ordering::Relaxed)
+    }
+
+    /// Returns an error when the ffmpeg process exited or stopped consuming
+    /// the video pipe for longer than `stall_timeout`.
+    pub fn check_health(&mut self, now: Instant, stall_timeout: Duration) -> Result<(), String> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => return Err(format!("ffmpeg exited with status {status}")),
+            Err(e) => return Err(format!("ffmpeg wait failed: {e}")),
+            Ok(None) => {}
+        }
+        if self.progress.stalled(now, stall_timeout) {
+            return Err(format!(
+                "no video written to ffmpeg for {}s",
+                stall_timeout.as_secs()
+            ));
+        }
+        Ok(())
     }
 
     pub fn stop(mut self, encoder: &SharedVideoEncoder) {
+        self.stop_impl(encoder, false);
+    }
+
+    /// Stops a failed or stalled sink, killing ffmpeg first so blocked pipe
+    /// writers can unwind.
+    pub fn abort(mut self, encoder: &SharedVideoEncoder) {
+        self.stop_impl(encoder, true);
+    }
+
+    fn stop_impl(&mut self, encoder: &SharedVideoEncoder, kill_first: bool) {
         encoder.detach_sink(self.sink_id);
         self.audio_txs.clear();
+        if kill_first {
+            let _ = self.child.kill();
+        }
         if let Some(writer) = self.ts_writer.take() {
             writer.join();
         }
@@ -1083,13 +1160,12 @@ pub fn spawn_stream_sink(
         "-y".into(),
         target,
     ];
-    let (mut child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, 1, redact.as_deref())?;
-    if let Ok(Some(status)) = child.try_wait() {
-        return Err(format!("ffmpeg exited immediately with status {status}"));
-    }
+    let (child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, 1, redact.as_deref())?;
     let stdin = stdin.ok_or_else(|| "Stream video pipe missing".to_string())?;
     let (client, writer) = spawn_ts_sink(stdin)?;
     let gate = client.started.clone();
+    let started = client.started.clone();
+    let progress = SinkProgress::new(client.progress.clone(), Instant::now());
     encoder.attach_sink(sink_id, client);
     let mut threads = Vec::new();
     let mut audio_txs = Vec::new();
@@ -1117,7 +1193,8 @@ pub fn spawn_stream_sink(
     Ok(StreamSinkHandle {
         sink_id,
         audio_txs,
-        started_at: Instant::now(),
+        started,
+        progress,
         ts_writer: Some(writer),
         threads,
         child,
@@ -1735,5 +1812,102 @@ mod tests {
             frames > 0,
             "mid-stream shared recording has no video frames"
         );
+    }
+
+    #[test]
+    fn stream_sink_can_reattach_to_running_shared_encoder() {
+        let dir = std::env::temp_dir().join(format!(
+            "camerino-stream-reattach-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut profile = Profile::default();
+        profile.canvas.width = 320;
+        profile.canvas.height = 180;
+        profile.canvas.fps = 20;
+        profile.stream.url = dir.join("first.flv").to_string_lossy().into_owned();
+        profile.stream.codec = "libx264".to_string();
+        profile.stream.bitrate_kbps = 500;
+        profile.stream.keyframe_seconds = 1;
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let first = spawn_stream_sink(&profile, "", &encoder, 11).unwrap();
+        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let audio = vec![0.0f32; 960 * 2];
+        for _ in 0..25 {
+            encoder.send_video(frame.clone());
+            let _ = first.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        first.abort(&encoder);
+        profile.stream.url = dir.join("second.flv").to_string_lossy().into_owned();
+        let second = spawn_stream_sink(&profile, "", &encoder, 12).unwrap();
+        for _ in 0..45 {
+            encoder.send_video(frame.clone());
+            let _ = second.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        second.stop(&encoder);
+        encoder.stop();
+        let out_path = dir.join("second.flv");
+        let frames = ffprobe_video_frames(&out_path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(frames > 0, "replacement stream sink received no video");
+    }
+
+    #[test]
+    fn sink_progress_watchdog_detects_stall() {
+        let t0 = Instant::now();
+        let progress = Arc::new(AtomicU64::new(0));
+        let mut watchdog = SinkProgress::new(progress.clone(), t0);
+        let timeout = Duration::from_secs(10);
+        assert!(!watchdog.stalled(t0 + Duration::from_secs(9), timeout));
+        progress.fetch_add(1, Ordering::Relaxed);
+        assert!(!watchdog.stalled(t0 + Duration::from_secs(9), timeout));
+        assert!(!watchdog.stalled(t0 + Duration::from_secs(18), timeout));
+        assert!(watchdog.stalled(t0 + Duration::from_secs(19), timeout));
+    }
+
+    #[test]
+    fn stream_stall_timeout_covers_keyframe_interval() {
+        let mut profile = Profile::default();
+        profile.stream.keyframe_seconds = 2;
+        assert_eq!(stream_stall_timeout(&profile), Duration::from_secs(10));
+        profile.stream.keyframe_seconds = 12;
+        assert_eq!(stream_stall_timeout(&profile), Duration::from_secs(17));
+    }
+
+    #[test]
+    fn stream_sink_health_reports_ffmpeg_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "camerino-stream-health-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut profile = Profile::default();
+        profile.canvas.width = 320;
+        profile.canvas.height = 180;
+        profile.canvas.fps = 20;
+        profile.stream.url = dir.join("out.flv").to_string_lossy().into_owned();
+        profile.stream.codec = "libx264".to_string();
+        profile.stream.bitrate_kbps = 500;
+        profile.stream.keyframe_seconds = 1;
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let mut sink = spawn_stream_sink(&profile, "", &encoder, 7).unwrap();
+        sink.child.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match sink.check_health(Instant::now(), Duration::from_secs(10)) {
+                Err(_) => break,
+                Ok(()) => {
+                    assert!(Instant::now() < deadline, "sink exit was not detected");
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        sink.abort(&encoder);
+        encoder.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

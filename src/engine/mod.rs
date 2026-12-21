@@ -34,6 +34,8 @@ use std::time::{Duration, Instant};
 pub enum EngineEvent {
     Info(String),
     Error(String),
+    StreamReconnecting,
+    StreamReconnected,
     SourceToken {
         source_id: String,
         token: Option<String>,
@@ -239,6 +241,44 @@ impl RecordingHandle {
     }
 }
 
+const STREAM_RECONNECT_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 16];
+const STREAM_RECONNECT_MAX_BACKOFF_SECS: u64 = 30;
+
+fn reconnect_delay(attempt: u32) -> Duration {
+    let secs = STREAM_RECONNECT_BACKOFF_SECS
+        .get(attempt as usize)
+        .copied()
+        .unwrap_or(STREAM_RECONNECT_MAX_BACKOFF_SECS);
+    Duration::from_secs(secs)
+}
+
+enum StreamPhase {
+    Live,
+    Reconnecting {
+        attempt: u32,
+        next_attempt_at: Option<Instant>,
+    },
+}
+
+pub struct StreamHandle {
+    key: String,
+    started_at: Instant,
+    phase: StreamPhase,
+    sink: Option<StreamSinkHandle>,
+    sink_id: Option<u64>,
+    stall_timeout: Duration,
+}
+
+impl StreamHandle {
+    pub fn elapsed(&self) -> Duration {
+        Instant::now().saturating_duration_since(self.started_at)
+    }
+
+    pub fn is_reconnecting(&self) -> bool {
+        matches!(self.phase, StreamPhase::Reconnecting { .. })
+    }
+}
+
 pub struct Engine {
     pub profile: Profile,
     preview_target: GlTarget,
@@ -257,10 +297,9 @@ pub struct Engine {
     stinger_tex_h: u32,
     stinger_uploaded_generation: u64,
     pub recording: Option<RecordingHandle>,
-    pub stream: Option<StreamSinkHandle>,
+    pub stream: Option<StreamHandle>,
     shared_encoder: Option<SharedVideoEncoder>,
     recording_sink_id: Option<u64>,
-    stream_sink_id: Option<u64>,
     next_sink_id: u64,
     pub audio: AudioEngine,
     portal_tx: Sender<PortalEvent>,
@@ -485,7 +524,6 @@ impl Engine {
             stream: None,
             shared_encoder: None,
             recording_sink_id: None,
-            stream_sink_id: None,
             next_sink_id: 1,
             audio,
             portal_tx,
@@ -1566,7 +1604,7 @@ impl Engine {
         };
         let Some(mixed) = handle.audio_txs.first().cloned() else {
             if let Some(encoder) = self.shared_encoder.as_ref() {
-                handle.stop(encoder);
+                handle.abort(encoder);
             }
             if created_encoder {
                 self.stop_shared_encoder();
@@ -1574,8 +1612,14 @@ impl Engine {
             return Err("Stream audio pipeline missing".to_string());
         };
         self.audio.add_output_sink(sink_id, mixed, Vec::new());
-        self.stream_sink_id = Some(sink_id);
-        self.stream = Some(handle);
+        self.stream = Some(StreamHandle {
+            key: stream_key.trim().to_string(),
+            started_at: Instant::now(),
+            phase: StreamPhase::Live,
+            sink: Some(handle),
+            sink_id: Some(sink_id),
+            stall_timeout: output::stream_stall_timeout(&self.profile),
+        });
         Ok(())
     }
 
@@ -1583,18 +1627,194 @@ impl Engine {
         let Some(handle) = self.stream.take() else {
             return Err("Not streaming".to_string());
         };
-        if let Some(id) = self.stream_sink_id.take() {
+        if let Some(id) = handle.sink_id {
             self.audio.remove_output_sink(id);
         }
+        let stall_timeout = handle.stall_timeout;
+        let mut sink = handle.sink;
+        let healthy = sink
+            .as_mut()
+            .map(|s| s.check_health(Instant::now(), stall_timeout).is_ok())
+            .unwrap_or(true);
         if self.recording_uses_shared_output() {
             if let Some(encoder) = self.shared_encoder.as_ref() {
-                handle.stop(encoder);
+                if let Some(sink) = sink {
+                    if healthy {
+                        sink.stop(encoder);
+                    } else {
+                        sink.abort(encoder);
+                    }
+                }
             }
         } else if let Some(mut encoder) = self.shared_encoder.take() {
             encoder.finish();
-            handle.stop(&encoder);
+            if let Some(sink) = sink {
+                if healthy {
+                    sink.stop(&encoder);
+                } else {
+                    sink.abort(&encoder);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn release_stream_sink(&mut self) {
+        let Some(handle) = self.stream.as_mut() else {
+            return;
+        };
+        if let Some(id) = handle.sink_id.take() {
+            self.audio.remove_output_sink(id);
+        }
+        if let Some(sink) = handle.sink.take() {
+            if let Some(encoder) = self.shared_encoder.as_ref() {
+                sink.abort(encoder);
+            }
+        }
+    }
+
+    fn stream_reconnect_failed(&mut self, now: Instant, reason: &str) {
+        let mut delay = reconnect_delay(0);
+        if let Some(handle) = self.stream.as_mut() {
+            if let StreamPhase::Reconnecting {
+                attempt,
+                next_attempt_at,
+            } = &mut handle.phase
+            {
+                *attempt = attempt.saturating_add(1);
+                delay = reconnect_delay(*attempt);
+                *next_attempt_at = Some(now + delay);
+            }
+        }
+        eprintln!(
+            "camerino: stream reconnect attempt failed: {reason}; retrying in {}s",
+            delay.as_secs()
+        );
+    }
+
+    fn attempt_stream_reconnect(&mut self, now: Instant) {
+        let Some(key) = self.stream.as_ref().map(|h| h.key.clone()) else {
+            return;
+        };
+        let sink_id = self.next_sink_id;
+        let spawned = match self.shared_encoder.as_ref() {
+            Some(encoder) => output::spawn_stream_sink(&self.profile, &key, encoder, sink_id),
+            None => Err("shared encoder unavailable".to_string()),
+        };
+        let sink = match spawned {
+            Ok(sink) => sink,
+            Err(e) => {
+                self.stream_reconnect_failed(now, &e);
+                return;
+            }
+        };
+        let Some(mixed) = sink.audio_txs.first().cloned() else {
+            if let Some(encoder) = self.shared_encoder.as_ref() {
+                sink.abort(encoder);
+            }
+            self.stream_reconnect_failed(now, "stream audio pipeline missing");
+            return;
+        };
+        self.next_sink_id += 1;
+        self.audio.add_output_sink(sink_id, mixed, Vec::new());
+        if let Some(handle) = self.stream.as_mut() {
+            handle.sink = Some(sink);
+            handle.sink_id = Some(sink_id);
+            if let StreamPhase::Reconnecting {
+                next_attempt_at, ..
+            } = &mut handle.phase
+            {
+                *next_attempt_at = None;
+            }
+        }
+    }
+
+    fn poll_stream(&mut self, now: Instant) {
+        enum StreamStep {
+            None,
+            Attempt,
+            Reconnected,
+            Lost { reason: String, was_live: bool },
+        }
+        let step = {
+            let Some(handle) = self.stream.as_mut() else {
+                return;
+            };
+            match &mut handle.phase {
+                StreamPhase::Live => match handle.sink.as_mut() {
+                    Some(sink) => match sink.check_health(now, handle.stall_timeout) {
+                        Ok(()) => StreamStep::None,
+                        Err(reason) => StreamStep::Lost {
+                            reason,
+                            was_live: true,
+                        },
+                    },
+                    None => StreamStep::Lost {
+                        reason: "stream sink missing".to_string(),
+                        was_live: true,
+                    },
+                },
+                StreamPhase::Reconnecting {
+                    next_attempt_at, ..
+                } => {
+                    if let Some(sink) = handle.sink.as_mut() {
+                        match sink.check_health(now, handle.stall_timeout) {
+                            Err(reason) => StreamStep::Lost {
+                                reason,
+                                was_live: false,
+                            },
+                            Ok(()) if sink.has_started() => StreamStep::Reconnected,
+                            Ok(()) => StreamStep::None,
+                        }
+                    } else if next_attempt_at.is_some_and(|t| now >= t) {
+                        StreamStep::Attempt
+                    } else {
+                        StreamStep::None
+                    }
+                }
+            }
+        };
+        match step {
+            StreamStep::None => {}
+            StreamStep::Attempt => self.attempt_stream_reconnect(now),
+            StreamStep::Reconnected => {
+                if let Some(handle) = self.stream.as_mut() {
+                    handle.phase = StreamPhase::Live;
+                }
+                self.emit(EngineEvent::StreamReconnected);
+            }
+            StreamStep::Lost { reason, was_live } => {
+                eprintln!("camerino: stream connection lost: {reason}");
+                self.release_stream_sink();
+                let mut failed_retry_in = None;
+                if let Some(handle) = self.stream.as_mut() {
+                    if was_live {
+                        handle.phase = StreamPhase::Reconnecting {
+                            attempt: 0,
+                            next_attempt_at: Some(now + reconnect_delay(0)),
+                        };
+                    } else if let StreamPhase::Reconnecting {
+                        attempt,
+                        next_attempt_at,
+                    } = &mut handle.phase
+                    {
+                        *attempt = attempt.saturating_add(1);
+                        let delay = reconnect_delay(*attempt);
+                        *next_attempt_at = Some(now + delay);
+                        failed_retry_in = Some(delay);
+                    }
+                }
+                if let Some(delay) = failed_retry_in {
+                    eprintln!(
+                        "camerino: stream reconnect attempt failed: {reason}; retrying in {}s",
+                        delay.as_secs()
+                    );
+                }
+                if was_live {
+                    self.emit(EngineEvent::StreamReconnecting);
+                }
+            }
+        }
     }
 
     pub fn read_preview(&mut self) -> Option<(Vec<u8>, u32, u32)> {
@@ -1676,6 +1896,7 @@ impl Engine {
     pub fn tick(&mut self, now: Instant) {
         self.last_tick = now;
         self.poll_portal();
+        self.poll_stream(now);
         let outputs_active = self.has_active_outputs();
 
         if outputs_active {
@@ -2460,13 +2681,8 @@ impl Drop for Engine {
                 }
             }
         }
-        if let Some(handle) = self.stream.take() {
-            if let Some(id) = self.stream_sink_id.take() {
-                self.audio.remove_output_sink(id);
-            }
-            if let Some(encoder) = self.shared_encoder.as_ref() {
-                handle.stop(encoder);
-            }
+        if self.stream.is_some() {
+            let _ = self.stop_stream();
         }
         if let Some(encoder) = self.shared_encoder.take() {
             encoder.stop();
@@ -2483,5 +2699,39 @@ impl Drop for Engine {
             self.stinger_texture = 0;
         }
         self.audio.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_grows_and_caps() {
+        assert_eq!(reconnect_delay(0), Duration::from_secs(1));
+        assert_eq!(reconnect_delay(1), Duration::from_secs(2));
+        assert_eq!(reconnect_delay(2), Duration::from_secs(4));
+        assert_eq!(reconnect_delay(3), Duration::from_secs(8));
+        assert_eq!(reconnect_delay(4), Duration::from_secs(16));
+        assert_eq!(reconnect_delay(5), Duration::from_secs(30));
+        assert_eq!(reconnect_delay(100), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn stream_handle_reports_reconnecting_phase() {
+        let mut handle = StreamHandle {
+            key: String::new(),
+            started_at: Instant::now(),
+            phase: StreamPhase::Live,
+            sink: None,
+            sink_id: None,
+            stall_timeout: Duration::from_secs(10),
+        };
+        assert!(!handle.is_reconnecting());
+        handle.phase = StreamPhase::Reconnecting {
+            attempt: 1,
+            next_attempt_at: None,
+        };
+        assert!(handle.is_reconnecting());
     }
 }

@@ -3238,7 +3238,15 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     ui.transition_box.set_visible(studio);
 
     // Header status
-    let (rec_active, rec_paused, rec_elapsed, stream_active, stream_elapsed, profile_name) = {
+    let (
+        rec_active,
+        rec_paused,
+        rec_elapsed,
+        stream_active,
+        stream_reconnecting,
+        stream_elapsed,
+        profile_name,
+    ) = {
         let app = app_rc.borrow();
         (
             app.engine.recording.is_some(),
@@ -3253,6 +3261,11 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
                 .map(|h| h.elapsed())
                 .unwrap_or(Duration::ZERO),
             app.engine.stream.is_some(),
+            app.engine
+                .stream
+                .as_ref()
+                .map(|h| h.is_reconnecting())
+                .unwrap_or(false),
             app.engine
                 .stream
                 .as_ref()
@@ -3288,8 +3301,13 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         if !ui.stream_button.has_css_class("destructive-action") {
             ui.stream_button.add_css_class("destructive-action");
         }
+        let label = if stream_reconnecting {
+            "RECONNECTING"
+        } else {
+            "LIVE"
+        };
         ui.stream_status.set_text(&format!(
-            "LIVE {}",
+            "{label} {}",
             crate::app::fmt_duration(stream_elapsed)
         ));
     } else {

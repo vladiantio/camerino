@@ -102,6 +102,10 @@ Output that stores the composed signal in a local fragmented MP4 file.
 **Stream**:
 Output that sends the composed signal to a remote server over RTMP(S).
 
+**Stream Reconnection**:
+The automatic recovery of a Stream after its remote server connection is lost, during which the Stream stays active until stopped.
+_Avoid_: auto-reconnect, stream retry
+
 **Stream Encoder Reuse**:
 A Recording behavior where, while a Stream is active, the Recording reuses the Stream's encoded video and follows its video settings instead of encoding the video again.
 _Avoid_: Shared output, double recording

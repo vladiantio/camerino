@@ -128,6 +128,15 @@ impl App {
             match ev {
                 EngineEvent::Info(msg) => notify("Camerino", &msg),
                 EngineEvent::Error(msg) => notify("Camerino error", &msg),
+                EngineEvent::StreamReconnecting => {
+                    notify("Stream disconnected", "Reconnecting automatically");
+                }
+                EngineEvent::StreamReconnected => {
+                    notify(
+                        "Stream reconnected",
+                        "Streaming to the configured RTMP server",
+                    );
+                }
                 EngineEvent::RecordingSaved(path) => {
                     notify("Recording saved", &path.display().to_string());
                 }
@@ -516,6 +525,11 @@ impl App {
             .as_ref()
             .map(|h| h.elapsed().as_millis() as u64)
             .unwrap_or(0);
+        let stream_state = match self.engine.stream.as_ref() {
+            None => "idle",
+            Some(h) if h.is_reconnecting() => "reconnecting",
+            Some(_) => "live",
+        };
         let rec_file = self.engine.recording.as_ref().map(|h| match &h.kind {
             crate::engine::output::OutputKind::Recording { path } => path.display().to_string(),
         });
@@ -543,6 +557,7 @@ impl App {
             "recording_elapsed_ms": rec_elapsed,
             "recording_file": rec_file,
             "streaming": self.engine.stream.is_some(),
+            "stream_state": stream_state,
             "stream_elapsed_ms": stream_elapsed,
             "studio_mode": self.profile.studio_mode,
             "preview_scene": preview_name,
@@ -625,6 +640,12 @@ impl App {
         let state = TrayState {
             recording: self.engine.recording.is_some(),
             streaming: self.engine.stream.is_some(),
+            stream_reconnecting: self
+                .engine
+                .stream
+                .as_ref()
+                .map(|h| h.is_reconnecting())
+                .unwrap_or(false),
             recording_time: fmt_duration(
                 self.engine
                     .recording

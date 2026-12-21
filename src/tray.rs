@@ -16,6 +16,7 @@ pub enum TrayAction {
 pub struct TrayState {
     pub recording: bool,
     pub streaming: bool,
+    pub stream_reconnecting: bool,
     pub recording_time: String,
     pub streaming_time: String,
 }
@@ -26,14 +27,16 @@ struct CamerinoTray {
 }
 
 fn tooltip_text(state: &TrayState) -> String {
+    let stream_text = if state.stream_reconnecting {
+        format!("Reconnecting {}", state.streaming_time)
+    } else {
+        format!("Streaming {}", state.streaming_time)
+    };
     match (state.recording, state.streaming) {
         (false, false) => "Idle".to_string(),
         (true, false) => format!("Recording {}", state.recording_time),
-        (false, true) => format!("Streaming {}", state.streaming_time),
-        (true, true) => format!(
-            "Recording {} · Streaming {}",
-            state.recording_time, state.streaming_time
-        ),
+        (false, true) => stream_text,
+        (true, true) => format!("Recording {} · {}", state.recording_time, stream_text),
     }
 }
 
@@ -339,5 +342,33 @@ fn draw_badge_stream(buf: &mut [u8], size: i32, cx: f32, cy: f32, color: (f32, f
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_shows_reconnecting_state() {
+        let idle = TrayState::default();
+        assert_eq!(tooltip_text(&idle), "Idle");
+        let streaming = TrayState {
+            streaming: true,
+            streaming_time: "00:12".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(tooltip_text(&streaming), "Streaming 00:12");
+        let reconnecting = TrayState {
+            stream_reconnecting: true,
+            ..streaming
+        };
+        assert_eq!(tooltip_text(&reconnecting), "Reconnecting 00:12");
+        let both = TrayState {
+            recording: true,
+            recording_time: "01:00".to_string(),
+            ..reconnecting
+        };
+        assert_eq!(tooltip_text(&both), "Recording 01:00 · Reconnecting 00:12");
     }
 }
