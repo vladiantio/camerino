@@ -69,7 +69,7 @@ Named profiles live in `~/.config/camerino/profiles/<name>.toml` (created with `
 - The first run creates the `default` profile with an empty `Scene 1`.
 - Switching profiles is refused while a recording or stream is active (CLI and GUI both report an error).
 - Create, duplicate, rename and delete profiles in **Preferences**; list and switch them from the CLI.
-- A profile's recording settings default to fragmented MP4 (`h264_nvenc`, CQ 20, 60 fps), files in `~/Videos/camerino/camerino-YYYY-MM-DD_HH-MM-SS.mp4`; streaming defaults to H.264 NVENC 1920×1080@60, CBR 6000 kbps, keyframe 2 s, AAC 160 kbps.
+- A profile's recording settings default to fragmented MP4 (`h264_nvenc`, CQ 20, canvas resolution and FPS via 0×0/0, files in `~/Videos/camerino/camerino-YYYY-MM-DD_HH-MM-SS.mp4`); streaming defaults to H.264 NVENC, canvas resolution and FPS (0×0/0, follows the canvas), CBR 6000 kbps, keyframe 2 s, AAC 160 kbps.
 - Audio channels can be system audio (a PipeWire sink monitor), microphones, Media source audio, or the shared Browser audio channel. Filters (`Noise Gate`, `Noise Suppression` via RNNoise, `Compressor`) can be reordered per channel.
 
 ## CLI

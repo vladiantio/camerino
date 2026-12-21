@@ -1,5 +1,6 @@
 use crate::app::{outputs_active, App};
 use crate::config::{self, AudioChannelKind, FilterConfig, GlobalConfig, SourceKind, WindowClose};
+use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -1712,14 +1713,22 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     let rec_cq = spin_new(0.0, 51.0, 1.0, 0);
     rec_cq.set_value(profile.recording.cq as f64);
     attach_row(&rec_grid, 3, "Quality (CQ/CRF)", &rec_cq);
-    let rec_fps = spin_new(1.0, 120.0, 1.0, 0);
+    let rec_fps = spin_new(0.0, 120.0, 1.0, 0);
     rec_fps.set_value(profile.recording.fps as f64);
-    attach_row(&rec_grid, 4, "FPS", &rec_fps);
+    attach_row(&rec_grid, 4, "FPS (0 = canvas)", &rec_fps);
     let rec_w = spin_new(0.0, 7680.0, 16.0, 0);
-    rec_w.set_value(profile.recording.width as f64);
+    rec_w.set_value(if profile.recording.width >= MIN_OUTPUT_WIDTH {
+        profile.recording.width as f64
+    } else {
+        0.0
+    });
     attach_row(&rec_grid, 5, "Width (0 = canvas)", &rec_w);
     let rec_h = spin_new(0.0, 4320.0, 16.0, 0);
-    rec_h.set_value(profile.recording.height as f64);
+    rec_h.set_value(if profile.recording.height >= MIN_OUTPUT_HEIGHT {
+        profile.recording.height as f64
+    } else {
+        0.0
+    });
     attach_row(&rec_grid, 6, "Height (0 = canvas)", &rec_h);
     let rec_ab = spin_new(32.0, 512.0, 8.0, 0);
     rec_ab.set_value(profile.recording.audio_bitrate_kbps as f64);
@@ -1756,15 +1765,23 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         .unwrap_or(0);
     st_codec.set_selected(st_codec_idx as u32);
     attach_row(&st_grid, 2, "Video codec", &st_codec);
-    let st_w = spin_new(160.0, 7680.0, 16.0, 0);
-    st_w.set_value(profile.stream.width as f64);
-    attach_row(&st_grid, 3, "Width", &st_w);
-    let st_h = spin_new(90.0, 4320.0, 16.0, 0);
-    st_h.set_value(profile.stream.height as f64);
-    attach_row(&st_grid, 4, "Height", &st_h);
-    let st_fps = spin_new(1.0, 120.0, 1.0, 0);
+    let st_w = spin_new(0.0, 7680.0, 16.0, 0);
+    st_w.set_value(if profile.stream.width >= MIN_OUTPUT_WIDTH {
+        profile.stream.width as f64
+    } else {
+        0.0
+    });
+    attach_row(&st_grid, 3, "Width (0 = canvas)", &st_w);
+    let st_h = spin_new(0.0, 4320.0, 16.0, 0);
+    st_h.set_value(if profile.stream.height >= MIN_OUTPUT_HEIGHT {
+        profile.stream.height as f64
+    } else {
+        0.0
+    });
+    attach_row(&st_grid, 4, "Height (0 = canvas)", &st_h);
+    let st_fps = spin_new(0.0, 120.0, 1.0, 0);
     st_fps.set_value(profile.stream.fps as f64);
-    attach_row(&st_grid, 5, "FPS", &st_fps);
+    attach_row(&st_grid, 5, "FPS (0 = canvas)", &st_fps);
     let st_br = spin_new(500.0, 60000.0, 100.0, 0);
     st_br.set_value(profile.stream.bitrate_kbps as f64);
     attach_row(&st_grid, 6, "Bitrate (kbps)", &st_br);
@@ -1973,16 +1990,36 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                 codec_ids[rec_codec.selected() as usize % codec_ids.len()].to_string();
             app.profile.recording.cq = rec_cq.value() as u32;
             app.profile.recording.fps = rec_fps.value() as u32;
-            app.profile.recording.width = rec_w.value() as u32;
-            app.profile.recording.height = rec_h.value() as u32;
+            let rec_w_val = rec_w.value() as u32;
+            app.profile.recording.width = if rec_w_val >= MIN_OUTPUT_WIDTH {
+                rec_w_val
+            } else {
+                0
+            };
+            let rec_h_val = rec_h.value() as u32;
+            app.profile.recording.height = if rec_h_val >= MIN_OUTPUT_HEIGHT {
+                rec_h_val
+            } else {
+                0
+            };
             app.profile.recording.audio_bitrate_kbps = rec_ab.value() as u32;
             app.profile.recording.separate_audio_tracks = rec_tracks.is_active();
             app.profile.stream.url = url_entry.text().to_string();
             app.profile.stream.key = key_entry.text().to_string();
             app.profile.stream.codec =
                 codec_ids[st_codec.selected() as usize % codec_ids.len()].to_string();
-            app.profile.stream.width = st_w.value() as u32;
-            app.profile.stream.height = st_h.value() as u32;
+            let st_w_val = st_w.value() as u32;
+            app.profile.stream.width = if st_w_val >= MIN_OUTPUT_WIDTH {
+                st_w_val
+            } else {
+                0
+            };
+            let st_h_val = st_h.value() as u32;
+            app.profile.stream.height = if st_h_val >= MIN_OUTPUT_HEIGHT {
+                st_h_val
+            } else {
+                0
+            };
             app.profile.stream.fps = st_fps.value() as u32;
             app.profile.stream.bitrate_kbps = st_br.value() as u32;
             app.profile.stream.keyframe_seconds = st_kf.value() as u32;

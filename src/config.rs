@@ -438,7 +438,7 @@ pub struct RecordingConfig {
     pub codec: String,
     #[serde(default = "default_record_cq")]
     pub cq: u32,
-    #[serde(default = "default_canvas_fps")]
+    #[serde(default)]
     pub fps: u32,
     #[serde(default)]
     pub width: u32,
@@ -470,7 +470,7 @@ impl Default for RecordingConfig {
             filename_pattern: default_recording_pattern(),
             codec: default_h264_encoder(),
             cq: default_record_cq(),
-            fps: default_canvas_fps(),
+            fps: 0,
             width: 0,
             height: 0,
             audio_bitrate_kbps: default_record_audio_kbps(),
@@ -487,11 +487,11 @@ pub struct StreamConfig {
     pub key: String,
     #[serde(default = "default_h264_encoder")]
     pub codec: String,
-    #[serde(default = "default_canvas_width")]
+    #[serde(default)]
     pub width: u32,
-    #[serde(default = "default_canvas_height")]
+    #[serde(default)]
     pub height: u32,
-    #[serde(default = "default_canvas_fps")]
+    #[serde(default)]
     pub fps: u32,
     #[serde(default = "default_stream_kbps")]
     pub bitrate_kbps: u32,
@@ -517,9 +517,9 @@ impl Default for StreamConfig {
             url: String::new(),
             key: String::new(),
             codec: default_h264_encoder(),
-            width: default_canvas_width(),
-            height: default_canvas_height(),
-            fps: default_canvas_fps(),
+            width: 0,
+            height: 0,
+            fps: 0,
             bitrate_kbps: default_stream_kbps(),
             keyframe_seconds: default_keyframe_seconds(),
             audio_bitrate_kbps: default_stream_audio_kbps(),
@@ -881,6 +881,10 @@ mod tests {
         assert_eq!(parsed.scenes[0].name, "Scene 1");
         assert_eq!(parsed.canvas.width, 1920);
         assert_eq!(parsed.recording.codec, "h264_nvenc");
+        assert_eq!(parsed.recording.fps, 0);
+        assert_eq!(parsed.stream.width, 0);
+        assert_eq!(parsed.stream.height, 0);
+        assert_eq!(parsed.stream.fps, 0);
         assert_eq!(parsed.stream.bitrate_kbps, 6000);
     }
 

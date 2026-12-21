@@ -349,25 +349,39 @@ fn pad_to_four(n: u32) -> u32 {
     }
 }
 
+/// Smallest output dimensions accepted by all supported encoders (including NVENC HEVC).
+/// Configured values below these limits are treated as "use canvas".
+pub const MIN_OUTPUT_WIDTH: u32 = 160;
+pub const MIN_OUTPUT_HEIGHT: u32 = 90;
+
+fn resolve_output_dimension(configured: u32, canvas: u32, minimum: u32) -> u32 {
+    let value = if configured >= minimum {
+        configured
+    } else {
+        canvas.max(minimum)
+    };
+    pad_to_four(value.max(minimum))
+}
+
+fn resolve_fps(configured: u32, canvas_fps: u32) -> u32 {
+    if configured == 0 {
+        canvas_fps.max(1)
+    } else {
+        configured
+    }
+}
+
 pub fn start_recording(
     profile: &Profile,
     track_channels: Vec<(String, String)>, // (id, name) for optional separate tracks
 ) -> Result<OutputHandle, String> {
     let rec = &profile.recording;
     let canvas = &profile.canvas;
-    let out_w = if rec.width > 0 {
-        rec.width
-    } else {
-        canvas.width
-    };
-    let out_h = if rec.height > 0 {
-        rec.height
-    } else {
-        canvas.height
-    };
-    let out_w = pad_to_four(out_w.max(2));
-    let out_h = pad_to_four(out_h.max(2));
-    let fps = rec.fps.max(1);
+    let in_w = canvas.width.max(2);
+    let in_h = canvas.height.max(2);
+    let out_w = resolve_output_dimension(rec.width, in_w, MIN_OUTPUT_WIDTH);
+    let out_h = resolve_output_dimension(rec.height, in_h, MIN_OUTPUT_HEIGHT);
+    let fps = resolve_fps(rec.fps, canvas.fps);
 
     let dir = recording_directory(rec);
     fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
@@ -392,7 +406,7 @@ pub fn start_recording(
         "-pixel_format".into(),
         "rgba".into(),
         "-video_size".into(),
-        format!("{}x{}", canvas.width, canvas.height),
+        format!("{in_w}x{in_h}"),
         "-framerate".into(),
         fps.to_string(),
         "-i".into(),
@@ -411,18 +425,15 @@ pub fn start_recording(
         ]);
     }
     args.extend(["-map".into(), "0:v:0".into()]);
-    if out_w != pad_to_four(canvas.width) || out_h != pad_to_four(canvas.height) {
-        // Always scale explicitly when target differs from canvas (even unaligned sizes).
-        if out_w != canvas.width || out_h != canvas.height {
-            args.extend(["-vf".into(), format!("scale={out_w}:{out_h}:flags=bicubic")]);
-        }
+    if out_w != in_w || out_h != in_h {
+        args.extend(["-vf".into(), format!("scale={out_w}:{out_h}:flags=bicubic")]);
     }
     append_video_codec_args(
         &mut args,
         &rec.codec,
         true,
         fps,
-        rec.fps.max(1) / fps.max(1) * 2,
+        2,
         rec.audio_bitrate_kbps,
         rec.cq,
     );
@@ -459,6 +470,8 @@ pub fn start_recording(
     args.extend([
         "-movflags".into(),
         "+frag_keyframe+empty_moov+default_base_moof".into(),
+        "-flush_packets".into(),
+        "1".into(),
         "-f".into(),
         "mp4".into(),
         "-y".into(),
@@ -537,9 +550,11 @@ pub fn start_stream(profile: &Profile) -> Result<OutputHandle, String> {
     } else {
         format!("{}/{}", url.trim_end_matches('/'), key)
     };
-    let out_w = pad_to_four(stream.width.max(2));
-    let out_h = pad_to_four(stream.height.max(2));
-    let fps = stream.fps.max(1);
+    let in_w = canvas.width.max(2);
+    let in_h = canvas.height.max(2);
+    let out_w = resolve_output_dimension(stream.width, in_w, MIN_OUTPUT_WIDTH);
+    let out_h = resolve_output_dimension(stream.height, in_h, MIN_OUTPUT_HEIGHT);
+    let fps = resolve_fps(stream.fps, canvas.fps);
 
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -550,7 +565,7 @@ pub fn start_stream(profile: &Profile) -> Result<OutputHandle, String> {
         "-pixel_format".into(),
         "rgba".into(),
         "-video_size".into(),
-        format!("{}x{}", canvas.width, canvas.height),
+        format!("{in_w}x{in_h}"),
         "-framerate".into(),
         fps.to_string(),
         "-i".into(),
@@ -566,7 +581,7 @@ pub fn start_stream(profile: &Profile) -> Result<OutputHandle, String> {
         "-map".into(),
         "0:v:0".into(),
     ];
-    if out_w != canvas.width || out_h != canvas.height {
+    if out_w != in_w || out_h != in_h {
         args.extend(["-vf".into(), format!("scale={out_w}:{out_h}:flags=bicubic")]);
     }
     append_video_codec_args(
@@ -681,4 +696,67 @@ pub fn unique_recording_path(dir: &Path, rec: &RecordingConfig) -> PathBuf {
         }
     }
     candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_configured_dimensions_fall_back_to_canvas() {
+        assert_eq!(resolve_output_dimension(32, 1920, MIN_OUTPUT_WIDTH), 1920);
+        assert_eq!(resolve_output_dimension(0, 1920, MIN_OUTPUT_WIDTH), 1920);
+        assert_eq!(resolve_output_dimension(0, 1080, MIN_OUTPUT_HEIGHT), 1080);
+        assert_eq!(resolve_output_dimension(1280, 1920, MIN_OUTPUT_WIDTH), 1280);
+        assert_eq!(resolve_output_dimension(720, 1080, MIN_OUTPUT_HEIGHT), 720);
+        // Tiny canvases are clamped to the encoder minimum and padded to a multiple of four.
+        assert_eq!(resolve_output_dimension(0, 2, MIN_OUTPUT_HEIGHT), 92);
+    }
+
+    #[test]
+    fn zero_configured_fps_follows_canvas() {
+        assert_eq!(resolve_fps(0, 60), 60);
+        assert_eq!(resolve_fps(0, 0), 1);
+        assert_eq!(resolve_fps(30, 60), 30);
+    }
+
+    #[test]
+    fn recording_is_not_empty() {
+        let mut profile = Profile::default();
+        profile.canvas.width = 320;
+        profile.canvas.height = 180;
+        profile.canvas.fps = 30;
+        let dir = std::env::temp_dir().join(format!("camerino-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        profile.recording.directory = dir.to_string_lossy().into_owned();
+        // Values below the encoder minimum must not break the output.
+        profile.recording.width = 32;
+        profile.recording.height = 0;
+        profile.recording.fps = 30;
+        profile.recording.codec = "libx264".to_string();
+        let handle = start_recording(&profile, Vec::new()).unwrap();
+        let path = match &handle.kind {
+            OutputKind::Recording { path } => path.clone(),
+            _ => panic!("expected recording output"),
+        };
+        let frame = Arc::new(vec![128u8; 320 * 180 * 4]);
+        let audio = vec![0.0f32; 960 * 2];
+        for i in 0..15 {
+            handle.send_video(frame.clone());
+            let _ = handle.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(10));
+            if i == 14 {
+                let mid = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                assert!(
+                    mid > 0,
+                    "recording stayed empty while running: {}",
+                    path.display()
+                );
+            }
+        }
+        handle.stop();
+        let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(len > 0, "recording is empty: {}", path.display());
+    }
 }
