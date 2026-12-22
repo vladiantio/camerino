@@ -66,6 +66,7 @@ pub struct Ui {
     stream_status: gtk4::Label,
     profile_label: gtk4::Label,
     studio_toggle: gtk4::ToggleButton,
+    preview_toggle: gtk4::ToggleButton,
     undo_button: gtk4::Button,
     redo_button: gtk4::Button,
     scenes_list: gtk4::ListBox,
@@ -74,6 +75,10 @@ pub struct Ui {
     source_ids: Rc<RefCell<Vec<String>>>,
     preview_picture: gtk4::Picture,
     program_picture: gtk4::Picture,
+    preview_backdrop: gtk4::Box,
+    preview_disabled_controls: gtk4::Box,
+    program_backdrop: gtk4::Box,
+    program_disabled_controls: gtk4::Box,
     program_pane: gtk4::Box,
     preview_title: gtk4::Label,
     program_title: gtk4::Label,
@@ -87,6 +92,7 @@ pub struct Ui {
     pub toast_overlay: adw::ToastOverlay,
     syncing_lists: Rc<Cell<bool>>,
     syncing_toggle: Rc<Cell<bool>>,
+    syncing_preview_toggle: Rc<Cell<bool>>,
     syncing_transition: Rc<Cell<bool>>,
     drag_state: Rc<RefCell<DragState>>,
     inspector_status: Rc<RefCell<Option<(String, gtk4::Label)>>>,
@@ -98,6 +104,7 @@ pub struct Ui {
     last_selected_source: Option<String>,
     last_selected_channel: Option<String>,
     last_studio: bool,
+    last_preview_enabled: bool,
     last_preview_tick: Instant,
     last_meter_tick: Instant,
     last_slow_tick: Instant,
@@ -178,6 +185,79 @@ fn bounds_align_from_indices(row: usize, col: usize) -> (HorizontalAlign, Vertic
 
 fn toast(overlay: &adw::ToastOverlay, msg: &str) {
     overlay.add_toast(adw::Toast::new(msg));
+}
+
+fn update_preview_toggle(toggle: &gtk4::ToggleButton, enabled: bool) {
+    toggle.set_active(enabled);
+    toggle.set_icon_name(if enabled {
+        "view-reveal-symbolic"
+    } else {
+        "view-conceal-symbolic"
+    });
+    toggle.set_tooltip_text(Some(if enabled {
+        "Disable Canvas preview"
+    } else {
+        "Enable Canvas preview"
+    }));
+}
+
+fn set_preview_enabled(app_rc: &Rc<RefCell<App>>, enabled: bool) -> Result<(), String> {
+    let global_copy = {
+        let mut app = app_rc.borrow_mut();
+        app.global.preview.enabled = enabled;
+        let preview_cfg = app.global.preview.clamped();
+        app.global.preview = preview_cfg.clone();
+        app.engine.set_preview_config(&preview_cfg);
+        app.global.clone()
+    };
+    config::save_global(&global_copy)
+}
+
+fn preview_disabled_backdrop() -> gtk4::Box {
+    let backdrop = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    backdrop.add_css_class("preview-disabled-backdrop");
+    backdrop.set_hexpand(true);
+    backdrop.set_vexpand(true);
+    backdrop
+}
+
+fn build_preview_disabled_controls(
+    app_rc: &Rc<RefCell<App>>,
+    overlay: &adw::ToastOverlay,
+) -> gtk4::Box {
+    let controls = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    controls.set_halign(gtk4::Align::Center);
+    controls.set_valign(gtk4::Align::Center);
+    let label = gtk4::Label::new(Some("Preview disabled"));
+    label.add_css_class("dim-label");
+    let button = gtk4::Button::with_label("Enable preview");
+    controls.append(&label);
+    controls.append(&button);
+    {
+        let app_rc = app_rc.clone();
+        let overlay = overlay.clone();
+        button.connect_clicked(move |_| {
+            if let Err(e) = set_preview_enabled(&app_rc, true) {
+                toast(&overlay, &format!("Failed to save global config: {e}"));
+            }
+        });
+    }
+    controls
+}
+
+fn apply_preview_enabled_ui(ui: &Ui, enabled: bool) {
+    let disabled = !enabled;
+    ui.preview_backdrop.set_visible(disabled);
+    ui.preview_disabled_controls.set_visible(disabled);
+    ui.program_backdrop.set_visible(disabled);
+    ui.program_disabled_controls.set_visible(disabled);
+    if disabled {
+        ui.preview_picture
+            .set_paintable(None::<&gtk4::gdk::Texture>);
+        ui.program_picture
+            .set_paintable(None::<&gtk4::gdk::Texture>);
+        ui.editor_overlay.queue_draw();
+    }
 }
 
 /// Closes the current coalescing burst when a widget loses keyboard focus.
@@ -967,6 +1047,9 @@ fn apply_drag_at(
         (d.mode, id, d.start_canvas, d.orig)
     };
     let mut app = app_rc.borrow_mut();
+    if !app.global.preview.enabled {
+        return false;
+    }
     let scene_id = app.editor_scene_id();
     let cw = app.profile.canvas.width as f64;
     let ch = app.profile.canvas.height as f64;
@@ -2691,6 +2774,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     content.append(&preview_title);
     let preview_grid = helper_grid();
     let preview = global.preview.clamped();
+    let preview_enabled_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let preview_enabled_lbl = gtk4::Label::new(Some("Enable Canvas preview"));
+    preview_enabled_lbl.set_xalign(0.0);
+    preview_enabled_lbl.set_hexpand(true);
+    let preview_enabled = gtk4::Switch::new();
+    preview_enabled.set_active(preview.enabled);
+    preview_enabled_row.append(&preview_enabled_lbl);
+    preview_enabled_row.append(&preview_enabled);
+    preview_grid.attach(&preview_enabled_row, 0, 0, 2, 1);
     let preview_w = spin_new(
         config::MIN_PREVIEW_WIDTH as f64,
         config::MAX_PREVIEW_WIDTH as f64,
@@ -2698,7 +2790,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         0,
     );
     preview_w.set_value(preview.max_width as f64);
-    attach_row(&preview_grid, 0, "Max width (px)", &preview_w);
+    attach_row(&preview_grid, 1, "Max width (px)", &preview_w);
     let preview_h = spin_new(
         config::MIN_PREVIEW_HEIGHT as f64,
         config::MAX_PREVIEW_HEIGHT as f64,
@@ -2706,15 +2798,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         0,
     );
     preview_h.set_value(preview.max_height as f64);
-    attach_row(&preview_grid, 1, "Max height (px)", &preview_h);
+    attach_row(&preview_grid, 2, "Max height (px)", &preview_h);
     let preview_note = gtk4::Label::new(Some(
-        "Fits the Canvas preview into this box while preserving its aspect ratio (never larger than the Canvas). Applies to the Preview and Program panes; Outputs are not affected.",
+        "Fits the Canvas preview into this box while preserving its aspect ratio (never larger than the Canvas). Applies to the Preview and Program panes; Outputs are not affected. When disabled, the panes show a placeholder and editing remains available.",
     ));
     preview_note.set_xalign(0.0);
     preview_note.set_hexpand(true);
     preview_note.set_wrap(true);
     preview_note.add_css_class("dim-label");
-    preview_grid.attach(&preview_note, 0, 2, 2, 1);
+    preview_grid.attach(&preview_note, 0, 3, 2, 1);
     content.append(&preview_grid);
 
     // Snapping (global)
@@ -2963,6 +3055,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let key_entry = key_entry.clone();
         let key_remove_requested = key_remove_requested.clone();
         let cs_switch = cs_switch.clone();
+        let preview_enabled = preview_enabled.clone();
         let snap_enabled = snap_enabled.clone();
         let snap_canvas = snap_canvas.clone();
         let snap_placements = snap_placements.clone();
@@ -3055,6 +3148,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.global.tray.headless = ht_switch.is_active();
             app.global.confirm_stream_start = cs_switch.is_active();
             let preview_cfg = config::PreviewConfig {
+                enabled: preview_enabled.is_active(),
                 max_width: preview_w.value() as u32,
                 max_height: preview_h.value() as u32,
             }
@@ -3168,14 +3262,32 @@ fn populate_source_popover(
 }
 
 pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
-    let (application, initial_studio, profile_name) = {
+    let (application, initial_studio, profile_name, initial_preview_enabled) = {
         let app = app_rc.borrow();
         let app_obj = app
             .application
             .clone()
             .expect("application must be set before building UI");
-        (app_obj, app.profile.studio_mode, app.profile_name.clone())
+        (
+            app_obj,
+            app.profile.studio_mode,
+            app.profile_name.clone(),
+            app.global.preview.enabled,
+        )
     };
+    {
+        let provider = gtk4::CssProvider::new();
+        provider.load_from_string(
+            ".preview-disabled-backdrop { background-color: rgba(128, 128, 128, 0.16); border-radius: 6px; }",
+        );
+        if let Some(display) = gtk4::gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    }
     let window = adw::ApplicationWindow::new(&application);
     window.set_title(Some("Camerino"));
     window.set_default_width(1280);
@@ -3207,6 +3319,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     let studio_toggle = gtk4::ToggleButton::with_label("Studio Mode");
     studio_toggle.set_active(initial_studio);
     studio_toggle.set_tooltip_text(Some("Toggle Preview/Program studio mode"));
+    let preview_toggle = gtk4::ToggleButton::new();
+    update_preview_toggle(&preview_toggle, initial_preview_enabled);
     let prefs_button = gtk4::Button::from_icon_name("preferences-system-symbolic");
     prefs_button.set_tooltip_text(Some("Preferences"));
     let quit_button = gtk4::Button::from_icon_name("application-exit-symbolic");
@@ -3219,6 +3333,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     redo_button.set_sensitive(false);
     header.pack_end(&quit_button);
     header.pack_end(&prefs_button);
+    header.pack_end(&preview_toggle);
     header.pack_end(&studio_toggle);
     header.pack_end(&redo_button);
     header.pack_end(&undo_button);
@@ -3333,9 +3448,15 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     editor_overlay.set_hexpand(true);
     editor_overlay.set_vexpand(true);
     editor_overlay.set_can_target(true);
+    let preview_backdrop = preview_disabled_backdrop();
+    preview_backdrop.set_visible(!initial_preview_enabled);
+    let preview_disabled_controls = build_preview_disabled_controls(app_rc, &toast_overlay);
+    preview_disabled_controls.set_visible(!initial_preview_enabled);
     let preview_overlay = gtk4::Overlay::new();
     preview_overlay.set_child(Some(&preview_picture));
+    preview_overlay.add_overlay(&preview_backdrop);
     preview_overlay.add_overlay(&editor_overlay);
+    preview_overlay.add_overlay(&preview_disabled_controls);
     preview_overlay.set_vexpand(true);
     preview_overlay.set_hexpand(true);
     preview_pane.append(&preview_title);
@@ -3354,8 +3475,18 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     program_picture.set_hexpand(true);
     program_picture.set_vexpand(true);
     program_picture.set_size_request(300, 170);
+    let program_backdrop = preview_disabled_backdrop();
+    program_backdrop.set_visible(!initial_preview_enabled);
+    let program_disabled_controls = build_preview_disabled_controls(app_rc, &toast_overlay);
+    program_disabled_controls.set_visible(!initial_preview_enabled);
+    let program_overlay = gtk4::Overlay::new();
+    program_overlay.set_child(Some(&program_picture));
+    program_overlay.add_overlay(&program_backdrop);
+    program_overlay.add_overlay(&program_disabled_controls);
+    program_overlay.set_hexpand(true);
+    program_overlay.set_vexpand(true);
     program_pane.append(&program_title);
-    program_pane.append(&program_picture);
+    program_pane.append(&program_overlay);
     panes_box.append(&program_pane);
     center.append(&panes_box);
 
@@ -3540,6 +3671,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         stream_status: stream_status.clone(),
         profile_label: profile_label.clone(),
         studio_toggle: studio_toggle.clone(),
+        preview_toggle: preview_toggle.clone(),
         undo_button: undo_button.clone(),
         redo_button: redo_button.clone(),
         scenes_list: scenes_list.clone(),
@@ -3548,6 +3680,10 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         source_ids: Rc::new(RefCell::new(Vec::new())),
         preview_picture: preview_picture.clone(),
         program_picture: program_picture.clone(),
+        preview_backdrop: preview_backdrop.clone(),
+        preview_disabled_controls: preview_disabled_controls.clone(),
+        program_backdrop: program_backdrop.clone(),
+        program_disabled_controls: program_disabled_controls.clone(),
         program_pane: program_pane.clone(),
         preview_title: preview_title.clone(),
         program_title: program_title.clone(),
@@ -3561,6 +3697,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         toast_overlay: toast_overlay.clone(),
         syncing_lists: Rc::new(Cell::new(false)),
         syncing_toggle: Rc::new(Cell::new(false)),
+        syncing_preview_toggle: Rc::new(Cell::new(false)),
         syncing_transition: Rc::new(Cell::new(false)),
         drag_state: Rc::new(RefCell::new(DragState::default())),
         inspector_status: Rc::new(RefCell::new(None)),
@@ -3572,6 +3709,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         last_selected_source: None,
         last_selected_channel: None,
         last_studio: !initial_studio,
+        last_preview_enabled: initial_preview_enabled,
         last_preview_tick: Instant::now() - Duration::from_secs(1),
         last_meter_tick: Instant::now() - Duration::from_secs(1),
         last_slow_tick: Instant::now() - Duration::from_secs(1),
@@ -3634,6 +3772,21 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             if app.profile.studio_mode != btn.is_active() {
                 app.profile.studio_mode = btn.is_active();
                 app.commit_profile_raw();
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let syncing = ui.syncing_preview_toggle.clone();
+        let overlay = toast_overlay.clone();
+        preview_toggle.connect_toggled(move |btn| {
+            if syncing.get() {
+                return;
+            }
+            let enabled = btn.is_active();
+            update_preview_toggle(btn, enabled);
+            if let Err(e) = set_preview_enabled(&app_rc, enabled) {
+                toast(&overlay, &format!("Failed to save global config: {e}"));
             }
         });
     }
@@ -3912,7 +4065,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let drag = ui.drag_state.clone();
         editor_overlay.set_draw_func(move |_, cr, w, h| {
             let guides = drag.borrow().guides;
-            let (placement, canvas_w, canvas_h) = {
+            let (placement, canvas_w, canvas_h, preview_enabled) = {
                 let app = app_rc.borrow();
                 let editor_scene = app.editor_scene_id();
                 let placement = app
@@ -3928,8 +4081,12 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     placement,
                     app.profile.canvas.width as f64,
                     app.profile.canvas.height as f64,
+                    app.global.preview.enabled,
                 )
             };
+            if !preview_enabled {
+                return;
+            }
             let Some(src) = placement else { return };
             let aw = w as f64;
             let ah = h as f64;
@@ -3974,6 +4131,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let drag_pressed = drag.clone();
         let area_pressed = area.clone();
         gesture.connect_pressed(move |_, _n, px, py| {
+            if !app_rc_pressed.borrow().global.preview.enabled {
+                return;
+            }
             let (source_hit, selected_before) = {
                 let mut app = app_rc_pressed.borrow_mut();
                 let editor_scene = if app.profile.studio_mode {
@@ -4060,6 +4220,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let area = editor_overlay.clone();
         let motion = gtk4::EventControllerMotion::new();
         motion.connect_motion(move |_, px, py| {
+            if !app_rc.borrow().global.preview.enabled {
+                return;
+            }
             let (active, dragging, start_widget) = {
                 let d = drag.borrow();
                 (d.active, d.dragging, d.start_widget)
@@ -4254,7 +4417,16 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         return;
     };
 
-    let (rev, preview_id, program_id, studio, selected_source, selected_channel, profile_snapshot) = {
+    let (
+        rev,
+        preview_id,
+        program_id,
+        studio,
+        selected_source,
+        selected_channel,
+        preview_enabled,
+        profile_snapshot,
+    ) = {
         let app = app_rc.borrow();
         (
             app.profile_rev,
@@ -4263,6 +4435,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             app.profile.studio_mode,
             app.selected_source_id.clone(),
             app.selected_audio_channel.clone(),
+            app.global.preview.enabled,
             app.profile.clone(),
         )
     };
@@ -4307,6 +4480,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         ui.last_editor_scene = editor_scene_id.clone();
         ui.last_editor_scene_sources = editor_sources.clone();
         ui.last_studio = studio;
+        ui.editor_overlay.queue_draw();
     }
     if rev_changed || ui.last_selected_channel != selected_channel {
         rebuild_mixer(&ui, app_rc);
@@ -4321,6 +4495,14 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     }
     ui.program_pane.set_visible(studio);
     ui.transition_box.set_visible(studio);
+    if preview_enabled != ui.last_preview_enabled {
+        ui.last_preview_enabled = preview_enabled;
+        apply_preview_enabled_ui(&ui, preview_enabled);
+        ui.syncing_preview_toggle.set(true);
+        update_preview_toggle(&ui.preview_toggle, preview_enabled);
+        ui.syncing_preview_toggle.set(false);
+        ui.editor_overlay.queue_draw();
+    }
 
     // Undo/Redo header buttons
     {
@@ -4476,8 +4658,11 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     }
 
     let visible_now = app_rc.borrow().window_visible;
-    // Preview textures (~30 fps), only while the window is visible.
-    if visible_now && now.duration_since(ui.last_preview_tick) >= Duration::from_millis(33) {
+    // Preview textures (~30 fps), only while the window is visible and Canvas preview is enabled.
+    if visible_now
+        && preview_enabled
+        && now.duration_since(ui.last_preview_tick) >= Duration::from_millis(33)
+    {
         ui.last_preview_tick = now;
         let (changed, pv, prog) = {
             let mut app = app_rc.borrow_mut();

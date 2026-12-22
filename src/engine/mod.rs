@@ -3158,6 +3158,7 @@ mod tests {
         assert_eq!(preview_dims(160, 90, &default), (160, 90));
 
         let high = PreviewConfig {
+            enabled: true,
             max_width: 1920,
             max_height: 1080,
         };
@@ -3166,6 +3167,7 @@ mod tests {
         assert_eq!(preview_dims(1080, 1920, &high), (608, 1080));
 
         let clamped = PreviewConfig {
+            enabled: true,
             max_width: 0,
             max_height: 99999,
         };

@@ -38,6 +38,8 @@ pub const MAX_PREVIEW_HEIGHT: u32 = 1080;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PreviewConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default = "default_preview_max_width")]
     pub max_width: u32,
     #[serde(default = "default_preview_max_height")]
@@ -47,6 +49,7 @@ pub struct PreviewConfig {
 impl Default for PreviewConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             max_width: default_preview_max_width(),
             max_height: default_preview_max_height(),
         }
@@ -56,6 +59,7 @@ impl Default for PreviewConfig {
 impl PreviewConfig {
     pub fn clamped(&self) -> Self {
         Self {
+            enabled: self.enabled,
             max_width: self.max_width.clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH),
             max_height: self
                 .max_height
@@ -2072,6 +2076,7 @@ mod tests {
         let text = toml::to_string_pretty(&GlobalConfig::default()).unwrap();
         assert!(text.contains("confirm_stream_start = true"));
         assert!(text.contains("[preview]"));
+        assert!(text.contains("enabled = true"));
         assert!(text.contains("max_width = 480"));
         assert!(text.contains("max_height = 300"));
         let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
@@ -2145,25 +2150,33 @@ mod tests {
             toml::from_str("active_profile = \"default\"\non_window_close = \"background\"\n")
                 .unwrap();
         assert_eq!(legacy.preview, PreviewConfig::default());
+        assert!(legacy.preview.enabled);
 
-        let partial: GlobalConfig =
-            toml::from_str("active_profile = \"default\"\n[preview]\nmax_width = 960\n").unwrap();
+        let partial: GlobalConfig = toml::from_str(
+            "active_profile = \"default\"\n[preview]\nenabled = false\nmax_width = 960\n",
+        )
+        .unwrap();
+        assert!(!partial.preview.enabled);
         assert_eq!(partial.preview.max_width, 960);
         assert_eq!(partial.preview.max_height, 300);
 
         let low = PreviewConfig {
+            enabled: false,
             max_width: 1,
             max_height: 1,
         }
         .clamped();
+        assert!(!low.enabled);
         assert_eq!(low.max_width, MIN_PREVIEW_WIDTH);
         assert_eq!(low.max_height, MIN_PREVIEW_HEIGHT);
 
         let high = PreviewConfig {
+            enabled: true,
             max_width: 9999,
             max_height: 9999,
         }
         .clamped();
+        assert!(high.enabled);
         assert_eq!(high.max_width, MAX_PREVIEW_WIDTH);
         assert_eq!(high.max_height, MAX_PREVIEW_HEIGHT);
     }
