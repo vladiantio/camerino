@@ -1070,6 +1070,8 @@ pub struct RecordingConfig {
     pub separate_audio_tracks: bool,
     #[serde(default = "default_true")]
     pub use_stream_encoder: bool,
+    #[serde(default)]
+    pub split_on_stream_bitrate_change: bool,
     #[serde(flatten)]
     pub encoder: EncoderConfig,
 }
@@ -1100,6 +1102,7 @@ impl Default for RecordingConfig {
             audio_bitrate_kbps: default_record_audio_kbps(),
             separate_audio_tracks: false,
             use_stream_encoder: true,
+            split_on_stream_bitrate_change: false,
             encoder: EncoderConfig::default(),
         }
     }
@@ -1127,6 +1130,8 @@ pub struct StreamConfig {
     pub keyframe_seconds: u32,
     #[serde(default = "default_stream_audio_kbps")]
     pub audio_bitrate_kbps: u32,
+    #[serde(default = "default_true")]
+    pub adaptive_bitrate: bool,
     #[serde(flatten)]
     pub encoder: EncoderConfig,
 }
@@ -1153,6 +1158,7 @@ impl Default for StreamConfig {
             bitrate_kbps: default_stream_kbps(),
             keyframe_seconds: default_keyframe_seconds(),
             audio_bitrate_kbps: default_stream_audio_kbps(),
+            adaptive_bitrate: true,
             encoder: EncoderConfig::default(),
         }
     }
@@ -1866,10 +1872,19 @@ mod tests {
         assert_eq!(parsed.stream.height, 0);
         assert_eq!(parsed.stream.fps, 0);
         assert_eq!(parsed.stream.bitrate_kbps, 6000);
+        assert!(parsed.stream.adaptive_bitrate);
+        assert!(!parsed.recording.split_on_stream_bitrate_change);
 
         let legacy_text = text.replace("use_stream_encoder = true\n", "");
         let legacy: Profile = toml::from_str(&legacy_text).unwrap();
         assert!(legacy.recording.use_stream_encoder);
+
+        let legacy_adaptive = text
+            .replace("adaptive_bitrate = true\n", "")
+            .replace("split_on_stream_bitrate_change = false\n", "");
+        let legacy_adaptive: Profile = toml::from_str(&legacy_adaptive).unwrap();
+        assert!(legacy_adaptive.stream.adaptive_bitrate);
+        assert!(!legacy_adaptive.recording.split_on_stream_bitrate_change);
 
         let disabled_text = text.replace("use_stream_encoder = true", "use_stream_encoder = false");
         let disabled: Profile = toml::from_str(&disabled_text).unwrap();

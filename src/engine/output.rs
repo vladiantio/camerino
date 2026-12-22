@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -438,10 +438,49 @@ fn build_stream_target(
 
 const TS_CHUNK_QUEUE: usize = 64;
 const TS_SCAN_BYTES: usize = 16384;
+/// Lowest video bitrate the adaptive controller will use.
+pub const ADAPTIVE_MIN_BITRATE_KBPS: u32 = 300;
+/// Queue occupancy (half of the sink queue) that counts as upload pressure.
+pub const ADAPTIVE_PRESSURE_QUEUE_DEPTH: usize = TS_CHUNK_QUEUE / 2;
+/// A blocked video-pipe write of at least this long counts as upload pressure.
+pub const ADAPTIVE_BLOCKED_WRITE_THRESHOLD: Duration = Duration::from_millis(500);
+
+/// Builds the descending bitrate ladder for a Stream from its configured ceiling.
+pub fn bitrate_ladder_kbps(configured: u32) -> Vec<u32> {
+    let mut ladder = vec![configured];
+    if configured <= ADAPTIVE_MIN_BITRATE_KBPS {
+        return ladder;
+    }
+    for pct in [70u64, 50, 35, 25, 15, 10, 5] {
+        let raw = (u64::from(configured) * pct / 100) as u32;
+        let rounded = ((raw + 50) / 100) * 100;
+        let value = rounded.max(ADAPTIVE_MIN_BITRATE_KBPS);
+        if value < *ladder.last().unwrap() {
+            ladder.push(value);
+        }
+    }
+    ladder
+}
 
 struct TsChunk {
     data: Vec<u8>,
     keyframe_start: bool,
+}
+
+struct SinkMetrics {
+    queued: AtomicUsize,
+    dropped: AtomicU64,
+    blocked_since: Mutex<Option<Instant>>,
+}
+
+impl SinkMetrics {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queued: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+            blocked_since: Mutex::new(None),
+        })
+    }
 }
 
 struct SinkEntry {
@@ -449,6 +488,7 @@ struct SinkEntry {
     resync: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
+    metrics: Arc<SinkMetrics>,
     awaiting_keyframe: bool,
 }
 
@@ -457,6 +497,7 @@ struct TsSinkClient {
     resync: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
+    metrics: Arc<SinkMetrics>,
 }
 
 struct TsSinkWriter {
@@ -474,19 +515,25 @@ fn spawn_ts_sink(stdin: ChildStdin) -> Result<(TsSinkClient, TsSinkWriter), Stri
     let resync = Arc::new(AtomicBool::new(false));
     let started = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(AtomicU64::new(0));
+    let metrics = SinkMetrics::new();
     let writer_resync = resync.clone();
+    let writer_metrics = metrics.clone();
     let handle = thread::Builder::new()
         .name("camerino-ts-writer".into())
         .spawn(move || {
             let mut stdin = stdin;
             while let Ok(chunk) = rx.recv() {
+                writer_metrics.queued.fetch_sub(1, Ordering::Relaxed);
                 if writer_resync.load(Ordering::SeqCst) {
                     if !chunk.keyframe_start {
                         continue;
                     }
                     writer_resync.store(false, Ordering::SeqCst);
                 }
-                if stdin.write_all(&chunk.data).is_err() {
+                *writer_metrics.blocked_since.lock().unwrap() = Some(Instant::now());
+                let result = stdin.write_all(&chunk.data);
+                *writer_metrics.blocked_since.lock().unwrap() = None;
+                if result.is_err() {
                     break;
                 }
             }
@@ -499,6 +546,7 @@ fn spawn_ts_sink(stdin: ChildStdin) -> Result<(TsSinkClient, TsSinkWriter), Stri
             resync,
             started,
             progress,
+            metrics,
         },
         TsSinkWriter { handle },
     ))
@@ -707,6 +755,7 @@ fn send_chunk(sinks: &Arc<Mutex<HashMap<u64, SinkEntry>>>, chunk: &Arc<TsChunk>)
         if sink.awaiting_keyframe && !chunk.keyframe_start {
             return true;
         }
+        sink.metrics.queued.fetch_add(1, Ordering::Relaxed);
         match sink.tx.try_send(chunk.clone()) {
             Ok(()) => {
                 sink.progress.fetch_add(1, Ordering::Relaxed);
@@ -717,11 +766,16 @@ fn send_chunk(sinks: &Arc<Mutex<HashMap<u64, SinkEntry>>>, chunk: &Arc<TsChunk>)
                 true
             }
             Err(TrySendError::Full(_)) => {
+                sink.metrics.queued.fetch_sub(1, Ordering::Relaxed);
+                sink.metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 sink.awaiting_keyframe = true;
                 sink.resync.store(true, Ordering::SeqCst);
                 true
             }
-            Err(TrySendError::Disconnected(_)) => false,
+            Err(TrySendError::Disconnected(_)) => {
+                sink.metrics.queued.fetch_sub(1, Ordering::Relaxed);
+                false
+            }
         }
     });
 }
@@ -908,6 +962,7 @@ impl SharedVideoEncoder {
                 resync: client.resync,
                 started: client.started,
                 progress: client.progress,
+                metrics: client.metrics,
                 awaiting_keyframe: true,
             },
         );
@@ -1006,6 +1061,7 @@ pub struct StreamSinkHandle {
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     started: Arc<AtomicBool>,
     progress: SinkProgress,
+    metrics: Arc<SinkMetrics>,
     ts_writer: Option<TsSinkWriter>,
     threads: Vec<JoinHandle<()>>,
     child: Child,
@@ -1015,6 +1071,22 @@ impl StreamSinkHandle {
     /// True once the sink has accepted its first video keyframe.
     pub fn has_started(&self) -> bool {
         self.started.load(Ordering::Relaxed)
+    }
+
+    /// True once at least one encoded chunk was dropped because the sink queue filled.
+    pub fn has_dropped_chunks(&self) -> bool {
+        self.metrics.dropped.load(Ordering::Relaxed) > 0
+    }
+
+    /// Early upload congestion signal from the sink input queue or a blocked write.
+    pub fn under_pressure(&self, now: Instant) -> bool {
+        if self.metrics.queued.load(Ordering::Relaxed) >= ADAPTIVE_PRESSURE_QUEUE_DEPTH {
+            return true;
+        }
+        let blocked_since = *self.metrics.blocked_since.lock().unwrap();
+        blocked_since.is_some_and(|since| {
+            now.saturating_duration_since(since) >= ADAPTIVE_BLOCKED_WRITE_THRESHOLD
+        })
     }
 
     /// Returns an error when the ffmpeg process exited or stopped consuming
@@ -1122,6 +1194,7 @@ pub fn spawn_stream_sink(
     let gate = client.started.clone();
     let started = client.started.clone();
     let progress = SinkProgress::new(client.progress.clone(), Instant::now());
+    let metrics = client.metrics.clone();
     encoder.attach_sink(sink_id, client);
     let mut threads = Vec::new();
     let mut audio_txs = Vec::new();
@@ -1151,6 +1224,7 @@ pub fn spawn_stream_sink(
         audio_txs,
         started,
         progress,
+        metrics,
         ts_writer: Some(writer),
         threads,
         child,
@@ -1545,6 +1619,17 @@ mod tests {
     }
 
     #[test]
+    fn bitrate_ladder_scales_from_configured_ceiling() {
+        assert_eq!(
+            bitrate_ladder_kbps(6000),
+            vec![6000, 4200, 3000, 2100, 1500, 900, 600, 300]
+        );
+        assert_eq!(bitrate_ladder_kbps(500), vec![500, 400, 300]);
+        assert_eq!(bitrate_ladder_kbps(300), vec![300]);
+        assert_eq!(bitrate_ladder_kbps(200), vec![200]);
+    }
+
+    #[test]
     fn encoder_args_preserve_codec_defaults() {
         let default = EncoderConfig::default();
         let h264_recording = encode_args("h264_nvenc", true, 20, &default);
@@ -1933,6 +2018,61 @@ mod tests {
         let frames = ffprobe_video_frames(&out_path);
         let _ = fs::remove_dir_all(&dir);
         assert!(frames > 0, "replacement stream sink received no video");
+    }
+
+    #[test]
+    fn encoder_restart_at_lower_ladder_rung_feeds_replacement_sink() {
+        let dir = std::env::temp_dir().join(format!(
+            "camerino-adaptive-restart-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut profile = Profile::default();
+        profile.canvas.width = 320;
+        profile.canvas.height = 180;
+        profile.canvas.fps = 20;
+        profile.stream.url = dir.join("first.flv").to_string_lossy().into_owned();
+        profile.stream.codec = "libx264".to_string();
+        profile.stream.bitrate_kbps = 500;
+        profile.stream.keyframe_seconds = 1;
+        let ladder = bitrate_ladder_kbps(profile.stream.bitrate_kbps);
+        assert_eq!(ladder, vec![500, 400, 300]);
+
+        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let audio = vec![0.0f32; 960 * 2];
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let first = spawn_stream_sink(&profile, "", &encoder, 21).unwrap();
+        for _ in 0..30 {
+            encoder.send_video(frame.clone());
+            let _ = first.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        first.abort(&encoder);
+        encoder.stop();
+
+        let mut lower_spec = VideoSpec::for_stream(&profile);
+        lower_spec.bitrate_kbps = ladder[1];
+        let lower = SharedVideoEncoder::new(lower_spec).unwrap();
+        profile.stream.url = dir.join("second.flv").to_string_lossy().into_owned();
+        let second = spawn_stream_sink(&profile, "", &lower, 22).unwrap();
+        for _ in 0..40 {
+            lower.send_video(frame.clone());
+            let _ = second.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        second.stop(&lower);
+        lower.stop();
+        let first_path = dir.join("first.flv");
+        let second_path = dir.join("second.flv");
+        let first_frames = ffprobe_video_frames(&first_path);
+        let second_frames = ffprobe_video_frames(&second_path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(first_frames > 0, "initial stream sink received no video");
+        assert!(
+            second_frames > 0,
+            "replacement lower-bitrate stream sink received no video"
+        );
     }
 
     #[test]

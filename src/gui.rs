@@ -2399,6 +2399,23 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_stream_note.set_wrap(true);
     rec_stream_note.add_css_class("dim-label");
     rec_grid.attach(&rec_stream_note, 0, 10, 2, 1);
+    let rec_split_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let rec_split_lbl = gtk4::Label::new(Some("Split recording when stream bitrate adapts"));
+    rec_split_lbl.set_xalign(0.0);
+    rec_split_lbl.set_hexpand(true);
+    let rec_split = gtk4::Switch::new();
+    rec_split.set_active(profile.recording.split_on_stream_bitrate_change);
+    rec_split_row.append(&rec_split_lbl);
+    rec_split_row.append(&rec_split);
+    rec_grid.attach(&rec_split_row, 0, 11, 2, 1);
+    let rec_split_note = gtk4::Label::new(Some(
+        "While recording reuses the stream encoder, each adaptive bitrate change finishes the current file and opens a new one at the next keyframe instead of suspending adjustments.",
+    ));
+    rec_split_note.set_xalign(0.0);
+    rec_split_note.set_hexpand(true);
+    rec_split_note.set_wrap(true);
+    rec_split_note.add_css_class("dim-label");
+    rec_grid.attach(&rec_split_note, 0, 12, 2, 1);
     content.append(&rec_grid);
     let rec_encoder_controls = encoder_options_expander(
         &content,
@@ -2499,6 +2516,23 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     let st_ab = spin_new(32.0, 512.0, 8.0, 0);
     st_ab.set_value(profile.stream.audio_bitrate_kbps as f64);
     attach_row(&st_grid, 8, "Audio bitrate (kbps)", &st_ab);
+    let st_adaptive_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let st_adaptive_lbl = gtk4::Label::new(Some("Adaptive bitrate"));
+    st_adaptive_lbl.set_xalign(0.0);
+    st_adaptive_lbl.set_hexpand(true);
+    let st_adaptive = gtk4::Switch::new();
+    st_adaptive.set_active(profile.stream.adaptive_bitrate);
+    st_adaptive_row.append(&st_adaptive_lbl);
+    st_adaptive_row.append(&st_adaptive);
+    st_grid.attach(&st_adaptive_row, 0, 9, 2, 1);
+    let st_adaptive_note = gtk4::Label::new(Some(
+        "Lower video bitrate when upload congests and recover it after a stable period; each change restarts the encoder and reconnects at the next keyframe.",
+    ));
+    st_adaptive_note.set_xalign(0.0);
+    st_adaptive_note.set_hexpand(true);
+    st_adaptive_note.set_wrap(true);
+    st_adaptive_note.add_css_class("dim-label");
+    st_grid.attach(&st_adaptive_note, 0, 10, 2, 1);
     content.append(&st_grid);
     let st_encoder_controls = encoder_options_expander(
         &content,
@@ -2792,6 +2826,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.profile.recording.audio_bitrate_kbps = rec_ab.value() as u32;
             app.profile.recording.separate_audio_tracks = rec_tracks.is_active();
             app.profile.recording.use_stream_encoder = rec_stream.is_active();
+            app.profile.recording.split_on_stream_bitrate_change = rec_split.is_active();
             app.profile.stream.url = url_entry.text().to_string();
             app.profile.stream.codec =
                 codec_ids[st_codec.selected() as usize % codec_ids.len()].to_string();
@@ -2812,6 +2847,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.profile.stream.bitrate_kbps = st_br.value() as u32;
             app.profile.stream.keyframe_seconds = st_kf.value() as u32;
             app.profile.stream.audio_bitrate_kbps = st_ab.value() as u32;
+            app.profile.stream.adaptive_bitrate = st_adaptive.is_active();
             app.global.on_window_close = if close_dd.selected() == 0 {
                 WindowClose::Background
             } else {
@@ -4082,6 +4118,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         stream_active,
         stream_reconnecting,
         stream_elapsed,
+        stream_bitrate,
         profile_name,
     ) = {
         let app = app_rc.borrow();
@@ -4108,6 +4145,11 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
                 .as_ref()
                 .map(|h| h.elapsed())
                 .unwrap_or(Duration::ZERO),
+            app.engine
+                .stream
+                .as_ref()
+                .map(|h| h.bitrate_kbps())
+                .unwrap_or(0),
             app.profile_name.clone(),
         )
     };
@@ -4144,7 +4186,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             "LIVE"
         };
         ui.stream_status.set_text(&format!(
-            "{label} {}",
+            "{label} {} · {stream_bitrate} kbps",
             crate::app::fmt_duration(stream_elapsed)
         ));
     } else {

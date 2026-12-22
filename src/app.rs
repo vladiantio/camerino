@@ -568,6 +568,12 @@ impl App {
             Some(h) if h.is_reconnecting() => "reconnecting",
             Some(_) => "live",
         };
+        let stream_bitrate_kbps = self
+            .engine
+            .stream
+            .as_ref()
+            .map(|h| h.bitrate_kbps())
+            .unwrap_or(0);
         let rec_file = self.engine.recording.as_ref().map(|h| match &h.kind {
             crate::engine::output::OutputKind::Recording { path } => path.display().to_string(),
         });
@@ -596,6 +602,7 @@ impl App {
             "recording_file": rec_file,
             "streaming": self.engine.stream.is_some(),
             "stream_state": stream_state,
+            "stream_bitrate_kbps": stream_bitrate_kbps,
             "stream_elapsed_ms": stream_elapsed,
             "studio_mode": self.profile.studio_mode,
             "preview_scene": preview_name,

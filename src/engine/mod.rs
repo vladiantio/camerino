@@ -245,6 +245,9 @@ impl RecordingHandle {
 
 const STREAM_RECONNECT_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 16];
 const STREAM_RECONNECT_MAX_BACKOFF_SECS: u64 = 30;
+const ADAPTIVE_PRESSURE_HOLD: Duration = Duration::from_secs(2);
+const ADAPTIVE_STABLE_BEFORE_UP: Duration = Duration::from_secs(30);
+const ADAPTIVE_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 fn reconnect_delay(attempt: u32) -> Duration {
     let secs = STREAM_RECONNECT_BACKOFF_SECS
@@ -262,6 +265,13 @@ enum StreamPhase {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdaptiveDecision {
+    None,
+    Down { immediate: bool },
+    Up,
+}
+
 pub struct StreamHandle {
     key: String,
     started_at: Instant,
@@ -269,6 +279,11 @@ pub struct StreamHandle {
     sink: Option<StreamSinkHandle>,
     sink_id: Option<u64>,
     stall_timeout: Duration,
+    ladder: Vec<u32>,
+    rung: usize,
+    pressure_since: Option<Instant>,
+    stable_since: Option<Instant>,
+    adjust_retry_at: Option<Instant>,
 }
 
 impl StreamHandle {
@@ -278,6 +293,60 @@ impl StreamHandle {
 
     pub fn is_reconnecting(&self) -> bool {
         matches!(self.phase, StreamPhase::Reconnecting { .. })
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.ladder.get(self.rung).copied().unwrap_or(0)
+    }
+
+    fn update_adaptive(
+        &mut self,
+        now: Instant,
+        enabled: bool,
+        suspended: bool,
+        started: bool,
+        dropped: bool,
+        pressure: bool,
+    ) -> AdaptiveDecision {
+        if !enabled || suspended {
+            self.pressure_since = None;
+            self.stable_since = None;
+            return AdaptiveDecision::None;
+        }
+        if self.adjust_retry_at.is_some_and(|at| now < at) {
+            return AdaptiveDecision::None;
+        }
+        self.adjust_retry_at = None;
+        let can_down = self.rung + 1 < self.ladder.len();
+        let can_up = self.rung > 0;
+        if dropped || pressure {
+            self.stable_since = None;
+            if !can_down {
+                self.pressure_since = None;
+                return AdaptiveDecision::None;
+            }
+            if dropped {
+                self.pressure_since = None;
+                return AdaptiveDecision::Down { immediate: true };
+            }
+            let since = *self.pressure_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= ADAPTIVE_PRESSURE_HOLD {
+                self.pressure_since = None;
+                return AdaptiveDecision::Down { immediate: false };
+            }
+            return AdaptiveDecision::None;
+        }
+        self.pressure_since = None;
+        if started && can_up {
+            let since = *self.stable_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= ADAPTIVE_STABLE_BEFORE_UP {
+                self.stable_since = None;
+                return AdaptiveDecision::Up;
+            }
+        } else {
+            self.stable_since = None;
+        }
+        AdaptiveDecision::None
     }
 }
 
@@ -1431,6 +1500,77 @@ impl Engine {
         )
     }
 
+    fn recording_suspends_adaptation(&self) -> bool {
+        match &self.recording {
+            Some(RecordingHandle {
+                mode: RecordingMode::Shared(state),
+                ..
+            }) => state.segment.is_some() && !self.profile.recording.split_on_stream_bitrate_change,
+            _ => false,
+        }
+    }
+
+    fn active_shared_recording_params(&self) -> Option<(RecordingConfig, Vec<(String, String)>)> {
+        match &self.recording {
+            Some(RecordingHandle {
+                mode: RecordingMode::Shared(state),
+                ..
+            }) if state.segment.is_some() => {
+                Some((state.rec.clone(), state.track_channels.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn open_shared_recording_segment(
+        next_sink_id: &mut u64,
+        audio: &AudioEngine,
+        recording_sink_id: &mut Option<u64>,
+        rec_cfg: &RecordingConfig,
+        track_channels: &[(String, String)],
+        encoder: &SharedVideoEncoder,
+    ) -> Result<SharedRecordingSink, String> {
+        let sink_id = *next_sink_id;
+        *next_sink_id += 1;
+        let sink = output::start_shared_recording_sink(
+            rec_cfg,
+            track_channels.to_vec(),
+            encoder,
+            sink_id,
+        )?;
+        let Some(mixed) = sink.audio_txs.first().cloned() else {
+            sink.stop(encoder);
+            return Err("Recording audio pipeline missing".to_string());
+        };
+        let track_senders = Self::recording_track_senders(track_channels, &sink.audio_txs);
+        audio.add_output_sink(sink_id, mixed, track_senders);
+        *recording_sink_id = Some(sink_id);
+        Ok(sink)
+    }
+
+    fn close_shared_recording_segment(&mut self, encoder: &SharedVideoEncoder) -> Option<PathBuf> {
+        let taken = {
+            let rec = self.recording.as_mut()?;
+            let RecordingMode::Shared(state) = &mut rec.mode else {
+                return None;
+            };
+            let segment = state.segment.take()?;
+            state.frozen_elapsed = Instant::now().saturating_duration_since(state.started_at);
+            let path = segment.path.clone();
+            rec.kind = OutputKind::Recording { path: path.clone() };
+            Some((segment, path))
+        };
+        if let Some((segment, path)) = taken {
+            if let Some(id) = self.recording_sink_id.take() {
+                self.audio.remove_output_sink(id);
+            }
+            segment.stop(encoder);
+            Some(path)
+        } else {
+            None
+        }
+    }
+
     fn stop_shared_encoder(&mut self) {
         if let Some(encoder) = self.shared_encoder.take() {
             encoder.stop();
@@ -1657,6 +1797,12 @@ impl Engine {
             }
             return Err("Stream audio pipeline missing".to_string());
         };
+        let ladder = output::bitrate_ladder_kbps(
+            self.shared_encoder
+                .as_ref()
+                .map(|encoder| encoder.spec().bitrate_kbps)
+                .unwrap_or(self.profile.stream.bitrate_kbps),
+        );
         self.audio.add_output_sink(sink_id, mixed, Vec::new());
         self.stream = Some(StreamHandle {
             key: stream_key.trim().to_string(),
@@ -1665,6 +1811,11 @@ impl Engine {
             sink: Some(handle),
             sink_id: Some(sink_id),
             stall_timeout: output::stream_stall_timeout(&self.profile),
+            ladder,
+            rung: 0,
+            pressure_since: None,
+            stable_since: None,
+            adjust_retry_at: None,
         });
         Ok(())
     }
@@ -1719,6 +1870,163 @@ impl Engine {
         }
     }
 
+    fn change_stream_bitrate(
+        &mut self,
+        new_rung: usize,
+        reason: &str,
+        spawn_sink: bool,
+    ) -> Result<(), String> {
+        let (old_bitrate, new_bitrate, key) = {
+            let handle = self
+                .stream
+                .as_ref()
+                .ok_or_else(|| "Not streaming".to_string())?;
+            if new_rung >= handle.ladder.len() {
+                return Err(format!("Invalid adaptive bitrate rung {new_rung}"));
+            }
+            if new_rung == handle.rung {
+                return Ok(());
+            }
+            (
+                handle.ladder[handle.rung],
+                handle.ladder[new_rung],
+                handle.key.clone(),
+            )
+        };
+        let new_spec = {
+            let encoder = self
+                .shared_encoder
+                .as_ref()
+                .ok_or_else(|| "Shared encoder unavailable".to_string())?;
+            let mut spec = encoder.spec().clone();
+            spec.bitrate_kbps = new_bitrate;
+            spec
+        };
+        let new_encoder = SharedVideoEncoder::new(new_spec)?;
+        let split_rec = if self.profile.recording.split_on_stream_bitrate_change {
+            self.active_shared_recording_params()
+        } else {
+            None
+        };
+        let old_encoder = self
+            .shared_encoder
+            .take()
+            .ok_or_else(|| "Shared encoder unavailable".to_string())?;
+        if split_rec.is_some() {
+            if let Some(path) = self.close_shared_recording_segment(&old_encoder) {
+                self.emit(EngineEvent::RecordingSaved(path));
+            }
+        }
+        let old_sink = self.stream.as_mut().and_then(|handle| handle.sink.take());
+        let old_sink_id = self
+            .stream
+            .as_mut()
+            .and_then(|handle| handle.sink_id.take());
+        if let Some(id) = old_sink_id {
+            self.audio.remove_output_sink(id);
+        }
+        if let Some(sink) = old_sink {
+            sink.abort(&old_encoder);
+        }
+        old_encoder.stop();
+        self.shared_encoder = Some(new_encoder);
+        if let Some((rec_cfg, track_channels)) = split_rec {
+            let result = {
+                let encoder = self.shared_encoder.as_ref().unwrap();
+                Self::open_shared_recording_segment(
+                    &mut self.next_sink_id,
+                    &self.audio,
+                    &mut self.recording_sink_id,
+                    &rec_cfg,
+                    &track_channels,
+                    encoder,
+                )
+            };
+            match result {
+                Ok(sink) => {
+                    let path = sink.path.clone();
+                    if let Some(rec) = self.recording.as_mut() {
+                        if let RecordingMode::Shared(state) = &mut rec.mode {
+                            state.segment = Some(sink);
+                            state.started_at = Instant::now();
+                            state.frozen_elapsed = Duration::ZERO;
+                            rec.kind = OutputKind::Recording { path };
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.emit(EngineEvent::Error(format!(
+                        "Recording failed after adaptive bitrate change: {e}"
+                    )));
+                }
+            }
+        }
+        if let Some(handle) = self.stream.as_mut() {
+            handle.rung = new_rung;
+            handle.pressure_since = None;
+            handle.stable_since = None;
+            handle.adjust_retry_at = None;
+        }
+        eprintln!("camerino: adaptive bitrate: {old_bitrate} -> {new_bitrate} kbps ({reason})");
+        if spawn_sink {
+            let sink_id = self.next_sink_id;
+            self.next_sink_id += 1;
+            let encoder = self.shared_encoder.as_ref().unwrap();
+            let sink = output::spawn_stream_sink(&self.profile, &key, encoder, sink_id)?;
+            let Some(mixed) = sink.audio_txs.first().cloned() else {
+                if let Some(encoder) = self.shared_encoder.as_ref() {
+                    sink.abort(encoder);
+                }
+                return Err("Stream audio pipeline missing".to_string());
+            };
+            self.audio.add_output_sink(sink_id, mixed, Vec::new());
+            if let Some(handle) = self.stream.as_mut() {
+                handle.sink = Some(sink);
+                handle.sink_id = Some(sink_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_live_adaptive_change(&mut self, now: Instant, to_rung: usize, reason: &str) {
+        if let Err(e) = self.change_stream_bitrate(to_rung, reason, true) {
+            eprintln!("camerino: adaptive bitrate change failed: {e}");
+            let sink_missing = self
+                .stream
+                .as_ref()
+                .is_some_and(|handle| handle.sink.is_none());
+            if sink_missing {
+                self.release_stream_sink();
+                if let Some(handle) = self.stream.as_mut() {
+                    handle.phase = StreamPhase::Reconnecting {
+                        attempt: 0,
+                        next_attempt_at: Some(now + reconnect_delay(0)),
+                    };
+                }
+                self.emit(EngineEvent::StreamReconnecting);
+            } else if let Some(handle) = self.stream.as_mut() {
+                handle.adjust_retry_at = Some(now + ADAPTIVE_RETRY_DELAY);
+            }
+        }
+    }
+
+    fn adaptive_downshift_for_retry(&mut self, reason: &str) {
+        if !self.profile.stream.adaptive_bitrate || self.recording_suspends_adaptation() {
+            return;
+        }
+        let Some(handle) = self.stream.as_ref() else {
+            return;
+        };
+        if handle.rung + 1 >= handle.ladder.len() {
+            return;
+        }
+        let to_rung = handle.rung + 1;
+        if let Err(e) = self.change_stream_bitrate(to_rung, &format!("reconnect: {reason}"), false)
+        {
+            eprintln!("camerino: adaptive bitrate downshift failed: {e}");
+        }
+    }
+
     fn stream_reconnect_failed(&mut self, now: Instant, reason: &str) {
         let mut delay = reconnect_delay(0);
         if let Some(handle) = self.stream.as_mut() {
@@ -1732,6 +2040,7 @@ impl Engine {
                 *next_attempt_at = Some(now + delay);
             }
         }
+        self.adaptive_downshift_for_retry(reason);
         eprintln!(
             "camerino: stream reconnect attempt failed: {reason}; retrying in {}s",
             delay.as_secs()
@@ -1780,21 +2089,71 @@ impl Engine {
             None,
             Attempt,
             Reconnected,
-            Lost { reason: String, was_live: bool },
+            Adapt {
+                to_rung: usize,
+                reason: &'static str,
+            },
+            Lost {
+                reason: String,
+                was_live: bool,
+            },
         }
+        let adaptive_enabled = self.profile.stream.adaptive_bitrate;
+        let adaptive_suspended = self.recording_suspends_adaptation();
         let step = {
             let Some(handle) = self.stream.as_mut() else {
                 return;
             };
             match &mut handle.phase {
                 StreamPhase::Live => match handle.sink.as_mut() {
-                    Some(sink) => match sink.check_health(now, handle.stall_timeout) {
-                        Ok(()) => StreamStep::None,
-                        Err(reason) => StreamStep::Lost {
-                            reason,
-                            was_live: true,
-                        },
-                    },
+                    Some(sink) => {
+                        let timeout = handle.stall_timeout;
+                        let health = sink.check_health(now, timeout);
+                        let dropped = sink.has_dropped_chunks();
+                        let pressure = sink.under_pressure(now);
+                        let started = sink.has_started();
+                        match health {
+                            Err(reason) => StreamStep::Lost {
+                                reason,
+                                was_live: true,
+                            },
+                            Ok(()) => match handle.update_adaptive(
+                                now,
+                                adaptive_enabled,
+                                adaptive_suspended,
+                                started,
+                                dropped,
+                                pressure,
+                            ) {
+                                AdaptiveDecision::None => StreamStep::None,
+                                AdaptiveDecision::Down { immediate } => {
+                                    let to_rung = handle.rung + 1;
+                                    if to_rung < handle.ladder.len() {
+                                        StreamStep::Adapt {
+                                            to_rung,
+                                            reason: if immediate {
+                                                "sink queue full"
+                                            } else {
+                                                "upload backpressure"
+                                            },
+                                        }
+                                    } else {
+                                        StreamStep::None
+                                    }
+                                }
+                                AdaptiveDecision::Up => {
+                                    if handle.rung > 0 {
+                                        StreamStep::Adapt {
+                                            to_rung: handle.rung - 1,
+                                            reason: "upload stable",
+                                        }
+                                    } else {
+                                        StreamStep::None
+                                    }
+                                }
+                            },
+                        }
+                    }
                     None => StreamStep::Lost {
                         reason: "stream sink missing".to_string(),
                         was_live: true,
@@ -1823,6 +2182,9 @@ impl Engine {
         match step {
             StreamStep::None => {}
             StreamStep::Attempt => self.attempt_stream_reconnect(now),
+            StreamStep::Adapt { to_rung, reason } => {
+                self.apply_live_adaptive_change(now, to_rung, reason);
+            }
             StreamStep::Reconnected => {
                 if let Some(handle) = self.stream.as_mut() {
                     handle.phase = StreamPhase::Live;
@@ -1850,6 +2212,7 @@ impl Engine {
                         failed_retry_in = Some(delay);
                     }
                 }
+                self.adaptive_downshift_for_retry(&reason);
                 if let Some(delay) = failed_retry_in {
                     eprintln!(
                         "camerino: stream reconnect attempt failed: {reason}; retrying in {}s",
@@ -2829,6 +3192,11 @@ mod tests {
             sink: None,
             sink_id: None,
             stall_timeout: Duration::from_secs(10),
+            ladder: vec![6000, 4200, 3000],
+            rung: 0,
+            pressure_since: None,
+            stable_since: None,
+            adjust_retry_at: None,
         };
         assert!(!handle.is_reconnecting());
         handle.phase = StreamPhase::Reconnecting {
@@ -2836,5 +3204,114 @@ mod tests {
             next_attempt_at: None,
         };
         assert!(handle.is_reconnecting());
+    }
+
+    fn adaptive_test_handle(now: Instant) -> StreamHandle {
+        StreamHandle {
+            key: String::new(),
+            started_at: now,
+            phase: StreamPhase::Live,
+            sink: None,
+            sink_id: None,
+            stall_timeout: Duration::from_secs(10),
+            ladder: vec![6000, 4200, 3000],
+            rung: 0,
+            pressure_since: None,
+            stable_since: None,
+            adjust_retry_at: None,
+        }
+    }
+
+    #[test]
+    fn adaptive_controller_uses_hysteresis_and_floor() {
+        let t0 = Instant::now();
+        let mut handle = adaptive_test_handle(t0);
+        assert_eq!(
+            handle.update_adaptive(t0, true, false, true, false, false),
+            AdaptiveDecision::None
+        );
+        assert_eq!(
+            handle.update_adaptive(t0, true, false, true, false, true),
+            AdaptiveDecision::None
+        );
+        assert_eq!(
+            handle.update_adaptive(
+                t0 + Duration::from_millis(1500),
+                true,
+                false,
+                true,
+                false,
+                true
+            ),
+            AdaptiveDecision::None
+        );
+        assert_eq!(
+            handle.update_adaptive(t0 + Duration::from_secs(2), true, false, true, false, true),
+            AdaptiveDecision::Down { immediate: false }
+        );
+        assert_eq!(
+            handle.update_adaptive(t0 + Duration::from_secs(3), true, false, true, true, false),
+            AdaptiveDecision::Down { immediate: true }
+        );
+        handle.rung = 2;
+        assert_eq!(
+            handle.update_adaptive(t0 + Duration::from_secs(4), true, false, true, true, false),
+            AdaptiveDecision::None
+        );
+        assert_eq!(
+            handle.update_adaptive(t0 + Duration::from_secs(4), true, true, true, true, true),
+            AdaptiveDecision::None
+        );
+        assert_eq!(
+            handle.update_adaptive(t0 + Duration::from_secs(4), false, false, true, true, true),
+            AdaptiveDecision::None
+        );
+        handle.rung = 2;
+        assert_eq!(handle.bitrate_kbps(), 3000);
+    }
+
+    #[test]
+    fn adaptive_controller_upshifts_after_stable_period() {
+        let t0 = Instant::now();
+        let mut handle = adaptive_test_handle(t0);
+        handle.rung = 1;
+        assert_eq!(
+            handle.update_adaptive(t0, true, false, true, false, false),
+            AdaptiveDecision::None
+        );
+        assert_eq!(
+            handle.update_adaptive(
+                t0 + Duration::from_secs(29),
+                true,
+                false,
+                true,
+                false,
+                false
+            ),
+            AdaptiveDecision::None
+        );
+        assert_eq!(
+            handle.update_adaptive(
+                t0 + Duration::from_secs(31),
+                true,
+                false,
+                true,
+                false,
+                false
+            ),
+            AdaptiveDecision::Up
+        );
+        handle.adjust_retry_at = Some(t0 + Duration::from_secs(40));
+        assert_eq!(
+            handle.update_adaptive(
+                t0 + Duration::from_secs(35),
+                true,
+                false,
+                true,
+                false,
+                false
+            ),
+            AdaptiveDecision::None
+        );
     }
 }

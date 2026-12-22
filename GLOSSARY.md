@@ -116,8 +116,12 @@ Output that sends the composed signal to a remote server over RTMP(S).
 The automatic recovery of a Stream after its remote server connection is lost, during which the Stream stays active until stopped.
 _Avoid_: auto-reconnect, stream retry
 
+**Adaptive Bitrate**:
+The automatic adjustment of a Stream's video bitrate along a ladder derived from its configured ceiling when upload pressure, connection loss or failed reconnect attempts occur, recovering toward the ceiling after a stable period. Each adjustment restarts the Stream encoder and reattaches its sink at a keyframe.
+_Avoid_: ABR, dynamic bitrate
+
 **Stream Encoder Reuse**:
-A Recording behavior where, while a Stream is active, the Recording reuses the Stream's encoded video and follows its video settings instead of encoding the video again.
+A Recording behavior where, while a Stream is active, the Recording reuses the Stream's encoded video and follows its video settings instead of encoding the video again. Adaptive Bitrate adjustments are suspended during reuse unless the Recording is configured to split files on bitrate changes.
 _Avoid_: Shared output, double recording
 
 **Stream Key**:
