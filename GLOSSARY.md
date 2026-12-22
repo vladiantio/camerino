@@ -93,6 +93,13 @@ A processing stage inside an Audio Channel. Types: Noise Gate, Noise Suppression
 **Profile**:
 A named configuration: Canvas, Scenes, Sources, Audio Channels, filters, Outputs and their settings. A Profile does not contain its Stream Keys. Switching Profiles is only allowed while no Output is active.
 
+**Undo Step**:
+A single intentional edit to the active Profile that Undo reverts and Redo reapplies. A continuous gesture (dragging a Source Placement, dragging a slider, typing in a field) or a composite operation (adding a Media source, removing the last Source Placement of a Source, removing a Scene) counts as one Undo Step. Navigation, Take/Cut, Outputs, Profile management, Preferences and Studio Mode are not Undo Steps.
+_Avoid_: action, transaction, change
+
+**Undo History**:
+The per-Profile, in-memory, linear sequence of Undo Steps available during a Camerino session. Switching Profiles or quitting discards it, and a new Undo Step after an Undo discards the redo branch.
+
 **Tray Icon**:
 The system tray entry shown by an instance while its window is hidden; it offers quick actions and disappears while the window is visible. Hidden GUI instances show it in background mode; headless instances show it when enabled in the global settings.
 

@@ -51,6 +51,8 @@ pub struct Ui {
     stream_status: gtk4::Label,
     profile_label: gtk4::Label,
     studio_toggle: gtk4::ToggleButton,
+    undo_button: gtk4::Button,
+    redo_button: gtk4::Button,
     scenes_list: gtk4::ListBox,
     sources_list: gtk4::ListBox,
     scene_ids: Rc<RefCell<Vec<String>>>,
@@ -161,6 +163,119 @@ fn bounds_align_from_indices(row: usize, col: usize) -> (HorizontalAlign, Vertic
 
 fn toast(overlay: &adw::ToastOverlay, msg: &str) {
     overlay.add_toast(adw::Toast::new(msg));
+}
+
+/// Closes the current coalescing burst when a widget loses keyboard focus.
+fn break_coalesce_on_focus_leave(widget: &impl IsA<gtk4::Widget>, app_rc: &Rc<RefCell<App>>) {
+    let focus = gtk4::EventControllerFocus::new();
+    let app_rc = app_rc.clone();
+    focus.connect_leave(move |_| {
+        app_rc.borrow_mut().history.break_coalesce();
+    });
+    widget.add_controller(focus);
+}
+
+fn scene_name_in(snapshot: &crate::history::UndoableProfile, scene_id: &str) -> Option<String> {
+    snapshot
+        .scenes
+        .iter()
+        .find(|scene| scene.id == scene_id)
+        .map(|scene| scene.name.clone())
+}
+
+fn perform_history(app_rc: &Rc<RefCell<App>>, undo: bool) {
+    let (step, editor_scene_before) = {
+        let mut app = app_rc.borrow_mut();
+        let editor_before = app.editor_scene_id();
+        let step = if undo { app.undo() } else { app.redo() };
+        (step, editor_before)
+    };
+    let Some(step) = step else {
+        return;
+    };
+    let focus = crate::history::diff_focus(&step.before, &step.after);
+    let verb = if undo { "Undone" } else { "Redone" };
+    let mut toast_msg: Option<String> = None;
+    {
+        let mut app = app_rc.borrow_mut();
+        let studio = app.profile.studio_mode;
+
+        if let Some(channel_id) = focus.channel_id.as_ref() {
+            if app
+                .profile
+                .audio_channels
+                .iter()
+                .any(|channel| &channel.id == channel_id)
+            {
+                app.selected_audio_channel = Some(channel_id.clone());
+            }
+        }
+        if let Some(selected) = app.selected_audio_channel.clone() {
+            if !app
+                .profile
+                .audio_channels
+                .iter()
+                .any(|channel| channel.id == selected)
+            {
+                app.selected_audio_channel = None;
+            }
+        }
+
+        let current_editor = app.editor_scene_id();
+        let target_scene = if focus.scenes.contains(&current_editor) {
+            Some(current_editor.clone())
+        } else {
+            focus
+                .scenes
+                .iter()
+                .find(|scene_id| app.profile.scene(scene_id).is_some())
+                .cloned()
+        };
+        if studio {
+            if let Some(scene_id) = target_scene {
+                if app.engine.preview_scene_id != scene_id {
+                    let _ = app.engine.select_scene_preview(&scene_id);
+                }
+            }
+        } else if !focus.scenes.is_empty()
+            && !focus.scenes.contains(&current_editor)
+            && !focus.scenes.contains(&editor_scene_before)
+        {
+            let scene_id = &focus.scenes[0];
+            let scene_name = scene_name_in(&step.after, scene_id)
+                .or_else(|| scene_name_in(&step.before, scene_id))
+                .unwrap_or_else(|| scene_id.clone());
+            toast_msg = Some(format!("{verb} {} in {scene_name}", step.label));
+        }
+
+        let editor_now = app.editor_scene_id();
+        if let Some(source_id) = focus.source_id.as_ref() {
+            if focus.scenes.contains(&editor_now)
+                && app.profile.source(source_id).is_some()
+                && app.profile.scene_has_source(&editor_now, source_id)
+            {
+                app.selected_source_id = Some(source_id.clone());
+            }
+        }
+        if let Some(selected) = app.selected_source_id.clone() {
+            if app.profile.source(&selected).is_none()
+                || !app.profile.scene_has_source(&editor_now, &selected)
+            {
+                app.selected_source_id = None;
+            }
+        }
+        app.history.break_coalesce();
+    }
+    if let Some(msg) = toast_msg {
+        let overlay = app_rc
+            .borrow()
+            .ui
+            .as_ref()
+            .map(|ui| ui.toast_overlay.clone());
+        if let Some(overlay) = overlay {
+            toast(&overlay, &msg);
+        }
+    }
 }
 
 fn clear_box(box_: &gtk4::Box) {
@@ -398,6 +513,7 @@ fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             });
         }
 
+        break_coalesce_on_focus_leave(&volume, app_rc);
         {
             let app_rc = app_rc.clone();
             let id = id.clone();
@@ -408,7 +524,8 @@ fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                     if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == id) {
                         ch.volume = v;
                     }
-                    app.apply_live();
+                    let key = format!("channel-volume:{id}");
+                    app.apply_live("Change Channel Volume", Some(&key));
                 }
             });
         }
@@ -420,7 +537,7 @@ fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == id) {
                     ch.muted = b.is_active();
                 }
-                app.apply_live();
+                app.apply_live("Toggle Channel Mute", None);
             });
         }
         {
@@ -431,7 +548,7 @@ fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == id) {
                     ch.monitor = b.is_active();
                 }
-                app.apply_live();
+                app.apply_live("Toggle Channel Monitoring", None);
             });
         }
         {
@@ -461,6 +578,7 @@ fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     let mute = gtk4::ToggleButton::with_label("Mute");
     mute.set_active(master_muted);
     strip.append(&mute);
+    break_coalesce_on_focus_leave(&volume, app_rc);
     {
         let app_rc = app_rc.clone();
         volume.connect_value_changed(move |s| {
@@ -468,7 +586,7 @@ fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             {
                 let mut app = app_rc.borrow_mut();
                 app.profile.master_volume = v;
-                app.apply_live();
+                app.apply_live("Change Master Volume", Some("master-volume"));
             }
         });
     }
@@ -477,7 +595,7 @@ fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         mute.connect_toggled(move |b| {
             let mut app = app_rc.borrow_mut();
             app.profile.master_muted = b.is_active();
-            app.apply_live();
+            app.apply_live("Toggle Master Mute", None);
         });
     }
     ui.mixer_box.append(&strip);
@@ -655,6 +773,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     let name_entry = gtk4::Entry::new();
     name_entry.set_text(&src.name);
     name_entry.set_hexpand(true);
+    break_coalesce_on_focus_leave(&name_entry, app_rc);
     {
         let app_rc = app_rc.clone();
         let id = id.clone();
@@ -665,7 +784,8 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 if let Some(src) = app.profile.source_mut(&id) {
                     src.name = name;
                 }
-                app.apply_live();
+                let key = format!("source-name:{id}");
+                app.apply_live("Rename Source", Some(&key));
             }
         });
     }
@@ -684,7 +804,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         vis_switch.connect_state_set(move |_, active| {
             let mut app = app_rc.borrow_mut();
             update_placement(&mut app, &id, |p| p.visible = active);
-            app.apply_live();
+            app.apply_live("Toggle Source Visibility", None);
             glib::Propagation::Proceed
         });
     }
@@ -700,6 +820,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     let op_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.0, 0.01);
     op_scale.set_draw_value(false);
     op_scale.set_value(placement.opacity as f64);
+    break_coalesce_on_focus_leave(&op_scale, app_rc);
     {
         let app_rc = app_rc.clone();
         let id = id.clone();
@@ -707,7 +828,8 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             let v = s.value() as f32;
             let mut app = app_rc.borrow_mut();
             update_placement(&mut app, &id, |p| p.opacity = v);
-            app.apply_live();
+            let key = format!("opacity:{}:{id}", app.editor_scene_id());
+            app.apply_live("Change Opacity", Some(&key));
         });
     }
     ui.inspector_box.append(&op_scale);
@@ -740,6 +862,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     }
     for (row, label, spin, field) in [(0, "X", &x_spin, 0), (1, "Y", &y_spin, 1)] {
         attach_row(&grid, row, label, spin);
+        break_coalesce_on_focus_leave(spin, app_rc);
         let app_rc = app_rc.clone();
         let id = id.clone();
         spin.connect_value_changed(move |s| {
@@ -752,12 +875,14 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                     p.y = v;
                 }
             });
-            app.apply_live();
+            let key = format!("transform-{field}:{}:{id}", app.editor_scene_id());
+            app.apply_live("Move Source", Some(&key));
         });
     }
     for (row, label, spin, field) in [(2, "Width", &w_spin, 2), (3, "Height", &h_spin, 3)] {
         attach_row(&grid, row, label, spin);
         if !bounds_active {
+            break_coalesce_on_focus_leave(spin, app_rc);
             let app_rc = app_rc.clone();
             let id = id.clone();
             spin.connect_value_changed(move |s| {
@@ -770,7 +895,8 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                         p.h = v;
                     }
                 });
-                app.apply_live();
+                let key = format!("transform-{field}:{}:{id}", app.editor_scene_id());
+                app.apply_live("Resize Source", Some(&key));
             });
         }
     }
@@ -814,7 +940,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 }
             }
             if changed {
-                app.apply_live();
+                app.apply_live("Change Bounds Mode", None);
                 app.profile_rev = app.profile_rev.wrapping_add(1);
             }
         });
@@ -866,7 +992,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 placement.bounds_align_y = align_y;
             });
             if changed {
-                app.apply_live();
+                app.apply_live("Change Bounds Alignment", None);
             }
         });
     }
@@ -887,6 +1013,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     attach_row(&bounds_grid, 2, "Width", &bw_spin);
     attach_row(&bounds_grid, 3, "Height", &bh_spin);
     for (spin, is_width) in [(&bw_spin, true), (&bh_spin, false)] {
+        break_coalesce_on_focus_leave(spin, app_rc);
         let app_rc = app_rc.clone();
         let id = id.clone();
         let kind = src.kind.clone();
@@ -903,7 +1030,12 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 }
             });
             if changed {
-                app.apply_live();
+                let key = format!(
+                    "bounds-{}:{}:{id}",
+                    if is_width { "w" } else { "h" },
+                    app.editor_scene_id()
+                );
+                app.apply_live("Resize Bounds", Some(&key));
                 drop(app);
                 refresh_rendered_size_spins(&app_rc, &id, &kind, &w_spin_ref, &h_spin_ref);
             }
@@ -929,7 +1061,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 placement.crop_to_bounds = active;
             });
             if changed {
-                app.apply_live();
+                app.apply_live("Toggle Crop to Bounds", None);
                 drop(app);
                 refresh_rendered_size_spins(&app_rc, &id, &kind, &w_spin_ref, &h_spin_ref);
             }
@@ -958,6 +1090,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         (3, "Bottom", &cb, 3),
     ] {
         attach_row(&crop_grid, row, label, spin);
+        break_coalesce_on_focus_leave(spin, app_rc);
         let app_rc = app_rc.clone();
         let id = id.clone();
         let kind = src.kind.clone();
@@ -973,7 +1106,8 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 _ => p.crop_bottom = v,
             });
             if changed {
-                app.apply_live();
+                let key = format!("crop-{field}:{}:{id}", app.editor_scene_id());
+                app.apply_live("Edit Crop", Some(&key));
                 drop(app);
                 refresh_rendered_size_spins(&app_rc, &id, &kind, &w_spin_ref, &h_spin_ref);
             }
@@ -992,6 +1126,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             entry.set_text(color);
             entry.set_placeholder_text(Some("#RRGGBB"));
             attach_row(&grid, 0, "Color", &entry);
+            break_coalesce_on_focus_leave(&entry, app_rc);
             {
                 let app_rc = app_rc.clone();
                 let id = id.clone();
@@ -1003,7 +1138,8 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                             *color = c.clone();
                         }
                     }
-                    app.apply_live();
+                    let key = format!("solid-color:{id}");
+                    app.apply_live("Change Source Color", Some(&key));
                 });
             }
             ui.inspector_box.append(&grid);
@@ -1036,6 +1172,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 (1, fam_entry.clone().upcast::<gtk4::Widget>()),
                 (3, color_entry.clone().upcast::<gtk4::Widget>()),
             ] {
+                break_coalesce_on_focus_leave(&widget, app_rc);
                 let _ = widget;
                 let app_rc = app_rc.clone();
                 let id = id.clone();
@@ -1049,7 +1186,8 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                                     *text = v.clone();
                                 }
                             }
-                            app.apply_live();
+                            let key = format!("text-content:{id}");
+                            app.apply_live("Edit Text", Some(&key));
                         });
                     }
                     1 => {
@@ -1061,7 +1199,8 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                                     *font_family = v.clone();
                                 }
                             }
-                            app.apply_live();
+                            let key = format!("text-font:{id}");
+                            app.apply_live("Edit Text Font", Some(&key));
                         });
                     }
                     _ => {
@@ -1073,11 +1212,13 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                                     *color = v.clone();
                                 }
                             }
-                            app.apply_live();
+                            let key = format!("text-color:{id}");
+                            app.apply_live("Change Text Color", Some(&key));
                         });
                     }
                 }
             }
+            break_coalesce_on_focus_leave(&size_spin, app_rc);
             {
                 let app_rc = app_rc.clone();
                 let id = id.clone();
@@ -1089,9 +1230,11 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                             *font_size = v;
                         }
                     }
-                    app.apply_live();
+                    let key = format!("text-size:{id}");
+                    app.apply_live("Change Text Size", Some(&key));
                 });
             }
+            break_coalesce_on_focus_leave(&wrap_spin, app_rc);
             {
                 let app_rc = app_rc.clone();
                 let id = id.clone();
@@ -1103,7 +1246,8 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                             *max_width = v;
                         }
                     }
-                    app.apply_live();
+                    let key = format!("text-wrap:{id}");
+                    app.apply_live("Change Text Wrap", Some(&key));
                 });
             }
             ui.inspector_box.append(&grid);
@@ -1146,7 +1290,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                                 p.y = ((ch - p.h) / 2.0).max(0.0);
                             });
                         }
-                        app.commit_profile();
+                        app.commit_profile("Choose Image");
                     });
                 });
             }
@@ -1192,7 +1336,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                                 p.y = ((ch - p.h) / 2.0).max(0.0);
                             });
                         }
-                        app.commit_profile();
+                        app.commit_profile("Choose Video");
                     });
                 });
             }
@@ -1213,7 +1357,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                             *loop_playback = active;
                         }
                     }
-                    app.commit_profile();
+                    app.commit_profile("Toggle Loop");
                     glib::Propagation::Proceed
                 });
             }
@@ -1348,7 +1492,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                         };
                     }
                     app.profile.ensure_browser_channel();
-                    app.commit_profile();
+                    app.commit_profile("Apply Browser Settings");
                 });
             }
             {
@@ -1454,7 +1598,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                                 *nname = node_name.clone();
                             }
                         }
-                        app.commit_profile();
+                        app.commit_profile("Change Camera");
                     });
                 }
                 ui.inspector_box.append(&dropdown);
@@ -1620,7 +1764,7 @@ fn rebuild_filter_rows(app_rc: &Rc<RefCell<App>>, container: &gtk4::Box, channel
                         }
                     }
                 }
-                app.apply_live();
+                app.apply_live("Toggle Audio Filter", None);
                 glib::Propagation::Proceed
             });
         }
@@ -1643,6 +1787,7 @@ fn rebuild_filter_rows(app_rc: &Rc<RefCell<App>>, container: &gtk4::Box, channel
                 p3.set_value(*release_ms as f64);
                 attach_row(&grid, 2, "Release (ms)", &p3);
                 for (field, spin) in [(0, p1), (1, p2), (2, p3)] {
+                    break_coalesce_on_focus_leave(&spin, app_rc);
                     let app_rc = app_rc.clone();
                     let cid = channel_id.to_string();
                     spin.connect_value_changed(move |s| {
@@ -1665,7 +1810,8 @@ fn rebuild_filter_rows(app_rc: &Rc<RefCell<App>>, container: &gtk4::Box, channel
                                 }
                             }
                         }
-                        app.apply_live();
+                        let key = format!("filter-gate:{cid}:{idx}:{field}");
+                        app.apply_live("Edit Audio Filter", Some(&key));
                     });
                 }
                 vbox.append(&grid);
@@ -1701,6 +1847,7 @@ fn rebuild_filter_rows(app_rc: &Rc<RefCell<App>>, container: &gtk4::Box, channel
                 p5.set_value(*makeup_db as f64);
                 attach_row(&grid, 4, "Make-up (dB)", &p5);
                 for (field, spin) in [(0, p1), (1, p2), (2, p3), (3, p4), (4, p5)] {
+                    break_coalesce_on_focus_leave(&spin, app_rc);
                     let app_rc = app_rc.clone();
                     let cid = channel_id.to_string();
                     spin.connect_value_changed(move |s| {
@@ -1727,7 +1874,8 @@ fn rebuild_filter_rows(app_rc: &Rc<RefCell<App>>, container: &gtk4::Box, channel
                                 }
                             }
                         }
-                        app.apply_live();
+                        let key = format!("filter-comp:{cid}:{idx}:{field}");
+                        app.apply_live("Edit Audio Filter", Some(&key));
                     });
                 }
                 vbox.append(&grid);
@@ -1746,7 +1894,7 @@ fn rebuild_filter_rows(app_rc: &Rc<RefCell<App>>, container: &gtk4::Box, channel
                             ch.filters.swap(idx, idx - 1);
                         }
                     }
-                    app.apply_live();
+                    app.apply_live("Reorder Audio Filter", None);
                 }
                 rebuild_filter_rows(&app_rc, &container, &cid);
             });
@@ -1763,7 +1911,7 @@ fn rebuild_filter_rows(app_rc: &Rc<RefCell<App>>, container: &gtk4::Box, channel
                             ch.filters.swap(idx, idx + 1);
                         }
                     }
-                    app.apply_live();
+                    app.apply_live("Reorder Audio Filter", None);
                 }
                 rebuild_filter_rows(&app_rc, &container, &cid);
             });
@@ -1780,7 +1928,7 @@ fn rebuild_filter_rows(app_rc: &Rc<RefCell<App>>, container: &gtk4::Box, channel
                             ch.filters.remove(idx);
                         }
                     }
-                    app.apply_live();
+                    app.apply_live("Remove Audio Filter", None);
                 }
                 rebuild_filter_rows(&app_rc, &container, &cid);
             });
@@ -1819,18 +1967,15 @@ fn open_stinger_dialog(app_rc: &Rc<RefCell<App>>) {
     file_entry.set_text(&path);
     file_entry.set_placeholder_text(Some("Video file (any format FFmpeg decodes)"));
     attach_row(&grid, 0, "File", &file_entry);
+    break_coalesce_on_focus_leave(&file_entry, app_rc);
     let choose = gtk4::Button::with_label("Choose…");
     {
         let app_rc = app_rc.clone();
         let file_entry = file_entry.clone();
         choose.connect_clicked(move |_| {
-            let app_rc2 = app_rc.clone();
             let file_entry2 = file_entry.clone();
             choose_file(&app_rc, "Choose stinger video", move |p| {
                 file_entry2.set_text(&p.to_string_lossy());
-                let mut app = app_rc2.borrow_mut();
-                app.profile.transitions.stinger_path = p.to_string_lossy().to_string();
-                app.apply_live();
             });
         });
     }
@@ -1838,6 +1983,7 @@ fn open_stinger_dialog(app_rc: &Rc<RefCell<App>>) {
     let point_spin = spin_new(0.0, 60000.0, 10.0, 0);
     point_spin.set_value(point_ms as f64);
     attach_row(&grid, 1, "Transition point (ms)", &point_spin);
+    break_coalesce_on_focus_leave(&point_spin, app_rc);
     let audio_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let audio_lbl = gtk4::Label::new(Some("Play stinger audio"));
     audio_lbl.set_xalign(0.0);
@@ -1851,7 +1997,7 @@ fn open_stinger_dialog(app_rc: &Rc<RefCell<App>>) {
         file_entry.connect_changed(move |e| {
             let mut app = app_rc.borrow_mut();
             app.profile.transitions.stinger_path = e.text().to_string();
-            app.apply_live();
+            app.apply_live("Change Stinger Path", Some("stinger-path"));
         });
     }
     {
@@ -1859,7 +2005,7 @@ fn open_stinger_dialog(app_rc: &Rc<RefCell<App>>) {
         point_spin.connect_value_changed(move |s| {
             let mut app = app_rc.borrow_mut();
             app.profile.transitions.stinger_transition_point_ms = s.value() as u32;
-            app.apply_live();
+            app.apply_live("Change Stinger Point", Some("stinger-point"));
         });
     }
     {
@@ -1867,7 +2013,7 @@ fn open_stinger_dialog(app_rc: &Rc<RefCell<App>>) {
         audio_switch.connect_state_set(move |_, active| {
             let mut app = app_rc.borrow_mut();
             app.profile.transitions.stinger_audio = active;
-            app.apply_live();
+            app.apply_live("Toggle Stinger Audio", None);
             glib::Propagation::Proceed
         });
     }
@@ -2386,7 +2532,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.global.tray.headless = ht_switch.is_active();
             app.global.confirm_stream_start = cs_switch.is_active();
             let global_copy: GlobalConfig = app.global.clone();
-            app.commit_profile();
+            app.commit_profile_raw();
             if let Err(e) = config::save_global(&global_copy) {
                 msg_label.set_text(&format!("Failed to save global config: {e}"));
             } else {
@@ -2528,9 +2674,17 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     prefs_button.set_tooltip_text(Some("Preferences"));
     let quit_button = gtk4::Button::from_icon_name("application-exit-symbolic");
     quit_button.set_tooltip_text(Some("Quit Camerino"));
+    let undo_button = gtk4::Button::from_icon_name("edit-undo-symbolic");
+    undo_button.set_tooltip_text(Some("Nothing to undo"));
+    undo_button.set_sensitive(false);
+    let redo_button = gtk4::Button::from_icon_name("edit-redo-symbolic");
+    redo_button.set_tooltip_text(Some("Nothing to redo"));
+    redo_button.set_sensitive(false);
     header.pack_end(&quit_button);
     header.pack_end(&prefs_button);
     header.pack_end(&studio_toggle);
+    header.pack_end(&redo_button);
+    header.pack_end(&undo_button);
 
     let toast_overlay = adw::ToastOverlay::new();
 
@@ -2849,6 +3003,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         stream_status: stream_status.clone(),
         profile_label: profile_label.clone(),
         studio_toggle: studio_toggle.clone(),
+        undo_button: undo_button.clone(),
+        redo_button: redo_button.clone(),
         scenes_list: scenes_list.clone(),
         sources_list: sources_list.clone(),
         scene_ids: Rc::new(RefCell::new(Vec::new())),
@@ -2940,13 +3096,52 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let mut app = app_rc.borrow_mut();
             if app.profile.studio_mode != btn.is_active() {
                 app.profile.studio_mode = btn.is_active();
-                app.commit_profile();
+                app.commit_profile_raw();
             }
         });
     }
     {
         let app_rc = app_rc.clone();
-        prefs_button.connect_clicked(move |_| open_preferences(&app_rc));
+        undo_button.connect_clicked(move |_| perform_history(&app_rc, true));
+    }
+    {
+        let app_rc = app_rc.clone();
+        redo_button.connect_clicked(move |_| perform_history(&app_rc, false));
+    }
+    // Document-level Undo/Redo shortcuts. Capture phase so text fields do not run
+    // their own native undo in parallel with the Profile history.
+    {
+        let app_rc = app_rc.clone();
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let control = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            let alt = state.contains(gtk4::gdk::ModifierType::ALT_MASK);
+            if control && !alt {
+                let ch = key.to_unicode().map(|c| c.to_ascii_lowercase());
+                match ch {
+                    Some('z') => {
+                        perform_history(&app_rc, !shift);
+                        return glib::Propagation::Stop;
+                    }
+                    Some('y') => {
+                        perform_history(&app_rc, false);
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+    }
+    {
+        let app_rc = app_rc.clone();
+        prefs_button.connect_clicked(move |_| {
+            app_rc.borrow_mut().history.break_coalesce();
+            open_preferences(&app_rc);
+        });
     }
     {
         let app_rc = app_rc.clone();
@@ -2987,6 +3182,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let id = { ui_scene_ids.borrow().get(idx).cloned() };
             if let Some(id) = id {
                 let mut app = app_rc.borrow_mut();
+                app.history.break_coalesce();
                 if let Err(e) = app.engine.select_scene_preview(&id) {
                     eprintln!("camerino: {e}");
                 }
@@ -3044,7 +3240,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let idx = row.index() as usize;
             let id = { ui_source_ids.borrow().get(idx).cloned() };
             if let Some(id) = id {
-                app_rc.borrow_mut().selected_source_id = Some(id);
+                let mut app = app_rc.borrow_mut();
+                if app.selected_source_id.as_deref() != Some(id.as_str()) {
+                    app.history.break_coalesce();
+                }
+                app.selected_source_id = Some(id);
             }
         });
     }
@@ -3065,14 +3265,17 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 return;
             };
             let editor_scene = app.editor_scene_id();
+            let mut moved = false;
             if let Some(scene) = app.profile.scene_mut(&editor_scene) {
                 if let Some(pos) = scene.placements.iter().position(|p| p.source_id == id) {
                     if pos + 1 < scene.placements.len() {
                         scene.placements.swap(pos, pos + 1);
-                        drop(app);
-                        app_rc.borrow_mut().commit_profile();
+                        moved = true;
                     }
                 }
+            }
+            if moved {
+                app.commit_profile("Move Source Up");
             }
         });
     }
@@ -3084,14 +3287,17 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 return;
             };
             let editor_scene = app.editor_scene_id();
+            let mut moved = false;
             if let Some(scene) = app.profile.scene_mut(&editor_scene) {
                 if let Some(pos) = scene.placements.iter().position(|p| p.source_id == id) {
                     if pos > 0 {
                         scene.placements.swap(pos, pos - 1);
-                        drop(app);
-                        app_rc.borrow_mut().commit_profile();
+                        moved = true;
                     }
                 }
+            }
+            if moved {
+                app.commit_profile("Move Source Down");
             }
         });
     }
@@ -3108,10 +3314,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             if let Some(id) = TRANSITION_IDS.get(idx) {
                 let mut app = app_rc.borrow_mut();
                 app.profile.transitions.selected = id.to_string();
-                app.apply_live();
+                app.apply_live("Select Transition", None);
             }
         });
     }
+    break_coalesce_on_focus_leave(&duration_spin, app_rc);
     {
         let app_rc = app_rc.clone();
         let syncing = ui.syncing_transition.clone();
@@ -3127,7 +3334,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             } else if sel == "fade" || sel == "random" {
                 app.profile.transitions.fade_duration_ms = v;
             }
-            app.apply_live();
+            app.apply_live("Change Transition Duration", Some("transition-duration"));
         });
     }
     {
@@ -3138,6 +3345,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let app_rc = app_rc.clone();
         cut_button.connect_clicked(move |_| {
             let mut app = app_rc.borrow_mut();
+            app.history.break_coalesce();
             app.engine.cut_to_preview();
             app.profile_rev = app.profile_rev.wrapping_add(1);
         });
@@ -3146,7 +3354,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let app_rc = app_rc.clone();
         let overlay = toast_overlay.clone();
         transition_button.connect_clicked(move |_| {
-            let res = { app_rc.borrow_mut().engine.take_transition() };
+            let res = {
+                let mut app = app_rc.borrow_mut();
+                app.history.break_coalesce();
+                app.engine.take_transition()
+            };
             match res {
                 Ok(()) => {
                     let mut app = app_rc.borrow_mut();
@@ -3244,6 +3456,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 }
                 let selected_before = app.selected_source_id.clone();
                 if let Some((id, _, _, _, _)) = &hit {
+                    if app.selected_source_id.as_deref() != Some(id.as_str()) {
+                        app.history.break_coalesce();
+                    }
                     app.selected_source_id = Some(id.clone());
                 }
                 (hit, selected_before)
@@ -3347,16 +3562,21 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(1);
         gesture.connect_released(move |_, _, _, _| {
-            let was_active = {
+            let (was_active, mode) = {
                 let mut d = drag.borrow_mut();
                 let active = d.active;
+                let mode = d.mode;
                 d.active = false;
                 d.mode = DragMode::None;
                 d.source_id = None;
-                active
+                (active, mode)
             };
             if was_active {
-                app_rc.borrow_mut().commit_profile();
+                let label = match mode {
+                    DragMode::Resize => "Resize Source",
+                    DragMode::Move | DragMode::None => "Move Source",
+                };
+                app_rc.borrow_mut().commit_profile(label);
                 area.queue_draw();
             }
         });
@@ -3533,6 +3753,31 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     }
     ui.program_pane.set_visible(studio);
     ui.transition_box.set_visible(studio);
+
+    // Undo/Redo header buttons
+    {
+        let app = app_rc.borrow();
+        let can_undo = app.history.can_undo();
+        ui.undo_button.set_sensitive(can_undo);
+        let undo_tip = app
+            .history
+            .undo_label()
+            .map(|label| format!("Undo {label}"))
+            .unwrap_or_else(|| "Nothing to undo".to_string());
+        if ui.undo_button.tooltip_text().as_deref() != Some(undo_tip.as_str()) {
+            ui.undo_button.set_tooltip_text(Some(&undo_tip));
+        }
+        let can_redo = app.history.can_redo();
+        ui.redo_button.set_sensitive(can_redo);
+        let redo_tip = app
+            .history
+            .redo_label()
+            .map(|label| format!("Redo {label}"))
+            .unwrap_or_else(|| "Nothing to redo".to_string());
+        if ui.redo_button.tooltip_text().as_deref() != Some(redo_tip.as_str()) {
+            ui.redo_button.set_tooltip_text(Some(&redo_tip));
+        }
+    }
 
     // Header status
     let (

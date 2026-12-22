@@ -5,6 +5,7 @@ mod capture;
 mod config;
 mod engine;
 mod gui;
+mod history;
 mod ipc;
 mod notify;
 mod secrets;

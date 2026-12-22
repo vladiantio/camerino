@@ -6,6 +6,7 @@ use crate::config::{
 };
 use crate::engine::media::probe_video_size;
 use crate::engine::{Engine, EngineEvent};
+use crate::history::{History, HistoryStep};
 use crate::ipc::{ControlServer, Request, Response};
 use crate::notify::notify;
 use crate::secrets;
@@ -51,6 +52,7 @@ pub struct App {
     pub application: Option<libadwaita::Application>,
     pub main_loop: Option<glib::MainLoop>,
     pub quitting: bool,
+    pub history: History,
     pub profile_rev: u64,
     pub selected_source_id: Option<String>,
     pub selected_audio_channel: Option<String>,
@@ -70,12 +72,14 @@ impl App {
         let browser_sink_module = devices::load_null_sink(BROWSER_SINK);
         std::env::set_var("PULSE_SINK", BROWSER_SINK);
         let engine = Engine::new(profile.clone())?;
+        let history = History::new(&profile);
         let profile_name = global.active_profile.clone();
         let app = App {
             global,
             profile_name,
             profile,
             engine,
+            history,
             tray: TrayManager::new(),
             server,
             started_headless,
@@ -102,7 +106,17 @@ impl App {
         )
     }
 
-    pub fn commit_profile(&mut self) {
+    /// Commits an undoable Profile edit: records a history step, applies it to the
+    /// engine, saves the Profile and forces a UI rebuild.
+    pub fn commit_profile(&mut self, label: &str) {
+        self.history.record(&self.profile, label, None);
+        self.commit_profile_raw();
+    }
+
+    /// Commits a Profile change that is outside the undo history (Preferences,
+    /// Studio Mode toggle). It never records a step and keeps the redo stack.
+    pub fn commit_profile_raw(&mut self) {
+        self.history.break_coalesce();
         self.engine.apply_profile(&self.profile);
         if let Err(e) = config::save_profile(&self.profile_name, &self.profile) {
             notify("Camerino", &format!("Failed to save profile: {e}"));
@@ -116,10 +130,30 @@ impl App {
         }
     }
 
-    /// Applies profile changes to the engine and saves without forcing a full UI rebuild.
-    pub fn apply_live(&mut self) {
+    /// Applies undoable Profile changes to the engine and saves without forcing a full UI
+    /// rebuild. `coalesce_key` groups consecutive edits of the same field into one step.
+    pub fn apply_live(&mut self, label: &str, coalesce_key: Option<&str>) {
+        self.history.record(&self.profile, label, coalesce_key);
         self.engine.apply_profile(&self.profile);
         self.save_profile_quiet();
+    }
+
+    pub fn undo(&mut self) -> Option<HistoryStep> {
+        let step = self.history.undo(&self.profile)?;
+        self.history.apply_step(&mut self.profile, &step);
+        self.engine.apply_profile(&self.profile);
+        self.save_profile_quiet();
+        self.profile_rev = self.profile_rev.wrapping_add(1);
+        Some(step)
+    }
+
+    pub fn redo(&mut self) -> Option<HistoryStep> {
+        let step = self.history.redo(&self.profile)?;
+        self.history.apply_step(&mut self.profile, &step);
+        self.engine.apply_profile(&self.profile);
+        self.save_profile_quiet();
+        self.profile_rev = self.profile_rev.wrapping_add(1);
+        Some(step)
     }
 
     pub fn handle_engine_events(&mut self) {
@@ -141,6 +175,8 @@ impl App {
                     notify("Recording saved", &path.display().to_string());
                 }
                 EngineEvent::SourceToken { source_id, token } => {
+                    // Restore tokens are engine-owned metadata, not Undo Steps.
+                    self.history.set_token(&source_id, token.clone());
                     let mut changed = false;
                     if let Some(src) = self.profile.source_mut(&source_id) {
                         if let SourceKind::Monitor { restore_token }
@@ -258,6 +294,7 @@ impl App {
         self.global = global;
         self.profile_name = name.clone();
         self.profile = profile;
+        self.history.reset(&self.profile);
         self.selected_source_id = None;
         self.selected_audio_channel = None;
         self.engine.reset_for_profile(&self.profile);
@@ -316,7 +353,7 @@ impl App {
             name.trim().to_string()
         };
         self.profile.scenes.push(SceneConfig::new(id.clone(), name));
-        self.commit_profile();
+        self.commit_profile("Add Scene");
         id
     }
 
@@ -339,7 +376,7 @@ impl App {
                 self.engine.program_scene_id = first.id.clone();
             }
         }
-        self.commit_profile();
+        self.commit_profile("Remove Scene");
         Ok(())
     }
 
@@ -395,7 +432,7 @@ impl App {
             _ => {}
         }
         self.selected_source_id = Some(id.clone());
-        self.commit_profile();
+        self.commit_profile("Add Source");
         Ok(id)
     }
 
@@ -417,7 +454,7 @@ impl App {
             scene.placements.push(placement);
         }
         self.selected_source_id = Some(source_id.to_string());
-        self.commit_profile();
+        self.commit_profile("Add Source to Scene");
         Ok(())
     }
 
@@ -427,7 +464,7 @@ impl App {
         if self.selected_source_id.as_deref() == Some(source_id) {
             self.selected_source_id = None;
         }
-        self.commit_profile();
+        self.commit_profile("Remove Source");
     }
 
     pub fn add_audio_channel(
@@ -471,7 +508,7 @@ impl App {
             None,
         ));
         self.selected_audio_channel = Some(id.clone());
-        self.commit_profile();
+        self.commit_profile("Add Audio Channel");
         Some(id)
     }
 
@@ -480,10 +517,11 @@ impl App {
         if self.selected_audio_channel.as_deref() == Some(id) {
             self.selected_audio_channel = None;
         }
-        self.commit_profile();
+        self.commit_profile("Remove Audio Channel");
     }
 
     pub fn add_filter_to_channel(&mut self, channel_id: &str, filter: FilterConfig) {
+        let label = format!("Add {}", filter.kind_name());
         if let Some(ch) = self
             .profile
             .audio_channels
@@ -491,7 +529,7 @@ impl App {
             .find(|c| c.id == channel_id)
         {
             ch.filters.push(filter);
-            self.commit_profile();
+            self.commit_profile(&label);
         }
     }
 
