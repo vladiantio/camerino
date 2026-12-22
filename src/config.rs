@@ -26,6 +26,47 @@ impl Default for TrayConfig {
     }
 }
 
+pub const MIN_PREVIEW_WIDTH: u32 = 160;
+pub const MIN_PREVIEW_HEIGHT: u32 = 90;
+pub const MAX_PREVIEW_WIDTH: u32 = 1920;
+pub const MAX_PREVIEW_HEIGHT: u32 = 1080;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PreviewConfig {
+    #[serde(default = "default_preview_max_width")]
+    pub max_width: u32,
+    #[serde(default = "default_preview_max_height")]
+    pub max_height: u32,
+}
+
+impl Default for PreviewConfig {
+    fn default() -> Self {
+        Self {
+            max_width: default_preview_max_width(),
+            max_height: default_preview_max_height(),
+        }
+    }
+}
+
+impl PreviewConfig {
+    pub fn clamped(&self) -> Self {
+        Self {
+            max_width: self.max_width.clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH),
+            max_height: self
+                .max_height
+                .clamp(MIN_PREVIEW_HEIGHT, MAX_PREVIEW_HEIGHT),
+        }
+    }
+}
+
+fn default_preview_max_width() -> u32 {
+    480
+}
+
+fn default_preview_max_height() -> u32 {
+    300
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GlobalConfig {
     #[serde(default = "default_profile_name")]
@@ -34,6 +75,8 @@ pub struct GlobalConfig {
     pub on_window_close: WindowClose,
     #[serde(default = "default_true")]
     pub confirm_stream_start: bool,
+    #[serde(default)]
+    pub preview: PreviewConfig,
     #[serde(default)]
     pub tray: TrayConfig,
 }
@@ -44,6 +87,7 @@ impl Default for GlobalConfig {
             active_profile: default_profile_name(),
             on_window_close: WindowClose::Background,
             confirm_stream_start: true,
+            preview: PreviewConfig::default(),
             tray: TrayConfig::default(),
         }
     }
@@ -1510,7 +1554,11 @@ pub fn save_global(global: &GlobalConfig) -> Result<(), String> {
 pub fn load_global() -> GlobalConfig {
     let path = global_config_path();
     match fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).unwrap_or_default(),
+        Ok(text) => {
+            let mut global: GlobalConfig = toml::from_str(&text).unwrap_or_default();
+            global.preview = global.preview.clamped();
+            global
+        }
         Err(_) => GlobalConfig::default(),
     }
 }
@@ -1955,8 +2003,40 @@ mod tests {
 
         let text = toml::to_string_pretty(&GlobalConfig::default()).unwrap();
         assert!(text.contains("confirm_stream_start = true"));
+        assert!(text.contains("[preview]"));
+        assert!(text.contains("max_width = 480"));
+        assert!(text.contains("max_height = 300"));
         let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
         assert_eq!(roundtrip, GlobalConfig::default());
+    }
+
+    #[test]
+    fn global_config_preview_defaults_roundtrip_and_clamps() {
+        let legacy: GlobalConfig =
+            toml::from_str("active_profile = \"default\"\non_window_close = \"background\"\n")
+                .unwrap();
+        assert_eq!(legacy.preview, PreviewConfig::default());
+
+        let partial: GlobalConfig =
+            toml::from_str("active_profile = \"default\"\n[preview]\nmax_width = 960\n").unwrap();
+        assert_eq!(partial.preview.max_width, 960);
+        assert_eq!(partial.preview.max_height, 300);
+
+        let low = PreviewConfig {
+            max_width: 1,
+            max_height: 1,
+        }
+        .clamped();
+        assert_eq!(low.max_width, MIN_PREVIEW_WIDTH);
+        assert_eq!(low.max_height, MIN_PREVIEW_HEIGHT);
+
+        let high = PreviewConfig {
+            max_width: 9999,
+            max_height: 9999,
+        }
+        .clamped();
+        assert_eq!(high.max_width, MAX_PREVIEW_WIDTH);
+        assert_eq!(high.max_height, MAX_PREVIEW_HEIGHT);
     }
 
     #[test]

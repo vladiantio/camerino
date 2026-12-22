@@ -71,7 +71,7 @@ impl App {
         let server = ControlServer::start()?;
         let browser_sink_module = devices::load_null_sink(BROWSER_SINK);
         std::env::set_var("PULSE_SINK", BROWSER_SINK);
-        let engine = Engine::new(profile.clone())?;
+        let engine = Engine::new(profile.clone(), global.preview.clone())?;
         let history = History::new(&profile);
         let profile_name = global.active_profile.clone();
         let app = App {

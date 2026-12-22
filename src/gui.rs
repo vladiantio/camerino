@@ -2517,6 +2517,39 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         });
     }
 
+    // Preview (global)
+    let preview_title = gtk4::Label::new(Some("Preview"));
+    preview_title.add_css_class("heading");
+    preview_title.set_xalign(0.0);
+    content.append(&preview_title);
+    let preview_grid = helper_grid();
+    let preview = global.preview.clamped();
+    let preview_w = spin_new(
+        config::MIN_PREVIEW_WIDTH as f64,
+        config::MAX_PREVIEW_WIDTH as f64,
+        16.0,
+        0,
+    );
+    preview_w.set_value(preview.max_width as f64);
+    attach_row(&preview_grid, 0, "Max width (px)", &preview_w);
+    let preview_h = spin_new(
+        config::MIN_PREVIEW_HEIGHT as f64,
+        config::MAX_PREVIEW_HEIGHT as f64,
+        16.0,
+        0,
+    );
+    preview_h.set_value(preview.max_height as f64);
+    attach_row(&preview_grid, 1, "Max height (px)", &preview_h);
+    let preview_note = gtk4::Label::new(Some(
+        "Fits the Canvas preview into this box while preserving its aspect ratio (never larger than the Canvas). Applies to the Preview and Program panes; Outputs are not affected.",
+    ));
+    preview_note.set_xalign(0.0);
+    preview_note.set_hexpand(true);
+    preview_note.set_wrap(true);
+    preview_note.add_css_class("dim-label");
+    preview_grid.attach(&preview_note, 0, 2, 2, 1);
+    content.append(&preview_grid);
+
     // Global behavior
     let glob_title = gtk4::Label::new(Some("Window & Tray"));
     glob_title.add_css_class("heading");
@@ -2786,6 +2819,13 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             };
             app.global.tray.headless = ht_switch.is_active();
             app.global.confirm_stream_start = cs_switch.is_active();
+            let preview_cfg = config::PreviewConfig {
+                max_width: preview_w.value() as u32,
+                max_height: preview_h.value() as u32,
+            }
+            .clamped();
+            app.global.preview = preview_cfg.clone();
+            app.engine.set_preview_config(&preview_cfg);
             let global_copy: GlobalConfig = app.global.clone();
             app.commit_profile_raw();
             if let Err(e) = config::save_global(&global_copy) {

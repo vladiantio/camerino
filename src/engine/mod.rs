@@ -10,7 +10,8 @@ use crate::bounds;
 use crate::capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
 use crate::capture::pw::PwCapture;
 use crate::config::{
-    AudioChannelKind, Profile, RecordingConfig, SceneConfig, SourceConfig, SourceKind,
+    AudioChannelKind, PreviewConfig, Profile, RecordingConfig, SceneConfig, SourceConfig,
+    SourceKind,
 };
 use crate::engine::gl::{
     GlEngine, GlTarget, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE, FLAG_PREMULT, FLAG_SWIZZLE,
@@ -282,6 +283,7 @@ impl StreamHandle {
 
 pub struct Engine {
     pub profile: Profile,
+    preview_config: PreviewConfig,
     preview_target: GlTarget,
     program_target: GlTarget,
     program_preview_target: GlTarget,
@@ -312,10 +314,13 @@ pub struct Engine {
     gl: Rc<GlEngine>,
 }
 
-fn preview_dims(canvas_w: u32, canvas_h: u32) -> (u32, u32) {
+fn preview_dims(canvas_w: u32, canvas_h: u32, preview: &PreviewConfig) -> (u32, u32) {
+    let preview = preview.clamped();
     let cw = canvas_w.max(2) as f32;
     let ch = canvas_h.max(2) as f32;
-    let scale = (480.0 / cw).min(300.0 / ch).min(1.0);
+    let scale = (preview.max_width as f32 / cw)
+        .min(preview.max_height as f32 / ch)
+        .min(1.0);
     let w = (cw * scale).round().max(2.0) as u32;
     let h = (ch * scale).round().max(2.0) as u32;
     (w & !1, h & !1)
@@ -478,7 +483,7 @@ fn dma_capture_callback_for(
 }
 
 impl Engine {
-    pub fn new(profile: Profile) -> Result<Self, String> {
+    pub fn new(profile: Profile, preview: PreviewConfig) -> Result<Self, String> {
         let render_node = std::env::var("CAMERINO_RENDER_NODE").unwrap_or_else(|_| {
             if std::path::Path::new("/dev/dri/renderD129").exists() {
                 "/dev/dri/renderD129".to_string()
@@ -491,7 +496,8 @@ impl Engine {
         gl.make_current();
         let cw = profile.canvas.width.max(2);
         let ch = profile.canvas.height.max(2);
-        let (pw, ph) = preview_dims(cw, ch);
+        let preview_config = preview.clamped();
+        let (pw, ph) = preview_dims(cw, ch, &preview_config);
         let preview_target = gl.target_new(pw, ph);
         let program_target = gl.target_new(cw, ch);
         let program_preview_target = gl.target_new(pw, ph);
@@ -506,6 +512,7 @@ impl Engine {
         let audio = AudioEngine::new();
         let mut engine = Self {
             profile: profile.clone(),
+            preview_config,
             preview_target,
             program_target,
             program_preview_target,
@@ -584,7 +591,7 @@ impl Engine {
         self.preview_dirty = true;
         let cw = profile.canvas.width.max(2);
         let ch = profile.canvas.height.max(2);
-        let (pw, ph) = preview_dims(cw, ch);
+        let (pw, ph) = preview_dims(cw, ch, &self.preview_config);
         self.program_target.resize(cw, ch);
         self.scene_a.resize(cw, ch);
         self.scene_b.resize(cw, ch);
@@ -623,6 +630,23 @@ impl Engine {
         // Audio channels first so media sources get their rings.
         self.audio.sync_channels(profile);
         self.sync_sources(profile);
+    }
+
+    /// Updates the maximum preview box and resizes the preview render targets.
+    /// Only affects the UI preview panes, not Canvas or output targets.
+    pub fn set_preview_config(&mut self, preview: &PreviewConfig) {
+        let preview = preview.clamped();
+        if self.preview_config == preview {
+            return;
+        }
+        self.preview_config = preview;
+        self.gl.make_current();
+        let cw = self.profile.canvas.width.max(2);
+        let ch = self.profile.canvas.height.max(2);
+        let (pw, ph) = preview_dims(cw, ch, &self.preview_config);
+        self.preview_target.resize(pw, ph);
+        self.program_preview_target.resize(pw, ph);
+        self.preview_dirty = true;
     }
 
     fn kind_fingerprint(kind: &SourceKind) -> String {
@@ -2760,6 +2784,30 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_dims_fits_box_and_caps_to_canvas() {
+        let default = PreviewConfig::default();
+        assert_eq!(preview_dims(1920, 1080, &default), (480, 270));
+        assert_eq!(preview_dims(1280, 720, &default), (480, 270));
+        assert_eq!(preview_dims(1440, 1080, &default), (400, 300));
+        assert_eq!(preview_dims(640, 360, &default), (480, 270));
+        assert_eq!(preview_dims(160, 90, &default), (160, 90));
+
+        let high = PreviewConfig {
+            max_width: 1920,
+            max_height: 1080,
+        };
+        assert_eq!(preview_dims(1920, 1080, &high), (1920, 1080));
+        assert_eq!(preview_dims(3840, 2160, &high), (1920, 1080));
+        assert_eq!(preview_dims(1080, 1920, &high), (608, 1080));
+
+        let clamped = PreviewConfig {
+            max_width: 0,
+            max_height: 99999,
+        };
+        assert_eq!(preview_dims(1920, 1080, &clamped), (160, 90));
+    }
 
     #[test]
     fn reconnect_backoff_grows_and_caps() {
