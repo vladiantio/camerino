@@ -2779,6 +2779,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         1
     });
     attach_row(&glob_grid, 0, "On window close", &close_dd);
+    let always_tray_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let at_lbl = gtk4::Label::new(Some("Always show tray icon"));
+    at_lbl.set_xalign(0.0);
+    at_lbl.set_hexpand(true);
+    let at_switch = gtk4::Switch::new();
+    at_switch.set_active(global.tray.always);
+    always_tray_row.append(&at_lbl);
+    always_tray_row.append(&at_switch);
+    glob_grid.attach(&always_tray_row, 0, 1, 2, 1);
     let headless_tray_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let ht_lbl = gtk4::Label::new(Some("Tray icon for headless instances"));
     ht_lbl.set_xalign(0.0);
@@ -2787,7 +2796,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     ht_switch.set_active(global.tray.headless);
     headless_tray_row.append(&ht_lbl);
     headless_tray_row.append(&ht_switch);
-    glob_grid.attach(&headless_tray_row, 0, 1, 2, 1);
+    glob_grid.attach(&headless_tray_row, 0, 2, 2, 1);
     let confirm_stream_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let cs_lbl = gtk4::Label::new(Some("Confirm before starting streaming"));
     cs_lbl.set_xalign(0.0);
@@ -2796,7 +2805,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     cs_switch.set_active(global.confirm_stream_start);
     confirm_stream_row.append(&cs_lbl);
     confirm_stream_row.append(&cs_switch);
-    glob_grid.attach(&confirm_stream_row, 0, 2, 2, 1);
+    glob_grid.attach(&confirm_stream_row, 0, 3, 2, 1);
     content.append(&glob_grid);
 
     scroller.set_child(Some(&content));
@@ -3038,6 +3047,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             } else {
                 WindowClose::Quit
             };
+            app.global.tray.always = at_switch.is_active();
             app.global.tray.headless = ht_switch.is_active();
             app.global.confirm_stream_start = cs_switch.is_active();
             let preview_cfg = config::PreviewConfig {

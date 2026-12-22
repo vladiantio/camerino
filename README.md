@@ -67,7 +67,8 @@ max_width = 480 # maximum Canvas preview render width in pixels
 max_height = 300 # maximum Canvas preview render height in pixels
 
 [tray]
-headless = true # show the tray icon for headless instances
+always = true # keep the tray icon visible while Camerino is running
+headless = true # show the tray icon for headless instances when always = false
 
 [snapping]
 enabled = true # snap Source Placements while dragging on the canvas
@@ -77,6 +78,8 @@ distance_px = 8 # snap threshold in screen pixels (1-32)
 ```
 
 `confirm_stream_start` is also available in **Preferences** as **Confirm before starting streaming**. When enabled (the default, including for existing configs that omit the key), every attempt to start a Stream shows a confirmation dialog; when disabled, Streams start immediately from every entry point.
+
+`tray.always` is also available in **Preferences** as **Always show tray icon**.
 
 `[preview]` (`max_width`/`max_height`, Preferences: **Preview** → **Max width (px)** / **Max height (px)**) is a global setting for the Preview and Program panes in Studio Mode. The Canvas is scaled to fit inside that box while preserving its aspect ratio, never larger than the Canvas itself, with even resulting dimensions. Missing keys default to 480×300; values are clamped to 160–1920 × 90–1080. Changes apply immediately on **Apply**, even while a Recording or Stream is active, and do not alter the Canvas or Outputs.
 
@@ -152,9 +155,9 @@ binds {
 
 ### Tray icon
 
-- A hidden GUI with `on_window_close = "background"` registers a StatusNotifierItem tray icon; it disappears while the window is visible and returns when the window is closed to the background.
-- A headless instance registers the same tray icon when `tray.headless = true`.
-- Menu: **Open**, **Start/Stop Recording**, **Start/Stop Streaming**, **Quit**. Left click opens the window. The icon and tooltip reflect idle, recording, streaming or both. **Start Streaming** follows the same confirmation rule as the header button, showing the window with the dialog when the instance is hidden or headless.
+- With `tray.always = true` (the default, including for existing configs that omit the key), a StatusNotifierItem tray icon stays registered for the whole lifetime of the process: while the window is visible, while a GUI instance is hidden in the background, and in headless instances.
+- With `tray.always = false`, a hidden GUI with `on_window_close = "background"` registers the tray icon only while its window is hidden, and a headless instance registers it only when `tray.headless = true`.
+- Menu: **Open**, **Start/Stop Recording**, **Start/Stop Streaming**, **Quit**. Left click opens the window; when the window is already visible it presents and focuses it instead of hiding it. The icon and tooltip reflect idle, recording, streaming or both. **Start Streaming** follows the same confirmation rule as the header button, showing the window with the dialog when the instance is hidden or headless. `on_window_close = "quit"` still exits the application and removes the tray icon.
 - If no StatusNotifierWatcher is available the icon is skipped silently.
 
 ### Browser audio note

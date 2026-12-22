@@ -1,0 +1,3 @@
+# Keep the tray icon active by default
+
+The tray icon stays registered for the whole lifetime of the Camerino process by default, including while the GUI window is visible and in headless instances, controlled by the global `[tray] always = true` setting (also exposed in Preferences as **Always show tray icon**). With `tray.always = false`, the previous rules apply: a hidden GUI with `on_window_close = "background"` shows the icon only while its window is hidden, and a headless instance shows it only when `tray.headless = true`. The **Open** menu item and left click present and focus an existing window without hiding it, `on_window_close = "quit"` still exits and removes the icon, and `status` reports the resulting visibility. This amends ADR 0005.

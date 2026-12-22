@@ -17,12 +17,17 @@ pub enum WindowClose {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TrayConfig {
     #[serde(default = "default_true")]
+    pub always: bool,
+    #[serde(default = "default_true")]
     pub headless: bool,
 }
 
 impl Default for TrayConfig {
     fn default() -> Self {
-        Self { headless: true }
+        Self {
+            always: true,
+            headless: true,
+        }
     }
 }
 
@@ -2069,6 +2074,26 @@ mod tests {
         assert!(text.contains("[preview]"));
         assert!(text.contains("max_width = 480"));
         assert!(text.contains("max_height = 300"));
+        let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
+        assert_eq!(roundtrip, GlobalConfig::default());
+    }
+
+    #[test]
+    fn global_config_tray_defaults_and_roundtrips() {
+        let legacy: GlobalConfig =
+            toml::from_str("active_profile = \"default\"\n[tray]\nheadless = false\n").unwrap();
+        assert!(legacy.tray.always);
+        assert!(!legacy.tray.headless);
+
+        let disabled: GlobalConfig =
+            toml::from_str("active_profile = \"default\"\n[tray]\nalways = false\n").unwrap();
+        assert!(!disabled.tray.always);
+        assert!(disabled.tray.headless);
+
+        let text = toml::to_string_pretty(&GlobalConfig::default()).unwrap();
+        assert!(text.contains("[tray]"));
+        assert!(text.contains("always = true"));
+        assert!(text.contains("headless = true"));
         let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
         assert_eq!(roundtrip, GlobalConfig::default());
     }

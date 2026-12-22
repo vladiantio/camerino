@@ -587,11 +587,14 @@ impl App {
             .scene(&self.engine.program_scene_id)
             .map(|s| s.name.clone())
             .unwrap_or_default();
-        let want_tray = if self.has_window {
-            !self.window_visible && self.global.on_window_close == WindowClose::Background
-        } else {
-            self.started_headless && self.global.tray.headless
-        };
+        let want_tray = should_show_tray(
+            self.global.tray.always,
+            self.has_window,
+            self.window_visible,
+            &self.global.on_window_close,
+            self.started_headless,
+            self.global.tray.headless,
+        );
         serde_json::json!({
             "instance": if self.has_window && self.window_visible { "gui" } else { "background" },
             "started_headless": self.started_headless,
@@ -677,11 +680,14 @@ impl App {
     }
 
     pub fn update_tray(&mut self) {
-        let want_visible = if self.has_window {
-            !self.window_visible && self.global.on_window_close == WindowClose::Background
-        } else {
-            self.started_headless && self.global.tray.headless
-        };
+        let want_visible = should_show_tray(
+            self.global.tray.always,
+            self.has_window,
+            self.window_visible,
+            &self.global.on_window_close,
+            self.started_headless,
+            self.global.tray.headless,
+        );
         let state = TrayState {
             recording: self.engine.recording.is_some(),
             streaming: self.engine.stream.is_some(),
@@ -896,6 +902,24 @@ pub fn request_stream_action(
     }
 }
 
+fn should_show_tray(
+    always: bool,
+    has_window: bool,
+    window_visible: bool,
+    on_window_close: &WindowClose,
+    started_headless: bool,
+    headless_tray: bool,
+) -> bool {
+    if always {
+        return true;
+    }
+    if has_window {
+        !window_visible && *on_window_close == WindowClose::Background
+    } else {
+        started_headless && headless_tray
+    }
+}
+
 pub fn fmt_duration(d: Duration) -> String {
     let total = d.as_secs();
     let h = total / 3600;
@@ -968,5 +992,66 @@ mod tests {
         assert_eq!(fmt_duration(Duration::from_secs(5)), "00:05");
         assert_eq!(fmt_duration(Duration::from_secs(65)), "01:05");
         assert_eq!(fmt_duration(Duration::from_secs(3661)), "01:01:01");
+    }
+
+    #[test]
+    fn tray_visibility_rules() {
+        assert!(should_show_tray(
+            true,
+            true,
+            true,
+            &WindowClose::Quit,
+            false,
+            false
+        ));
+        assert!(should_show_tray(
+            true,
+            false,
+            false,
+            &WindowClose::Background,
+            true,
+            false
+        ));
+
+        assert!(!should_show_tray(
+            false,
+            true,
+            true,
+            &WindowClose::Background,
+            false,
+            true
+        ));
+        assert!(should_show_tray(
+            false,
+            true,
+            false,
+            &WindowClose::Background,
+            false,
+            false
+        ));
+        assert!(!should_show_tray(
+            false,
+            true,
+            false,
+            &WindowClose::Quit,
+            false,
+            true
+        ));
+        assert!(should_show_tray(
+            false,
+            false,
+            false,
+            &WindowClose::Quit,
+            true,
+            true
+        ));
+        assert!(!should_show_tray(
+            false,
+            false,
+            false,
+            &WindowClose::Background,
+            true,
+            false
+        ));
     }
 }

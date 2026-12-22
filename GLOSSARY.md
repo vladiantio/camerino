@@ -104,7 +104,7 @@ _Avoid_: action, transaction, change
 The per-Profile, in-memory, linear sequence of Undo Steps available during a Camerino session. Switching Profiles or quitting discards it, and a new Undo Step after an Undo discards the redo branch.
 
 **Tray Icon**:
-The system tray entry shown by an instance while its window is hidden; it offers quick actions and disappears while the window is visible. Hidden GUI instances show it in background mode; headless instances show it when enabled in the global settings.
+The system tray entry offered by a running instance, with quick actions and a tooltip reflecting its Output state. By default it stays visible for the whole lifetime of the process, regardless of window visibility or headless mode; when `tray.always` is disabled, hidden GUI instances show it in background mode and headless instances show it when enabled in the global settings.
 
 **Output**:
 A destination for the composed signal: a Recording or a Stream.
