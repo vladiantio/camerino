@@ -1,8 +1,10 @@
 use crate::app::{outputs_active, App};
 use crate::bounds;
 use crate::config::{
-    self, AudioChannelKind, BoundsMode, FilterConfig, GlobalConfig, HorizontalAlign, SourceKind,
-    SourcePlacement, VerticalAlign, WindowClose,
+    self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, EncoderAq, EncoderCodec,
+    EncoderConfig, EncoderMultipass, EncoderOutput, EncoderPreset, EncoderProfile, EncoderTune,
+    FilterConfig, GlobalConfig, HorizontalAlign, SourceKind, SourcePlacement, VerticalAlign,
+    WindowClose,
 };
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use crate::secrets;
@@ -652,6 +654,223 @@ fn spin_new(min: f64, max: f64, step: f64, digits: u32) -> gtk4::SpinButton {
     s.set_digits(digits);
     s.set_numeric(true);
     s
+}
+
+struct EncoderControlState {
+    presets: Vec<EncoderPreset>,
+    tunes: Vec<EncoderTune>,
+    profiles: Vec<EncoderProfile>,
+    multipasses: Vec<EncoderMultipass>,
+    aqs: Vec<EncoderAq>,
+}
+
+#[derive(Clone)]
+struct EncoderControls {
+    preset: gtk4::DropDown,
+    tune: gtk4::DropDown,
+    encoder_profile: gtk4::DropDown,
+    b_frames: gtk4::SpinButton,
+    multipass: gtk4::DropDown,
+    multipass_label: gtk4::Label,
+    lookahead: gtk4::SpinButton,
+    lookahead_label: gtk4::Label,
+    aq: gtk4::DropDown,
+    state: Rc<RefCell<EncoderControlState>>,
+}
+
+fn dropdown_from_options<T: Copy>(options: &[T], label: fn(T) -> &'static str) -> gtk4::DropDown {
+    let labels: Vec<&str> = options.iter().map(|value| label(*value)).collect();
+    gtk4::DropDown::from_strings(&labels)
+}
+
+fn set_dropdown_options<T: Copy + PartialEq>(
+    dropdown: &gtk4::DropDown,
+    current: &mut Vec<T>,
+    options: &[T],
+    label: fn(T) -> &'static str,
+    selected: T,
+) {
+    *current = options.to_vec();
+    let labels: Vec<&str> = options.iter().map(|value| label(*value)).collect();
+    let list = gtk4::StringList::new(&labels);
+    dropdown.set_model(Some(&list));
+    let index = options
+        .iter()
+        .position(|value| *value == selected)
+        .unwrap_or(0);
+    dropdown.set_selected(index as u32);
+}
+
+impl EncoderControls {
+    fn new(codec: EncoderCodec, output: EncoderOutput, config: &EncoderConfig) -> Self {
+        let presets = EncoderPreset::options(codec);
+        let tunes = EncoderTune::options(codec);
+        let profiles = EncoderProfile::options(codec);
+        let multipasses = EncoderMultipass::options(codec);
+        let aqs = EncoderAq::options(codec);
+        let (la_min, la_max) = lookahead_bounds(codec);
+        let multipass_label = gtk4::Label::new(Some("Multipass"));
+        multipass_label.set_xalign(0.0);
+        multipass_label.add_css_class("dim-label");
+        let lookahead_label = gtk4::Label::new(Some("Look-ahead (frames)"));
+        lookahead_label.set_xalign(0.0);
+        lookahead_label.add_css_class("dim-label");
+        let controls = Self {
+            preset: dropdown_from_options(presets, |p| p.label()),
+            tune: dropdown_from_options(tunes, |t| t.label()),
+            encoder_profile: dropdown_from_options(profiles, |p| p.label()),
+            b_frames: spin_new(0.0, max_b_frames(codec) as f64, 1.0, 0),
+            multipass: dropdown_from_options(multipasses, |m| m.label()),
+            multipass_label,
+            lookahead: spin_new(la_min as f64, la_max as f64, 1.0, 0),
+            lookahead_label,
+            aq: dropdown_from_options(aqs, |a| a.label()),
+            state: Rc::new(RefCell::new(EncoderControlState {
+                presets: presets.to_vec(),
+                tunes: tunes.to_vec(),
+                profiles: profiles.to_vec(),
+                multipasses: multipasses.to_vec(),
+                aqs: aqs.to_vec(),
+            })),
+        };
+        controls.set_from_config(codec, output, config);
+        controls
+    }
+
+    fn set_from_config(&self, codec: EncoderCodec, output: EncoderOutput, config: &EncoderConfig) {
+        let resolved = config.resolved(codec, output);
+        let mut state = self.state.borrow_mut();
+        set_dropdown_options(
+            &self.preset,
+            &mut state.presets,
+            EncoderPreset::options(codec),
+            |p| p.label(),
+            resolved.preset,
+        );
+        set_dropdown_options(
+            &self.tune,
+            &mut state.tunes,
+            EncoderTune::options(codec),
+            |t| t.label(),
+            resolved.tune,
+        );
+        set_dropdown_options(
+            &self.encoder_profile,
+            &mut state.profiles,
+            EncoderProfile::options(codec),
+            |p| p.label(),
+            resolved.encoder_profile,
+        );
+        let bf_max = max_b_frames(codec);
+        self.b_frames.set_range(0.0, bf_max as f64);
+        self.b_frames.set_value(resolved.b_frames as f64);
+        self.b_frames.set_sensitive(bf_max > 0);
+        if codec.is_nvenc() {
+            set_dropdown_options(
+                &self.multipass,
+                &mut state.multipasses,
+                EncoderMultipass::options(codec),
+                |m| m.label(),
+                resolved.multipass,
+            );
+            self.multipass.set_sensitive(true);
+            self.multipass_label.set_sensitive(true);
+        } else {
+            state.multipasses = vec![EncoderMultipass::Disabled];
+            let list = gtk4::StringList::new(&["Not applicable"]);
+            self.multipass.set_model(Some(&list));
+            self.multipass.set_selected(0);
+            self.multipass.set_sensitive(false);
+            self.multipass_label.set_sensitive(false);
+        }
+        let (la_min, la_max) = lookahead_bounds(codec);
+        self.lookahead.set_range(la_min as f64, la_max as f64);
+        self.lookahead.set_value(resolved.lookahead as f64);
+        self.lookahead_label
+            .set_text(if codec == EncoderCodec::LibX264 {
+                "Look-ahead (frames, -1 = auto)"
+            } else {
+                "Look-ahead (frames)"
+            });
+        set_dropdown_options(
+            &self.aq,
+            &mut state.aqs,
+            EncoderAq::options(codec),
+            |a| a.label(),
+            resolved.aq,
+        );
+    }
+
+    fn current_config(&self) -> EncoderConfig {
+        let state = self.state.borrow();
+        let preset = state
+            .presets
+            .get(self.preset.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderPreset::P4);
+        let tune = state
+            .tunes
+            .get(self.tune.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderTune::None);
+        let encoder_profile = state
+            .profiles
+            .get(self.encoder_profile.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderProfile::Auto);
+        let multipass = state
+            .multipasses
+            .get(self.multipass.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderMultipass::Disabled);
+        let aq = state
+            .aqs
+            .get(self.aq.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderAq::Off);
+        EncoderConfig {
+            preset: Some(preset),
+            tune: Some(tune),
+            encoder_profile: Some(encoder_profile),
+            b_frames: Some(self.b_frames.value().round().max(0.0) as u32),
+            multipass: Some(multipass),
+            lookahead: Some(self.lookahead.value().round() as i32),
+            aq: Some(aq),
+        }
+    }
+
+    fn codec_changed(&self, codec: EncoderCodec, output: EncoderOutput) {
+        let config = self.current_config();
+        self.set_from_config(codec, output, &config);
+    }
+}
+
+fn encoder_options_expander(
+    content: &gtk4::Box,
+    codec: EncoderCodec,
+    output: EncoderOutput,
+    config: &EncoderConfig,
+) -> EncoderControls {
+    let controls = EncoderControls::new(codec, output, config);
+    let expander = gtk4::Expander::new(Some("Encoder options"));
+    expander.set_expanded(false);
+    let grid = helper_grid();
+    grid.set_margin_top(6);
+    grid.set_margin_start(12);
+    attach_row(&grid, 0, "Preset", &controls.preset);
+    attach_row(&grid, 1, "Tune", &controls.tune);
+    attach_row(&grid, 2, "Encoder profile", &controls.encoder_profile);
+    attach_row(&grid, 3, "B-Frames", &controls.b_frames);
+    grid.attach(&controls.multipass_label, 0, 4, 1, 1);
+    controls.multipass.set_hexpand(true);
+    grid.attach(&controls.multipass, 1, 4, 1, 1);
+    grid.attach(&controls.lookahead_label, 0, 5, 1, 1);
+    controls.lookahead.set_hexpand(true);
+    grid.attach(&controls.lookahead, 1, 5, 1, 1);
+    attach_row(&grid, 6, "Adaptive quantization", &controls.aq);
+    expander.set_child(Some(&grid));
+    content.append(&expander);
+    controls
 }
 
 fn refresh_rendered_size_spins(
@@ -2181,6 +2400,22 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_stream_note.add_css_class("dim-label");
     rec_grid.attach(&rec_stream_note, 0, 10, 2, 1);
     content.append(&rec_grid);
+    let rec_encoder_controls = encoder_options_expander(
+        &content,
+        EncoderCodec::from_id(&profile.recording.codec),
+        EncoderOutput::Recording,
+        &profile.recording.encoder,
+    );
+    {
+        let controls = rec_encoder_controls.clone();
+        rec_codec.connect_selected_notify(move |dropdown| {
+            let index = dropdown.selected() as usize % codec_ids.len();
+            controls.codec_changed(
+                EncoderCodec::from_id(codec_ids[index]),
+                EncoderOutput::Recording,
+            );
+        });
+    }
 
     // Streaming
     let stream_title = gtk4::Label::new(Some("Streaming (RTMP/RTMPS)"));
@@ -2265,6 +2500,22 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     st_ab.set_value(profile.stream.audio_bitrate_kbps as f64);
     attach_row(&st_grid, 8, "Audio bitrate (kbps)", &st_ab);
     content.append(&st_grid);
+    let st_encoder_controls = encoder_options_expander(
+        &content,
+        EncoderCodec::from_id(&profile.stream.codec),
+        EncoderOutput::Streaming,
+        &profile.stream.encoder,
+    );
+    {
+        let controls = st_encoder_controls.clone();
+        st_codec.connect_selected_notify(move |dropdown| {
+            let index = dropdown.selected() as usize % codec_ids.len();
+            controls.codec_changed(
+                EncoderCodec::from_id(codec_ids[index]),
+                EncoderOutput::Streaming,
+            );
+        });
+    }
 
     // Global behavior
     let glob_title = gtk4::Label::new(Some("Window & Tray"));
@@ -2451,6 +2702,8 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let key_entry = key_entry.clone();
         let key_remove_requested = key_remove_requested.clone();
         let cs_switch = cs_switch.clone();
+        let rec_encoder_controls = rec_encoder_controls.clone();
+        let st_encoder_controls = st_encoder_controls.clone();
         apply_btn.connect_clicked(move |_| {
             let active = outputs_active(&app_rc);
             let new_canvas = (cw.value() as u32, ch.value() as u32, cfps.value() as u32);
@@ -2488,6 +2741,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.profile.recording.filename_pattern = pattern_entry.text().to_string();
             app.profile.recording.codec =
                 codec_ids[rec_codec.selected() as usize % codec_ids.len()].to_string();
+            app.profile.recording.encoder = rec_encoder_controls.current_config();
             app.profile.recording.cq = rec_cq.value() as u32;
             app.profile.recording.fps = rec_fps.value() as u32;
             let rec_w_val = rec_w.value() as u32;
@@ -2508,6 +2762,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.profile.stream.url = url_entry.text().to_string();
             app.profile.stream.codec =
                 codec_ids[st_codec.selected() as usize % codec_ids.len()].to_string();
+            app.profile.stream.encoder = st_encoder_controls.current_config();
             let st_w_val = st_w.value() as u32;
             app.profile.stream.width = if st_w_val >= MIN_OUTPUT_WIDTH {
                 st_w_val

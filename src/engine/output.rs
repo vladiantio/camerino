@@ -1,4 +1,6 @@
-use crate::config::{recording_directory, Profile, RecordingConfig};
+use crate::config::{
+    recording_directory, EncoderCodec, EncoderConfig, EncoderOutput, Profile, RecordingConfig,
+};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -221,171 +223,120 @@ fn spawn_ffmpeg(
 }
 
 fn normalize_codec(codec: &str) -> &'static str {
-    match codec {
-        "hevc_nvenc" => "hevc_nvenc",
-        "libx264" => "libx264",
-        _ => "h264_nvenc",
-    }
+    EncoderCodec::from_id(codec).ffmpeg_name()
 }
 
-fn append_video_codec_args(
-    args: &mut Vec<String>,
-    codec: &str,
+struct CodecArgs<'a> {
+    codec: &'a str,
     recording: bool,
     fps: u32,
     keyframe_seconds: u32,
     bitrate_kbps: u32,
     cq: u32,
-) {
-    let gop = fps.max(1) * keyframe_seconds.max(1);
-    let codec = normalize_codec(codec);
-    if recording {
-        match codec {
-            "hevc_nvenc" => {
-                args.extend(
-                    [
-                        "-c:v",
-                        "hevc_nvenc",
-                        "-preset",
-                        "p4",
-                        "-rc",
-                        "vbr",
-                        "-cq",
-                        &cq.to_string(),
-                        "-b:v",
-                        "0",
-                        "-g",
-                        &gop.to_string(),
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-tag:v",
-                        "hvc1",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string()),
-                );
-            }
-            "libx264" => {
-                args.extend(
-                    [
-                        "-c:v",
-                        "libx264",
-                        "-preset",
-                        "medium",
-                        "-crf",
-                        &cq.to_string(),
-                        "-g",
-                        &gop.to_string(),
-                        "-pix_fmt",
-                        "yuv420p",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string()),
-                );
+    encoder: &'a EncoderConfig,
+}
+
+fn append_video_codec_args(args: &mut Vec<String>, spec: CodecArgs<'_>) {
+    let gop = spec.fps.max(1) * spec.keyframe_seconds.max(1);
+    let encoder_codec = EncoderCodec::from_id(spec.codec);
+    let output = if spec.recording {
+        EncoderOutput::Recording
+    } else {
+        EncoderOutput::Streaming
+    };
+    let resolved = spec.encoder.resolved(encoder_codec, output);
+
+    args.extend([
+        "-c:v".to_string(),
+        encoder_codec.ffmpeg_name().to_string(),
+        "-preset".to_string(),
+        resolved.preset.arg().to_string(),
+    ]);
+    if let Some(tune) = resolved.tune.arg() {
+        args.extend(["-tune".to_string(), tune.to_string()]);
+    }
+    if let Some(profile) = resolved.encoder_profile.arg() {
+        args.extend(["-profile:v".to_string(), profile.to_string()]);
+    }
+    if spec.recording {
+        match encoder_codec {
+            EncoderCodec::LibX264 => {
+                args.extend(["-crf".to_string(), spec.cq.to_string()]);
             }
             _ => {
-                args.extend(
-                    [
-                        "-c:v",
-                        "h264_nvenc",
-                        "-preset",
-                        "p4",
-                        "-rc",
-                        "vbr",
-                        "-cq",
-                        &cq.to_string(),
-                        "-b:v",
-                        "0",
-                        "-g",
-                        &gop.to_string(),
-                        "-pix_fmt",
-                        "yuv420p",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string()),
-                );
+                args.extend([
+                    "-rc".to_string(),
+                    "vbr".to_string(),
+                    "-cq".to_string(),
+                    spec.cq.to_string(),
+                    "-b:v".to_string(),
+                    "0".to_string(),
+                ]);
             }
         }
     } else {
-        let bitrate = format!("{bitrate_kbps}k");
-        let maxrate = format!("{bitrate_kbps}k");
-        let bufsize = format!("{}k", bitrate_kbps * 2);
-        match codec {
-            "hevc_nvenc" => {
-                args.extend(
-                    [
-                        "-c:v",
-                        "hevc_nvenc",
-                        "-preset",
-                        "p4",
-                        "-rc",
-                        "cbr",
-                        "-b:v",
-                        &bitrate,
-                        "-maxrate",
-                        &maxrate,
-                        "-bufsize",
-                        &bufsize,
-                        "-g",
-                        &gop.to_string(),
-                        "-pix_fmt",
-                        "yuv420p",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string()),
-                );
-            }
-            "libx264" => {
-                args.extend(
-                    [
-                        "-c:v",
-                        "libx264",
-                        "-preset",
-                        "veryfast",
-                        "-tune",
-                        "zerolatency",
-                        "-b:v",
-                        &bitrate,
-                        "-maxrate",
-                        &maxrate,
-                        "-bufsize",
-                        &bufsize,
-                        "-g",
-                        &gop.to_string(),
-                        "-pix_fmt",
-                        "yuv420p",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string()),
-                );
+        let bitrate = format!("{}k", spec.bitrate_kbps);
+        let maxrate = format!("{}k", spec.bitrate_kbps);
+        let bufsize = format!("{}k", spec.bitrate_kbps * 2);
+        match encoder_codec {
+            EncoderCodec::LibX264 => {
+                args.extend([
+                    "-b:v".to_string(),
+                    bitrate,
+                    "-maxrate".to_string(),
+                    maxrate,
+                    "-bufsize".to_string(),
+                    bufsize,
+                ]);
             }
             _ => {
-                args.extend(
-                    [
-                        "-c:v",
-                        "h264_nvenc",
-                        "-preset",
-                        "p4",
-                        "-tune",
-                        "hq",
-                        "-rc",
-                        "cbr",
-                        "-b:v",
-                        &bitrate,
-                        "-maxrate",
-                        &maxrate,
-                        "-bufsize",
-                        &bufsize,
-                        "-g",
-                        &gop.to_string(),
-                        "-pix_fmt",
-                        "yuv420p",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string()),
-                );
+                args.extend([
+                    "-rc".to_string(),
+                    "cbr".to_string(),
+                    "-b:v".to_string(),
+                    bitrate,
+                    "-maxrate".to_string(),
+                    maxrate,
+                    "-bufsize".to_string(),
+                    bufsize,
+                ]);
             }
         }
+    }
+    args.extend([
+        "-g".to_string(),
+        gop.to_string(),
+        "-bf".to_string(),
+        resolved.b_frames.to_string(),
+    ]);
+    match encoder_codec {
+        EncoderCodec::LibX264 => {
+            args.extend([
+                "-rc-lookahead".to_string(),
+                resolved.lookahead.to_string(),
+                "-aq-mode".to_string(),
+                resolved.aq.x264_mode().to_string(),
+            ]);
+        }
+        _ => {
+            args.extend([
+                "-multipass".to_string(),
+                resolved.multipass.arg().to_string(),
+                "-rc-lookahead".to_string(),
+                resolved.lookahead.to_string(),
+            ]);
+            let (spatial, temporal) = resolved.aq.nvenc_flags();
+            if spatial {
+                args.extend(["-spatial-aq".to_string(), "1".to_string()]);
+            }
+            if temporal {
+                args.extend(["-temporal-aq".to_string(), "1".to_string()]);
+            }
+        }
+    }
+    args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+    if spec.recording && encoder_codec == EncoderCodec::HevcNvenc {
+        args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
     }
 }
 
@@ -430,6 +381,7 @@ pub struct VideoSpec {
     pub codec: String,
     pub bitrate_kbps: u32,
     pub keyframe_seconds: u32,
+    pub encoder: EncoderConfig,
 }
 
 impl VideoSpec {
@@ -447,6 +399,7 @@ impl VideoSpec {
             codec: normalize_codec(&stream.codec).to_string(),
             bitrate_kbps: stream.bitrate_kbps,
             keyframe_seconds: stream.keyframe_seconds.max(1),
+            encoder: stream.encoder.clone(),
         }
     }
 
@@ -836,12 +789,15 @@ fn encoder_args(spec: &VideoSpec) -> Vec<String> {
     }
     append_video_codec_args(
         &mut args,
-        &spec.codec,
-        false,
-        spec.fps,
-        spec.keyframe_seconds,
-        spec.bitrate_kbps,
-        0,
+        CodecArgs {
+            codec: &spec.codec,
+            recording: false,
+            fps: spec.fps,
+            keyframe_seconds: spec.keyframe_seconds,
+            bitrate_kbps: spec.bitrate_kbps,
+            cq: 0,
+            encoder: &spec.encoder,
+        },
     );
     args.extend([
         "-an".into(),
@@ -1416,12 +1372,15 @@ pub fn start_recording(
     }
     append_video_codec_args(
         &mut args,
-        &rec.codec,
-        true,
-        fps,
-        2,
-        rec.audio_bitrate_kbps,
-        rec.cq,
+        CodecArgs {
+            codec: &rec.codec,
+            recording: true,
+            fps,
+            keyframe_seconds: 2,
+            bitrate_kbps: rec.audio_bitrate_kbps,
+            cq: rec.cq,
+            encoder: &rec.encoder,
+        },
     );
     // Map mixed audio and optional separate tracks.
     args.extend([
@@ -1559,6 +1518,126 @@ pub fn unique_recording_path(dir: &Path, rec: &RecordingConfig) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{EncoderAq, EncoderMultipass, EncoderPreset, EncoderProfile, EncoderTune};
+
+    fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1))
+            .map(String::as_str)
+    }
+
+    fn encode_args(codec: &str, recording: bool, cq: u32, encoder: &EncoderConfig) -> Vec<String> {
+        let mut args = Vec::new();
+        append_video_codec_args(
+            &mut args,
+            CodecArgs {
+                codec,
+                recording,
+                fps: 30,
+                keyframe_seconds: 2,
+                bitrate_kbps: 6000,
+                cq,
+                encoder,
+            },
+        );
+        args
+    }
+
+    #[test]
+    fn encoder_args_preserve_codec_defaults() {
+        let default = EncoderConfig::default();
+        let h264_recording = encode_args("h264_nvenc", true, 20, &default);
+        assert_eq!(arg_value(&h264_recording, "-c:v"), Some("h264_nvenc"));
+        assert_eq!(arg_value(&h264_recording, "-preset"), Some("p4"));
+        assert_eq!(arg_value(&h264_recording, "-tune"), Some("hq"));
+        assert_eq!(arg_value(&h264_recording, "-rc"), Some("vbr"));
+        assert_eq!(arg_value(&h264_recording, "-cq"), Some("20"));
+        assert_eq!(arg_value(&h264_recording, "-bf"), Some("3"));
+        assert_eq!(arg_value(&h264_recording, "-multipass"), Some("disabled"));
+        assert_eq!(arg_value(&h264_recording, "-rc-lookahead"), Some("0"));
+        assert_eq!(arg_value(&h264_recording, "-profile:v"), None);
+        assert!(!h264_recording.iter().any(|a| a == "-spatial-aq"));
+        assert!(!h264_recording.iter().any(|a| a == "-temporal-aq"));
+
+        let hevc_recording = encode_args("hevc_nvenc", true, 20, &default);
+        assert_eq!(arg_value(&hevc_recording, "-c:v"), Some("hevc_nvenc"));
+        assert_eq!(arg_value(&hevc_recording, "-tune"), Some("hq"));
+        assert_eq!(arg_value(&hevc_recording, "-bf"), Some("0"));
+        assert_eq!(arg_value(&hevc_recording, "-tag:v"), Some("hvc1"));
+
+        let hevc_streaming = encode_args("hevc_nvenc", false, 0, &default);
+        assert_eq!(arg_value(&hevc_streaming, "-rc"), Some("cbr"));
+        assert_eq!(arg_value(&hevc_streaming, "-tag:v"), None);
+
+        let x264_streaming = encode_args("libx264", false, 0, &default);
+        assert_eq!(arg_value(&x264_streaming, "-c:v"), Some("libx264"));
+        assert_eq!(arg_value(&x264_streaming, "-preset"), Some("veryfast"));
+        assert_eq!(arg_value(&x264_streaming, "-tune"), Some("zerolatency"));
+        assert_eq!(arg_value(&x264_streaming, "-bf"), Some("3"));
+        assert_eq!(arg_value(&x264_streaming, "-rc-lookahead"), Some("-1"));
+        assert_eq!(arg_value(&x264_streaming, "-aq-mode"), Some("1"));
+        assert!(!x264_streaming.iter().any(|a| a == "-multipass"));
+    }
+
+    #[test]
+    fn encoder_args_apply_configured_options_per_codec() {
+        let hevc_config = EncoderConfig {
+            preset: Some(EncoderPreset::P7),
+            tune: Some(EncoderTune::Uhq),
+            encoder_profile: Some(EncoderProfile::Main),
+            b_frames: Some(4),
+            multipass: Some(EncoderMultipass::Qres),
+            lookahead: Some(24),
+            aq: Some(EncoderAq::SpatialTemporal),
+        };
+        let hevc = encode_args("hevc_nvenc", true, 20, &hevc_config);
+        assert_eq!(arg_value(&hevc, "-preset"), Some("p7"));
+        assert_eq!(arg_value(&hevc, "-tune"), Some("uhq"));
+        assert_eq!(arg_value(&hevc, "-profile:v"), Some("main"));
+        assert_eq!(arg_value(&hevc, "-bf"), Some("0"));
+        assert_eq!(arg_value(&hevc, "-multipass"), Some("qres"));
+        assert_eq!(arg_value(&hevc, "-rc-lookahead"), Some("24"));
+        assert_eq!(arg_value(&hevc, "-spatial-aq"), Some("1"));
+        assert_eq!(arg_value(&hevc, "-temporal-aq"), Some("1"));
+
+        let h264_config = EncoderConfig {
+            preset: Some(EncoderPreset::P5),
+            tune: Some(EncoderTune::Hq),
+            encoder_profile: Some(EncoderProfile::High),
+            b_frames: Some(4),
+            multipass: Some(EncoderMultipass::Fullres),
+            lookahead: Some(16),
+            aq: Some(EncoderAq::Spatial),
+        };
+        let h264 = encode_args("h264_nvenc", false, 0, &h264_config);
+        assert_eq!(arg_value(&h264, "-preset"), Some("p5"));
+        assert_eq!(arg_value(&h264, "-profile:v"), Some("high"));
+        assert_eq!(arg_value(&h264, "-bf"), Some("4"));
+        assert_eq!(arg_value(&h264, "-multipass"), Some("fullres"));
+        assert_eq!(arg_value(&h264, "-rc-lookahead"), Some("16"));
+        assert_eq!(arg_value(&h264, "-spatial-aq"), Some("1"));
+        assert_eq!(arg_value(&h264, "-temporal-aq"), None);
+
+        let x264 = EncoderConfig {
+            preset: Some(EncoderPreset::Slow),
+            tune: Some(EncoderTune::Film),
+            encoder_profile: Some(EncoderProfile::High),
+            b_frames: Some(5),
+            multipass: Some(EncoderMultipass::Fullres),
+            lookahead: Some(40),
+            aq: Some(EncoderAq::DarkBias),
+        };
+        let recording = encode_args("libx264", true, 18, &x264);
+        assert_eq!(arg_value(&recording, "-preset"), Some("slow"));
+        assert_eq!(arg_value(&recording, "-tune"), Some("film"));
+        assert_eq!(arg_value(&recording, "-profile:v"), Some("high"));
+        assert_eq!(arg_value(&recording, "-crf"), Some("18"));
+        assert_eq!(arg_value(&recording, "-bf"), Some("5"));
+        assert_eq!(arg_value(&recording, "-rc-lookahead"), Some("40"));
+        assert_eq!(arg_value(&recording, "-aq-mode"), Some("3"));
+        assert!(!recording.iter().any(|a| a == "-multipass"));
+    }
 
     #[test]
     fn invalid_configured_dimensions_fall_back_to_canvas() {
@@ -1643,6 +1722,7 @@ mod tests {
             codec: "libx264".to_string(),
             bitrate_kbps: 500,
             keyframe_seconds: 1,
+            encoder: EncoderConfig::default(),
         }
     }
 
