@@ -636,6 +636,7 @@ impl App {
 
     pub fn hide_window(&mut self) {
         self.cancel_pending_stream_confirm();
+        self.history.break_coalesce();
         if let Some(ui) = self.ui.as_ref() {
             ui.window.set_visible(false);
         }

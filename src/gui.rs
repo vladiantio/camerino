@@ -185,7 +185,11 @@ fn break_coalesce_on_focus_leave(widget: &impl IsA<gtk4::Widget>, app_rc: &Rc<Re
     let focus = gtk4::EventControllerFocus::new();
     let app_rc = app_rc.clone();
     focus.connect_leave(move |_| {
-        app_rc.borrow_mut().history.break_coalesce();
+        // Hiding the window unmaps the focused widget and emits focus-leave while
+        // the caller already holds a mutable borrow of App.
+        if let Ok(mut app) = app_rc.try_borrow_mut() {
+            app.history.break_coalesce();
+        }
     });
     widget.add_controller(focus);
 }
