@@ -67,6 +67,47 @@ fn default_preview_max_height() -> u32 {
     300
 }
 
+pub const MIN_SNAP_DISTANCE: u32 = 1;
+pub const MAX_SNAP_DISTANCE: u32 = 32;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SnappingConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_canvas: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_placements: bool,
+    #[serde(default = "default_snap_distance")]
+    pub distance_px: u32,
+}
+
+impl Default for SnappingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            snap_to_canvas: true,
+            snap_to_placements: true,
+            distance_px: default_snap_distance(),
+        }
+    }
+}
+
+impl SnappingConfig {
+    pub fn clamped(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            snap_to_canvas: self.snap_to_canvas,
+            snap_to_placements: self.snap_to_placements,
+            distance_px: self.distance_px.clamp(MIN_SNAP_DISTANCE, MAX_SNAP_DISTANCE),
+        }
+    }
+}
+
+fn default_snap_distance() -> u32 {
+    8
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GlobalConfig {
     #[serde(default = "default_profile_name")]
@@ -79,6 +120,8 @@ pub struct GlobalConfig {
     pub preview: PreviewConfig,
     #[serde(default)]
     pub tray: TrayConfig,
+    #[serde(default)]
+    pub snapping: SnappingConfig,
 }
 
 impl Default for GlobalConfig {
@@ -89,6 +132,7 @@ impl Default for GlobalConfig {
             confirm_stream_start: true,
             preview: PreviewConfig::default(),
             tray: TrayConfig::default(),
+            snapping: SnappingConfig::default(),
         }
     }
 }
@@ -1553,7 +1597,10 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
 }
 
 pub fn save_global(global: &GlobalConfig) -> Result<(), String> {
-    let text = toml::to_string_pretty(global).map_err(|e| e.to_string())?;
+    let mut global = global.clone();
+    global.preview = global.preview.clamped();
+    global.snapping = global.snapping.clamped();
+    let text = toml::to_string_pretty(&global).map_err(|e| e.to_string())?;
     atomic_write(&global_config_path(), &text)
 }
 
@@ -1563,6 +1610,7 @@ pub fn load_global() -> GlobalConfig {
         Ok(text) => {
             let mut global: GlobalConfig = toml::from_str(&text).unwrap_or_default();
             global.preview = global.preview.clamped();
+            global.snapping = global.snapping.clamped();
             global
         }
         Err(_) => GlobalConfig::default(),
@@ -2023,6 +2071,47 @@ mod tests {
         assert!(text.contains("max_height = 300"));
         let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
         assert_eq!(roundtrip, GlobalConfig::default());
+    }
+
+    #[test]
+    fn global_config_snapping_defaults_roundtrip_and_clamps() {
+        let legacy: GlobalConfig =
+            toml::from_str("active_profile = \"default\"\non_window_close = \"background\"\n")
+                .unwrap();
+        assert_eq!(legacy.snapping, SnappingConfig::default());
+        assert!(legacy.snapping.enabled);
+        assert!(legacy.snapping.snap_to_canvas);
+        assert!(legacy.snapping.snap_to_placements);
+        assert_eq!(legacy.snapping.distance_px, 8);
+
+        let partial: GlobalConfig = toml::from_str(
+            "active_profile = \"default\"\n[snapping]\nenabled = false\ndistance_px = 12\n",
+        )
+        .unwrap();
+        assert!(!partial.snapping.enabled);
+        assert!(partial.snapping.snap_to_canvas);
+        assert!(partial.snapping.snap_to_placements);
+        assert_eq!(partial.snapping.distance_px, 12);
+
+        let text = toml::to_string_pretty(&GlobalConfig::default()).unwrap();
+        assert!(text.contains("[snapping]"));
+        assert!(text.contains("distance_px = 8"));
+        let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
+        assert_eq!(roundtrip, GlobalConfig::default());
+
+        let low = SnappingConfig {
+            distance_px: 0,
+            ..SnappingConfig::default()
+        }
+        .clamped();
+        assert_eq!(low.distance_px, MIN_SNAP_DISTANCE);
+
+        let high = SnappingConfig {
+            distance_px: 999,
+            ..SnappingConfig::default()
+        }
+        .clamped();
+        assert_eq!(high.distance_px, MAX_SNAP_DISTANCE);
     }
 
     #[test]

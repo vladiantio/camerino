@@ -24,22 +24,35 @@ enum DragMode {
     Resize,
 }
 
+/// Pointer movement in screen pixels required before a press becomes a drag.
+const DRAG_START_DISTANCE_PX: f64 = 4.0;
+
 struct DragState {
     active: bool,
+    dragging: bool,
     mode: DragMode,
     source_id: Option<String>,
+    start_widget: (f64, f64),
     start_canvas: (f32, f32),
     orig: (f32, f32, f32, f32),
+    last_canvas: (f32, f32),
+    last_ctrl: bool,
+    guides: crate::snapping::SnapGuides,
 }
 
 impl Default for DragState {
     fn default() -> Self {
         Self {
             active: false,
+            dragging: false,
             mode: DragMode::None,
             source_id: None,
+            start_widget: (0.0, 0.0),
             start_canvas: (0.0, 0.0),
             orig: (0.0, 0.0, 0.0, 0.0),
+            last_canvas: (0.0, 0.0),
+            last_ctrl: false,
+            guides: crate::snapping::SnapGuides::default(),
         }
     }
 }
@@ -915,6 +928,122 @@ fn update_placement(app: &mut App, source_id: &str, f: impl FnOnce(&mut SourcePl
             changed = true;
         }
     }
+    changed
+}
+
+fn ctrl_held() -> bool {
+    use gtk4::gdk::prelude::DeviceExt;
+    gtk4::gdk::Display::default()
+        .and_then(|display| display.default_seat())
+        .and_then(|seat| seat.pointer())
+        .map(|pointer| {
+            pointer
+                .modifier_state()
+                .contains(gtk4::gdk::ModifierType::CONTROL_MASK)
+        })
+        .unwrap_or(false)
+}
+
+fn apply_drag_at(
+    app_rc: &Rc<RefCell<App>>,
+    drag: &Rc<RefCell<DragState>>,
+    area: &gtk4::DrawingArea,
+    cx: f32,
+    cy: f32,
+    ctrl: bool,
+) -> bool {
+    let (mode, id, start, orig) = {
+        let d = drag.borrow();
+        if !d.active || !d.dragging || d.mode == DragMode::None {
+            return false;
+        }
+        let Some(id) = d.source_id.clone() else {
+            return false;
+        };
+        (d.mode, id, d.start_canvas, d.orig)
+    };
+    let mut app = app_rc.borrow_mut();
+    let scene_id = app.editor_scene_id();
+    let cw = app.profile.canvas.width as f64;
+    let ch = app.profile.canvas.height as f64;
+    let aw = area.width() as f64;
+    let ah = area.height() as f64;
+    let scale = (aw / cw).min(ah / ch).max(1e-6) as f32;
+    let snapping_cfg = app.global.snapping.clamped();
+    let snap_enabled = snapping_cfg.enabled ^ ctrl;
+    let mut placements: Vec<bounds::Rect> = Vec::new();
+    if snap_enabled && snapping_cfg.snap_to_placements {
+        if let Some(scene) = app.profile.scene(&scene_id) {
+            for p in &scene.placements {
+                if p.source_id != id && p.visible {
+                    placements.push(bounds::placement_box(p));
+                }
+            }
+        }
+    }
+    let dx = cx - start.0;
+    let dy = cy - start.1;
+    let raw = match mode {
+        DragMode::Move => bounds::Rect {
+            x: orig.0 + dx,
+            y: orig.1 + dy,
+            w: orig.2,
+            h: orig.3,
+        },
+        DragMode::Resize => bounds::Rect {
+            x: orig.0,
+            y: orig.1,
+            w: (orig.2 + dx).max(crate::snapping::MIN_SIZE),
+            h: (orig.3 + dy).max(crate::snapping::MIN_SIZE),
+        },
+        DragMode::None => unreachable!(),
+    };
+    let threshold = snapping_cfg.distance_px as f32 / scale;
+    let result = if snap_enabled {
+        let snap_mode = match mode {
+            DragMode::Resize => crate::snapping::SnapMode::Resize,
+            DragMode::Move | DragMode::None => crate::snapping::SnapMode::Move,
+        };
+        crate::snapping::snap_rect(
+            raw,
+            snap_mode,
+            (cw as f32, ch as f32),
+            &placements,
+            threshold,
+            snapping_cfg.snap_to_canvas,
+            snapping_cfg.snap_to_placements,
+        )
+    } else {
+        crate::snapping::SnapResult {
+            rect: raw,
+            guides: crate::snapping::SnapGuides::default(),
+        }
+    };
+    let changed = match mode {
+        DragMode::Move => update_placement(&mut app, &id, |p| {
+            p.x = result.rect.x;
+            p.y = result.rect.y;
+        }),
+        DragMode::Resize => update_placement(&mut app, &id, |p| {
+            if p.bounds_mode.is_active() {
+                p.bounds_w = result.rect.w;
+                p.bounds_h = result.rect.h;
+            } else {
+                p.w = result.rect.w;
+                p.h = result.rect.h;
+            }
+        }),
+        DragMode::None => false,
+    };
+    if changed {
+        let profile = app.profile.clone();
+        app.engine.apply_profile(&profile);
+    }
+    drop(app);
+    let mut d = drag.borrow_mut();
+    d.last_canvas = (cx, cy);
+    d.last_ctrl = ctrl;
+    d.guides = result.guides;
     changed
 }
 
@@ -2584,6 +2713,58 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     preview_grid.attach(&preview_note, 0, 2, 2, 1);
     content.append(&preview_grid);
 
+    // Snapping (global)
+    let snap_title = gtk4::Label::new(Some("Snapping"));
+    snap_title.add_css_class("heading");
+    snap_title.set_xalign(0.0);
+    content.append(&snap_title);
+    let snap_grid = helper_grid();
+    let snapping_cfg = global.snapping.clamped();
+    let snap_enabled_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let snap_enabled_lbl = gtk4::Label::new(Some("Enable snapping"));
+    snap_enabled_lbl.set_xalign(0.0);
+    snap_enabled_lbl.set_hexpand(true);
+    let snap_enabled = gtk4::Switch::new();
+    snap_enabled.set_active(snapping_cfg.enabled);
+    snap_enabled_row.append(&snap_enabled_lbl);
+    snap_enabled_row.append(&snap_enabled);
+    snap_grid.attach(&snap_enabled_row, 0, 0, 2, 1);
+    let snap_canvas_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let snap_canvas_lbl = gtk4::Label::new(Some("Snap to Canvas edges and center"));
+    snap_canvas_lbl.set_xalign(0.0);
+    snap_canvas_lbl.set_hexpand(true);
+    let snap_canvas = gtk4::Switch::new();
+    snap_canvas.set_active(snapping_cfg.snap_to_canvas);
+    snap_canvas_row.append(&snap_canvas_lbl);
+    snap_canvas_row.append(&snap_canvas);
+    snap_grid.attach(&snap_canvas_row, 0, 1, 2, 1);
+    let snap_placements_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let snap_placements_lbl = gtk4::Label::new(Some("Snap to other placements"));
+    snap_placements_lbl.set_xalign(0.0);
+    snap_placements_lbl.set_hexpand(true);
+    let snap_placements = gtk4::Switch::new();
+    snap_placements.set_active(snapping_cfg.snap_to_placements);
+    snap_placements_row.append(&snap_placements_lbl);
+    snap_placements_row.append(&snap_placements);
+    snap_grid.attach(&snap_placements_row, 0, 2, 2, 1);
+    let snap_distance = spin_new(
+        config::MIN_SNAP_DISTANCE as f64,
+        config::MAX_SNAP_DISTANCE as f64,
+        1.0,
+        0,
+    );
+    snap_distance.set_value(snapping_cfg.distance_px as f64);
+    attach_row(&snap_grid, 3, "Distance (screen px)", &snap_distance);
+    let snap_note = gtk4::Label::new(Some(
+        "Hold Ctrl while dragging on the canvas to invert snapping for that gesture.",
+    ));
+    snap_note.set_xalign(0.0);
+    snap_note.set_hexpand(true);
+    snap_note.set_wrap(true);
+    snap_note.add_css_class("dim-label");
+    snap_grid.attach(&snap_note, 0, 4, 2, 1);
+    content.append(&snap_grid);
+
     // Global behavior
     let glob_title = gtk4::Label::new(Some("Window & Tray"));
     glob_title.add_css_class("heading");
@@ -2769,6 +2950,10 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let key_entry = key_entry.clone();
         let key_remove_requested = key_remove_requested.clone();
         let cs_switch = cs_switch.clone();
+        let snap_enabled = snap_enabled.clone();
+        let snap_canvas = snap_canvas.clone();
+        let snap_placements = snap_placements.clone();
+        let snap_distance = snap_distance.clone();
         let rec_encoder_controls = rec_encoder_controls.clone();
         let st_encoder_controls = st_encoder_controls.clone();
         apply_btn.connect_clicked(move |_| {
@@ -2862,6 +3047,13 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             .clamped();
             app.global.preview = preview_cfg.clone();
             app.engine.set_preview_config(&preview_cfg);
+            app.global.snapping = config::SnappingConfig {
+                enabled: snap_enabled.is_active(),
+                snap_to_canvas: snap_canvas.is_active(),
+                snap_to_placements: snap_placements.is_active(),
+                distance_px: snap_distance.value().round().max(1.0) as u32,
+            }
+            .clamped();
             let global_copy: GlobalConfig = app.global.clone();
             app.commit_profile_raw();
             if let Err(e) = config::save_global(&global_copy) {
@@ -3703,7 +3895,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     // Preview editor draw + input
     {
         let app_rc = app_rc.clone();
+        let drag = ui.drag_state.clone();
         editor_overlay.set_draw_func(move |_, cr, w, h| {
+            let guides = drag.borrow().guides;
             let (placement, canvas_w, canvas_h) = {
                 let app = app_rc.borrow();
                 let editor_scene = app.editor_scene_id();
@@ -3733,6 +3927,20 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let y = off_y + rect.y as f64 * scale;
             let sw = rect.w as f64 * scale;
             let sh = rect.h as f64 * scale;
+            cr.set_source_rgba(0.25, 0.65, 0.98, 0.8);
+            cr.set_line_width(1.0);
+            if let Some(gx) = guides.x {
+                let gx = off_x + gx as f64 * scale;
+                cr.move_to(gx, off_y);
+                cr.line_to(gx, off_y + canvas_h * scale);
+                let _ = cr.stroke();
+            }
+            if let Some(gy) = guides.y {
+                let gy = off_y + gy as f64 * scale;
+                cr.move_to(off_x, gy);
+                cr.line_to(off_x + canvas_w * scale, gy);
+                let _ = cr.stroke();
+            }
             cr.set_source_rgba(0.25, 0.65, 0.98, 0.95);
             cr.set_line_width(2.0);
             cr.rectangle(x, y, sw, sh);
@@ -3814,14 +4022,19 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     && (cy as f32 - (sy + sh)).abs() <= 24.0 / scale as f32;
                 let mut d = drag_pressed.borrow_mut();
                 d.active = true;
+                d.dragging = false;
                 d.mode = if near_handle {
                     DragMode::Resize
                 } else {
                     DragMode::Move
                 };
                 d.source_id = Some(id);
+                d.start_widget = (px, py);
                 d.start_canvas = (cx as f32, cy as f32);
                 d.orig = (sx, sy, sw, sh);
+                d.last_canvas = d.start_canvas;
+                d.last_ctrl = ctrl_held();
+                d.guides = crate::snapping::SnapGuides::default();
             }
             area_pressed.queue_draw();
         });
@@ -3833,14 +4046,21 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let area = editor_overlay.clone();
         let motion = gtk4::EventControllerMotion::new();
         motion.connect_motion(move |_, px, py| {
-            let (mode, id, start_canvas, orig) = {
+            let (active, dragging, start_widget) = {
                 let d = drag.borrow();
-                if !d.active {
+                (d.active, d.dragging, d.start_widget)
+            };
+            if !active {
+                return;
+            }
+            if !dragging {
+                let dx_px = px - start_widget.0;
+                let dy_px = py - start_widget.1;
+                if dx_px * dx_px + dy_px * dy_px < DRAG_START_DISTANCE_PX * DRAG_START_DISTANCE_PX {
                     return;
                 }
-                (d.mode, d.source_id.clone(), d.start_canvas, d.orig)
-            };
-            let Some(id) = id else { return };
+                drag.borrow_mut().dragging = true;
+            }
             let (cw, ch) = {
                 let app = app_rc.borrow();
                 (
@@ -3853,35 +4073,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let scale = (aw / cw).min(ah / ch).max(1e-6);
             let off_x = (aw - cw * scale) / 2.0;
             let off_y = (ah - ch * scale) / 2.0;
-            let cx = (px - off_x) / scale;
-            let cy = (py - off_y) / scale;
-            let dx = cx as f32 - start_canvas.0;
-            let dy = cy as f32 - start_canvas.1;
-            let mut app = app_rc.borrow_mut();
-            let changed = update_placement(&mut app, &id, |p| match mode {
-                DragMode::Move => {
-                    p.x = orig.0 + dx;
-                    p.y = orig.1 + dy;
-                }
-                DragMode::Resize => {
-                    let new_w = (orig.2 + dx).max(16.0);
-                    let new_h = (orig.3 + dy).max(16.0);
-                    if p.bounds_mode.is_active() {
-                        p.bounds_w = new_w;
-                        p.bounds_h = new_h;
-                    } else {
-                        p.w = new_w;
-                        p.h = new_h;
-                    }
-                }
-                DragMode::None => {}
-            });
-            drop(app);
-            if changed {
-                let mut app = app_rc.borrow_mut();
-                let profile = app.profile.clone();
-                app.engine.apply_profile(&profile);
-            }
+            let cx = ((px - off_x) / scale) as f32;
+            let cy = ((py - off_y) / scale) as f32;
+            apply_drag_at(&app_rc, &drag, &area, cx, cy, ctrl_held());
             area.queue_draw();
         });
         editor_overlay.add_controller(motion);
@@ -3893,25 +4087,54 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(1);
         gesture.connect_released(move |_, _, _, _| {
-            let (was_active, mode) = {
+            let (was_active, was_dragging, mode) = {
                 let mut d = drag.borrow_mut();
                 let active = d.active;
+                let dragging = d.dragging;
                 let mode = d.mode;
                 d.active = false;
+                d.dragging = false;
                 d.mode = DragMode::None;
                 d.source_id = None;
-                (active, mode)
+                d.guides = crate::snapping::SnapGuides::default();
+                (active, dragging, mode)
             };
-            if was_active {
+            if was_active && was_dragging {
                 let label = match mode {
                     DragMode::Resize => "Resize Source",
                     DragMode::Move | DragMode::None => "Move Source",
                 };
                 app_rc.borrow_mut().commit_profile(label);
                 area.queue_draw();
+            } else if was_active {
+                area.queue_draw();
             }
         });
         editor_overlay.add_controller(gesture);
+    }
+    {
+        let app_rc = app_rc.clone();
+        let drag = ui.drag_state.clone();
+        let area = editor_overlay.clone();
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_modifiers(move |_, state| {
+            let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let refresh = {
+                let d = drag.borrow();
+                d.active && d.dragging && d.last_ctrl != ctrl
+            };
+            if refresh {
+                let (cx, cy) = {
+                    let d = drag.borrow();
+                    d.last_canvas
+                };
+                apply_drag_at(&app_rc, &drag, &area, cx, cy, ctrl);
+                area.queue_draw();
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
     }
 
     ui

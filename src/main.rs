@@ -9,6 +9,7 @@ mod history;
 mod ipc;
 mod notify;
 mod secrets;
+mod snapping;
 mod tray;
 mod web;
 

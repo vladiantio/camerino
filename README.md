@@ -68,11 +68,19 @@ max_height = 300 # maximum Canvas preview render height in pixels
 
 [tray]
 headless = true # show the tray icon for headless instances
+
+[snapping]
+enabled = true # snap Source Placements while dragging on the canvas
+snap_to_canvas = true # snap to Canvas edges and center
+snap_to_placements = true # snap to other visible Source Placements' edges and centers
+distance_px = 8 # snap threshold in screen pixels (1-32)
 ```
 
 `confirm_stream_start` is also available in **Preferences** as **Confirm before starting streaming**. When enabled (the default, including for existing configs that omit the key), every attempt to start a Stream shows a confirmation dialog; when disabled, Streams start immediately from every entry point.
 
 `[preview]` (`max_width`/`max_height`, Preferences: **Preview** → **Max width (px)** / **Max height (px)**) is a global setting for the Preview and Program panes in Studio Mode. The Canvas is scaled to fit inside that box while preserving its aspect ratio, never larger than the Canvas itself, with even resulting dimensions. Missing keys default to 480×300; values are clamped to 160–1920 × 90–1080. Changes apply immediately on **Apply**, even while a Recording or Stream is active, and do not alter the Canvas or Outputs.
+
+`[snapping]` (Preferences: **Snapping**) controls canvas snapping when moving or resizing a Source Placement with the pointer: the selected placement's edges and center (or the dragged right/bottom edge while resizing) snap to the Canvas edges and center and to the edges and centers of the other visible Source Placements in the scene, using their Bounds box when Bounds is active. `enabled`, `snap_to_canvas` and `snap_to_placements` default to `true`; `distance_px` is the snap threshold in screen pixels, defaults to 8 and is clamped to 1–32 on load and on **Apply**. Holding `Ctrl` during a drag inverts the effective state for that gesture (disabling it when enabled, enabling it when disabled). Temporary guide lines show active snaps in the editor overlay. Inspector fields are unaffected, and each drag remains one Undo Step.
 
 Named profiles live in `~/.config/camerino/profiles/<name>.toml` (created with `0600` permissions). Each profile holds its canvas, Studio Mode, profile-level Sources, scenes with their Source Placements, audio channels and filters, transitions, and output settings. A Source is defined once per profile and can be placed in several scenes; each placement keeps its own position, size, crop, opacity, visibility, bounds and layer order (at most one placement per Source and scene), while the Source's content, type settings and runtime are shared. Legacy profiles that stored full sources inline in scenes are migrated automatically on load and saved in the new shape on the next edit. Profiles are saved automatically whenever the GUI edits them.
 
@@ -134,7 +142,7 @@ binds {
 
 - Header: Record/Stop, Pause/Resume, Stream/Stop, elapsed timers, current Stream bitrate while streaming, Undo/Redo, Studio Mode toggle, Preferences and Quit.
 - Left: scenes list and the current scene's source placements (topmost layer first) with add/remove and layer up/down buttons. The add menu offers source types plus **Existing sources** to place a profile Source in the current scene; placements in more than one scene show **Used in N scenes**.
-- Center: in Studio Mode, **Preview** (editable) and **Program** (live output) panes; without Studio Mode a single canvas. Both panes render at the resolution set by the global `[preview]` maximum box (default 480×300). Sources can be selected, dragged and resized on the Preview canvas; when Bounds is active, dragging moves the Bounds box and the corner handle resizes its width and height. Crop/opacity/geometry/bounds are in the inspector.
+- Center: in Studio Mode, **Preview** (editable) and **Program** (live output) panes; without Studio Mode a single canvas. Both panes render at the resolution set by the global `[preview]` maximum box (default 480×300). Sources can be selected, dragged and resized on the Preview canvas, with snapping to the Canvas and other visible placements (toggleable in **Preferences → Snapping**, inverted by holding `Ctrl`) and temporary alignment guides; when Bounds is active, dragging moves the Bounds box and the corner handle resizes its width and height. Crop/opacity/geometry/bounds are in the inspector.
 - Sources: Monitor, Window, Camera, Image, Text, Solid Color, Media (video + audio; play/pause, restart, loop) and Browser (URL, page size, custom CSS/JS, transparent background, mute, reload). Editing a shared Source's name or type settings applies live to every scene where it appears (including Program); transform, crop, opacity, visibility and bounds belong to the placement in the edited scene. Removing a placement leaves the Source available in its other scenes; removing its last placement deletes the Source and its Media audio channel.
 - Transitions (Studio Mode): Cut, Fade, Slide (left/right/up/down), Random (no immediate repeat) and Stinger (video with or without alpha, transition point in ms, optional audio). Use **Transition** or **Cut** to move Preview to Program; `camerino scene … [--cut]` does the same from the CLI.
 - Inspector: source transform, Bounds, crop, opacity, visibility, type-specific settings, portal picker for Monitor/Window, camera selector, media controls and browser Apply/Reload.

@@ -24,6 +24,9 @@ _Avoid_: Scene item, source instance, clone
 **Bounds**:
 The optional bounding box of a Source Placement. Its mode controls how the Source is scaled relative to the box (Auto, Stretch, Fit, Cover, Fill Width, Fill Height, Maximum size only); its alignment positions the scaled content inside the box, and Crop to Bounds optionally clips overflow in Cover, Fill Width and Fill Height. Auto disables Bounds and uses the direct position and size instead.
 
+**Snapping**:
+The canvas editing aid that aligns a dragged or resized Source Placement to the edges and center of the Canvas and to the edges and centers of other visible Source Placements, within a configurable screen-pixel threshold. Controlled by the global `[snapping]` settings and inverted temporarily by holding `Ctrl` during a drag; it does not affect inspector fields.
+
 **Monitor**:
 A source that captures a whole display output.
 
