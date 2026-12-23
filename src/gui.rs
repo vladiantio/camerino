@@ -3023,6 +3023,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     confirm_stream_row.append(&cs_lbl);
     confirm_stream_row.append(&cs_switch);
     glob_grid.attach(&confirm_stream_row, 0, 3, 2, 1);
+    let confirm_stop_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let cstop_lbl = gtk4::Label::new(Some("Confirm before stopping streaming"));
+    cstop_lbl.set_xalign(0.0);
+    cstop_lbl.set_hexpand(true);
+    let cstop_switch = gtk4::Switch::new();
+    cstop_switch.set_active(global.confirm_stream_stop);
+    confirm_stop_row.append(&cstop_lbl);
+    confirm_stop_row.append(&cstop_switch);
+    glob_grid.attach(&confirm_stop_row, 0, 4, 2, 1);
     content.append(&glob_grid);
 
     scroller.set_child(Some(&content));
@@ -3176,6 +3185,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let key_entry = key_entry.clone();
         let key_remove_requested = key_remove_requested.clone();
         let cs_switch = cs_switch.clone();
+        let cstop_switch = cstop_switch.clone();
         let preview_enabled = preview_enabled.clone();
         let snap_enabled = snap_enabled.clone();
         let snap_canvas = snap_canvas.clone();
@@ -3268,6 +3278,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.global.tray.always = at_switch.is_active();
             app.global.tray.headless = ht_switch.is_active();
             app.global.confirm_stream_start = cs_switch.is_active();
+            app.global.confirm_stream_stop = cstop_switch.is_active();
             let preview_cfg = config::PreviewConfig {
                 enabled: preview_enabled.is_active(),
                 max_width: preview_w.value() as u32,

@@ -76,7 +76,8 @@ pub fn send_request(req: &Request) -> Result<Response, String> {
 fn stream_action_may_await_confirmation(req: &Request) -> bool {
     matches!(
         req,
-        Request::Stream { action } if matches!(action.as_str(), "" | "start" | "toggle")
+        Request::Stream { action }
+            if matches!(action.as_str(), "" | "start" | "stop" | "toggle")
     )
 }
 

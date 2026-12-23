@@ -104,9 +104,25 @@ fn insert_duplicate_scene(
     Ok(id)
 }
 
+#[derive(Clone, Copy)]
+pub enum PendingStreamAction {
+    Start,
+    Stop,
+}
+
+impl PendingStreamAction {
+    fn cancelled_message(self) -> &'static str {
+        match self {
+            Self::Start => "Stream start cancelled",
+            Self::Stop => "Stream stop cancelled",
+        }
+    }
+}
+
 pub struct PendingStreamConfirm {
     pub dialog: adw::AlertDialog,
     pub reply: Option<SyncSender<Response>>,
+    pub action: PendingStreamAction,
 }
 
 pub struct App {
@@ -739,7 +755,7 @@ impl App {
             return;
         };
         if let Some(tx) = pending.reply {
-            let _ = tx.send(Response::err("Stream start cancelled"));
+            let _ = tx.send(Response::err(pending.action.cancelled_message()));
         }
         let dialog = pending.dialog;
         glib::idle_add_local_once(move || {
@@ -892,24 +908,79 @@ fn report_ui_error(app_rc: &Rc<RefCell<App>>, msg: &str) {
     }
 }
 
+fn show_stream_confirm(
+    app_rc: &Rc<RefCell<App>>,
+    action: PendingStreamAction,
+    heading: &str,
+    body: String,
+    confirm_label: &str,
+    appearance: adw::ResponseAppearance,
+    reply: Option<SyncSender<Response>>,
+) -> Result<(), String> {
+    App::show_window(app_rc);
+    let Some(parent) = app_rc.borrow().ui.as_ref().map(|u| u.window.clone()) else {
+        return finish_stream_reply(reply, Err("Camerino window is not available".to_string()));
+    };
+    let dialog = adw::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("confirm", confirm_label);
+    dialog.set_response_appearance("confirm", appearance);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    app_rc.borrow_mut().pending_stream_confirm = Some(PendingStreamConfirm {
+        dialog: dialog.clone(),
+        reply,
+        action,
+    });
+    let app_rc_cb = app_rc.clone();
+    dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |choice| {
+        let pending = app_rc_cb.borrow_mut().pending_stream_confirm.take();
+        let Some(pending) = pending else {
+            return;
+        };
+        if choice.as_str() == "confirm" {
+            let res = match pending.action {
+                PendingStreamAction::Start => app_rc_cb.borrow_mut().start_stream_now(),
+                PendingStreamAction::Stop => app_rc_cb.borrow_mut().stop_stream_now(),
+            };
+            if let Err(e) = &res {
+                report_ui_error(&app_rc_cb, e);
+            }
+            if let Some(tx) = pending.reply {
+                let resp = match res {
+                    Ok(msg) => Response::ok(msg),
+                    Err(e) => Response::err(e),
+                };
+                let _ = tx.send(resp);
+            }
+        } else if let Some(tx) = pending.reply {
+            let _ = tx.send(Response::err(pending.action.cancelled_message()));
+        }
+    });
+    Ok(())
+}
+
 fn request_stream_start(
     app_rc: &Rc<RefCell<App>>,
     reply: Option<SyncSender<Response>>,
 ) -> Result<(), String> {
     let confirm = {
         let app = app_rc.borrow();
+        if app.pending_stream_confirm.is_some() {
+            return finish_stream_reply(
+                reply,
+                Err("A streaming confirmation is already open".to_string()),
+            );
+        }
         if app.engine.stream.is_some() {
             return finish_stream_reply(reply, Err("Already streaming".to_string()));
         }
         let url = app.profile.stream.url.trim().to_string();
         if url.is_empty() {
             return finish_stream_reply(reply, Err("Stream URL is not configured".to_string()));
-        }
-        if app.pending_stream_confirm.is_some() {
-            return finish_stream_reply(
-                reply,
-                Err("A streaming confirmation is already open".to_string()),
-            );
         }
         if app.global.confirm_stream_start {
             Some((app.profile_name.clone(), url))
@@ -922,46 +993,55 @@ fn request_stream_start(
     let Some((profile_name, url)) = confirm else {
         return Ok(());
     };
-    App::show_window(app_rc);
-    let Some(parent) = app_rc.borrow().ui.as_ref().map(|u| u.window.clone()) else {
-        return finish_stream_reply(reply, Err("Camerino window is not available".to_string()));
-    };
-    let dialog = adw::AlertDialog::builder()
-        .heading("Start streaming?")
-        .body(format!("Stream profile \"{profile_name}\" to {url}?"))
-        .build();
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("start", "Start Streaming");
-    dialog.set_response_appearance("start", adw::ResponseAppearance::Suggested);
-    dialog.set_default_response(Some("cancel"));
-    dialog.set_close_response("cancel");
-    app_rc.borrow_mut().pending_stream_confirm = Some(PendingStreamConfirm {
-        dialog: dialog.clone(),
+    show_stream_confirm(
+        app_rc,
+        PendingStreamAction::Start,
+        "Start streaming?",
+        format!("Stream profile \"{profile_name}\" to {url}?"),
+        "Start Streaming",
+        adw::ResponseAppearance::Suggested,
         reply,
-    });
-    let app_rc_cb = app_rc.clone();
-    dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |choice| {
-        let pending = app_rc_cb.borrow_mut().pending_stream_confirm.take();
-        let Some(pending) = pending else {
-            return;
-        };
-        if choice.as_str() == "start" {
-            let res = app_rc_cb.borrow_mut().start_stream_now();
-            if let Err(e) = &res {
-                report_ui_error(&app_rc_cb, e);
-            }
-            if let Some(tx) = pending.reply {
-                let resp = match res {
-                    Ok(msg) => Response::ok(msg),
-                    Err(e) => Response::err(e),
-                };
-                let _ = tx.send(resp);
-            }
-        } else if let Some(tx) = pending.reply {
-            let _ = tx.send(Response::err("Stream start cancelled"));
+    )
+}
+
+fn request_stream_stop(
+    app_rc: &Rc<RefCell<App>>,
+    reply: Option<SyncSender<Response>>,
+) -> Result<(), String> {
+    let confirm = {
+        let app = app_rc.borrow();
+        if app.pending_stream_confirm.is_some() {
+            return finish_stream_reply(
+                reply,
+                Err("A streaming confirmation is already open".to_string()),
+            );
         }
-    });
-    Ok(())
+        if app.engine.stream.is_none() {
+            return finish_stream_reply(reply, Err("Not streaming".to_string()));
+        }
+        if app.global.confirm_stream_stop {
+            Some((
+                app.profile_name.clone(),
+                app.profile.stream.url.trim().to_string(),
+            ))
+        } else {
+            drop(app);
+            let res = app_rc.borrow_mut().stop_stream_now();
+            return finish_stream_reply(reply, res);
+        }
+    };
+    let Some((profile_name, url)) = confirm else {
+        return Ok(());
+    };
+    show_stream_confirm(
+        app_rc,
+        PendingStreamAction::Stop,
+        "Stop streaming?",
+        format!("Stop streaming profile \"{profile_name}\" to {url}?"),
+        "Stop Streaming",
+        adw::ResponseAppearance::Destructive,
+        reply,
+    )
 }
 
 pub fn request_stream_action(
@@ -972,15 +1052,11 @@ pub fn request_stream_action(
     let action = if action.is_empty() { "toggle" } else { action };
     match action {
         "start" => request_stream_start(app_rc, reply),
-        "stop" => {
-            let res = app_rc.borrow_mut().stop_stream_now();
-            finish_stream_reply(reply, res)
-        }
+        "stop" => request_stream_stop(app_rc, reply),
         "toggle" => {
             let streaming = app_rc.borrow().engine.stream.is_some();
             if streaming {
-                let res = app_rc.borrow_mut().stop_stream_now();
-                finish_stream_reply(reply, res)
+                request_stream_stop(app_rc, reply)
             } else {
                 request_stream_start(app_rc, reply)
             }

@@ -61,6 +61,7 @@ Global settings live in `~/.config/camerino/config.toml`:
 active_profile = "default"
 on_window_close = "background" # "background" or "quit"
 confirm_stream_start = true # ask for confirmation before starting a Stream
+confirm_stream_stop = true # ask for confirmation before stopping a Stream
 
 [preview]
 enabled = true # render the on-screen Canvas preview in the GUI
@@ -78,7 +79,7 @@ snap_to_placements = true # snap to other visible Source Placements' edges and c
 distance_px = 8 # snap threshold in screen pixels (1-32)
 ```
 
-`confirm_stream_start` is also available in **Preferences** as **Confirm before starting streaming**. When enabled (the default, including for existing configs that omit the key), every attempt to start a Stream shows a confirmation dialog; when disabled, Streams start immediately from every entry point.
+`confirm_stream_start` is also available in **Preferences** as **Confirm before starting streaming**, and `confirm_stream_stop` as **Confirm before stopping streaming**. Both default to `true`, including for existing configs that omit the keys, and are independent of each other. When enabled, every attempt to start or stop a Stream from the Header, Tray Icon or CLI shows a confirmation dialog; when disabled, the action happens immediately from every entry point without showing the window. `quit` and `on_window_close = "quit"` always stop an active Stream without asking.
 
 `tray.always` is also available in **Preferences** as **Always show tray icon**.
 
@@ -124,7 +125,7 @@ camerino --help
 - Commands that need the engine (`record`, `stream`, `scene`) automatically start a background headless instance if none is running. `status` and `quit` report when nothing is running without starting it.
 - The GUI and CLI share one process over `$XDG_RUNTIME_DIR/camerino.sock`.
 - `quit` and `on_window_close = "quit"` stop active outputs cleanly before exiting (recording files are finalized).
-- Starting a Stream (`stream start`, or `stream toggle` while idle) asks for confirmation in the Camerino window when `confirm_stream_start = true`; the window is presented if the instance is hidden or headless, and the CLI waits for the answer. Confirming prints `Stream started`; cancelling (Cancel, Esc, or closing/hiding the window) prints `Stream start cancelled` and exits with status 1. A second start request while the dialog is open fails immediately with `A streaming confirmation is already open`. `stream stop` and `stream toggle` while streaming never ask.
+- Starting a Stream (`stream start`, or `stream toggle` while idle) asks for confirmation in the Camerino window when `confirm_stream_start = true`; stopping one (`stream stop`, or `stream toggle` while streaming, including while reconnecting) asks for confirmation when `confirm_stream_stop = true`. In both cases the window is presented if the instance is hidden or headless, and the CLI waits for the answer. Confirming prints `Stream started` or `Stream stopped`; cancelling (Cancel, Esc, or closing/hiding the window) prints `Stream start cancelled` or `Stream stop cancelled` and exits with status 1 (for a cancelled stop, the Stream keeps running). While any start or stop confirmation is open, another start, stop or `toggle` request fails immediately with `A streaming confirmation is already open`.
 - `camerino status --json` includes `stream_state` (`idle`, `live` or `reconnecting`) and `stream_bitrate_kbps` (the current adaptive video bitrate, `0` while idle); while a Stream reconnects, `streaming` stays `true` and `stream_elapsed_ms` keeps counting.
 - Starting a Recording while a Stream is active prints `Recording started (using stream encoder): <path>` when Stream Encoder Reuse applies. Resuming a paused shared Recording prints `Recording resumed: <path>` for the new segment file and notifies `Recording saved` when pausing finalized the previous file.
 
@@ -159,7 +160,7 @@ binds {
 
 - With `tray.always = true` (the default, including for existing configs that omit the key), a StatusNotifierItem tray icon stays registered for the whole lifetime of the process: while the window is visible, while a GUI instance is hidden in the background, and in headless instances.
 - With `tray.always = false`, a hidden GUI with `on_window_close = "background"` registers the tray icon only while its window is hidden, and a headless instance registers it only when `tray.headless = true`.
-- Menu: **Open**, **Start/Stop Recording**, **Start/Stop Streaming**, **Quit**. Left click opens the window; when the window is already visible it presents and focuses it instead of hiding it. The icon and tooltip reflect idle, recording, streaming or both. **Start Streaming** follows the same confirmation rule as the header button, showing the window with the dialog when the instance is hidden or headless. `on_window_close = "quit"` still exits the application and removes the tray icon.
+- Menu: **Open**, **Start/Stop Recording**, **Start/Stop Streaming**, **Quit**. Left click opens the window; when the window is already visible it presents and focuses it instead of hiding it. The icon and tooltip reflect idle, recording, streaming or both. **Start Streaming** and **Stop Streaming** follow the same confirmation rules as the header button, showing the window with the dialog when the instance is hidden or headless. `on_window_close = "quit"` still exits the application and removes the tray icon.
 - If no StatusNotifierWatcher is available the icon is skipped silently.
 
 ### Browser audio note

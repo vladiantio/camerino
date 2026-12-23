@@ -125,6 +125,8 @@ pub struct GlobalConfig {
     pub on_window_close: WindowClose,
     #[serde(default = "default_true")]
     pub confirm_stream_start: bool,
+    #[serde(default = "default_true")]
+    pub confirm_stream_stop: bool,
     #[serde(default)]
     pub preview: PreviewConfig,
     #[serde(default)]
@@ -139,6 +141,7 @@ impl Default for GlobalConfig {
             active_profile: default_profile_name(),
             on_window_close: WindowClose::Background,
             confirm_stream_start: true,
+            confirm_stream_stop: true,
             preview: PreviewConfig::default(),
             tray: TrayConfig::default(),
             snapping: SnappingConfig::default(),
@@ -2068,13 +2071,23 @@ mod tests {
         )
         .unwrap();
         assert!(legacy.confirm_stream_start);
+        assert!(legacy.confirm_stream_stop);
 
-        let disabled: GlobalConfig =
-            toml::from_str("active_profile = \"default\"\nconfirm_stream_start = false\n").unwrap();
+        let disabled: GlobalConfig = toml::from_str(
+            "active_profile = \"default\"\nconfirm_stream_start = false\nconfirm_stream_stop = false\n",
+        )
+        .unwrap();
         assert!(!disabled.confirm_stream_start);
+        assert!(!disabled.confirm_stream_stop);
+
+        let independent: GlobalConfig =
+            toml::from_str("active_profile = \"default\"\nconfirm_stream_stop = false\n").unwrap();
+        assert!(independent.confirm_stream_start);
+        assert!(!independent.confirm_stream_stop);
 
         let text = toml::to_string_pretty(&GlobalConfig::default()).unwrap();
         assert!(text.contains("confirm_stream_start = true"));
+        assert!(text.contains("confirm_stream_stop = true"));
         assert!(text.contains("[preview]"));
         assert!(text.contains("enabled = true"));
         assert!(text.contains("max_width = 480"));
