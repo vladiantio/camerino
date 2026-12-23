@@ -361,6 +361,8 @@ pub struct SourcePlacement {
     #[serde(default = "default_true")]
     pub visible: bool,
     #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
     pub x: f32,
     #[serde(default)]
     pub y: f32,
@@ -416,6 +418,7 @@ impl SourcePlacement {
         Self {
             source_id: source_id.into(),
             visible: true,
+            locked: false,
             x: ((canvas_w as f32 - w) / 2.0).max(0.0),
             y: ((canvas_h as f32 - h) / 2.0).max(0.0),
             w,
@@ -1363,6 +1366,7 @@ impl From<ProfileDe> for Profile {
                 placements.push(SourcePlacement {
                     source_id,
                     visible: legacy.visible,
+                    locked: false,
                     x: legacy.x,
                     y: legacy.y,
                     w: legacy.w,
@@ -2205,6 +2209,7 @@ mod tests {
             .push(SourceConfig::new("src-1", "Background", color_kind.clone()));
         let mut color_placement = SourcePlacement::new("src-1", &color_kind, 1920, 1080);
         color_placement.opacity = 0.5;
+        color_placement.locked = true;
         profile.scenes[0].placements.push(color_placement);
         profile.scenes.push(SceneConfig::new("scene-2", "Scene 2"));
         profile.scenes[1]
@@ -2245,6 +2250,7 @@ mod tests {
         assert!(text.contains("[[sources]]"));
         assert!(text.contains("[[scenes.placements]]"));
         assert!(!text.contains("[[scenes.sources]]"));
+        assert!(text.contains("locked = true"));
         let parsed: Profile = toml::from_str(&text).unwrap();
         assert_eq!(profile, parsed);
     }
@@ -2262,12 +2268,38 @@ mod tests {
         assert_eq!((placement.w, placement.h), (640.0, 120.0));
         assert_eq!((placement.x, placement.y), (640.0, 480.0));
         assert!(placement.visible);
+        assert!(!placement.locked);
         assert_eq!(placement.opacity, 1.0);
         assert_eq!(placement.crop_left, 0.0);
         assert_eq!(placement.bounds_mode, BoundsMode::Auto);
         assert_eq!(placement.bounds_align_x, HorizontalAlign::Center);
         assert_eq!(placement.bounds_align_y, VerticalAlign::Center);
         assert!(!placement.crop_to_bounds);
+    }
+
+    #[test]
+    fn placement_without_locked_defaults_to_unlocked() {
+        let text = r##"
+[[sources]]
+id = "src-1"
+name = "Color"
+type = "solid_color"
+color = "#112233"
+
+[[scenes]]
+id = "scene-1"
+name = "Scene 1"
+
+[[scenes.placements]]
+source_id = "src-1"
+x = 10.0
+y = 20.0
+w = 640.0
+h = 360.0
+"##;
+        let profile: Profile = toml::from_str(text).unwrap();
+        assert_eq!(profile.scenes[0].placements.len(), 1);
+        assert!(!profile.scenes[0].placements[0].locked);
     }
 
     #[test]
@@ -2335,6 +2367,7 @@ source_id = "src-2"
         assert_eq!(parsed.scenes[0].placements.len(), 1);
         assert_eq!(parsed.scenes[0].placements[0].x, 10.0);
         assert_eq!(parsed.scenes[0].placements[0].opacity, 0.5);
+        assert!(!parsed.scenes[0].placements[0].locked);
         assert_eq!(parsed.scenes[1].placements.len(), 2);
         assert_eq!(parsed.scenes[1].placements[0].source_id, "src-1");
         assert_eq!(parsed.scenes[1].placements[0].x, 100.0);

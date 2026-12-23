@@ -631,14 +631,17 @@ fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             };
             let row = gtk4::ListBoxRow::new();
             let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            row_box.set_margin_top(6);
-            row_box.set_margin_bottom(6);
+            row_box.set_margin_top(3);
+            row_box.set_margin_bottom(3);
             row_box.set_margin_start(8);
             row_box.set_margin_end(8);
             let label = gtk4::Label::new(Some(&src.name));
             label.set_xalign(0.0);
             label.set_hexpand(true);
             label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            if !placement.visible {
+                label.add_css_class("dim-label");
+            }
             row_box.append(&label);
             let used = profile.source_scene_count(&src.id);
             if used > 1 {
@@ -647,6 +650,54 @@ fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 shared.add_css_class("caption");
                 row_box.append(&shared);
             }
+            let lock_btn = gtk4::Button::from_icon_name(if placement.locked {
+                "changes-prevent-symbolic"
+            } else {
+                "changes-allow-symbolic"
+            });
+            lock_btn.add_css_class("flat");
+            lock_btn.add_css_class("source-row-button");
+            lock_btn.set_valign(gtk4::Align::Center);
+            lock_btn.set_tooltip_text(Some(if placement.locked {
+                "Unlock source"
+            } else {
+                "Lock source"
+            }));
+            {
+                let app_rc = app_rc.clone();
+                let id = src.id.clone();
+                lock_btn.connect_clicked(move |_| {
+                    let mut app = app_rc.borrow_mut();
+                    if update_placement(&mut app, &id, |p| p.locked = !p.locked) {
+                        app.commit_profile("Toggle Source Lock");
+                    }
+                });
+            }
+            let eye_btn = gtk4::Button::from_icon_name(if placement.visible {
+                "view-reveal-symbolic"
+            } else {
+                "view-conceal-symbolic"
+            });
+            eye_btn.add_css_class("flat");
+            eye_btn.add_css_class("source-row-button");
+            eye_btn.set_valign(gtk4::Align::Center);
+            eye_btn.set_tooltip_text(Some(if placement.visible {
+                "Hide source"
+            } else {
+                "Show source"
+            }));
+            {
+                let app_rc = app_rc.clone();
+                let id = src.id.clone();
+                eye_btn.connect_clicked(move |_| {
+                    let mut app = app_rc.borrow_mut();
+                    if update_placement(&mut app, &id, |p| p.visible = !p.visible) {
+                        app.commit_profile("Toggle Source Visibility");
+                    }
+                });
+            }
+            row_box.append(&lock_btn);
+            row_box.append(&eye_btn);
             row.set_child(Some(&row_box));
             ui.sources_list.append(&row);
             source_ids.push(src.id.clone());
@@ -1359,14 +1410,37 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         let id = id.clone();
         vis_switch.connect_state_set(move |_, active| {
             let mut app = app_rc.borrow_mut();
-            update_placement(&mut app, &id, |p| p.visible = active);
-            app.apply_live("Toggle Source Visibility", None);
+            if update_placement(&mut app, &id, |p| p.visible = active) {
+                app.commit_profile("Toggle Source Visibility");
+            }
             glib::Propagation::Proceed
         });
     }
     vis_row.append(&vis_label);
     vis_row.append(&vis_switch);
     ui.inspector_box.append(&vis_row);
+
+    let lock_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let lock_label = gtk4::Label::new(Some("Locked"));
+    lock_label.set_xalign(0.0);
+    lock_label.set_hexpand(true);
+    let lock_switch = gtk4::Switch::new();
+    lock_switch.set_active(placement.locked);
+    lock_switch.set_tooltip_text(Some("Prevent selecting, moving or resizing on the Canvas"));
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        lock_switch.connect_state_set(move |_, active| {
+            let mut app = app_rc.borrow_mut();
+            if update_placement(&mut app, &id, |p| p.locked = active) {
+                app.commit_profile("Toggle Source Lock");
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    lock_row.append(&lock_label);
+    lock_row.append(&lock_switch);
+    ui.inspector_box.append(&lock_row);
 
     // Opacity
     let op_label = gtk4::Label::new(Some("Opacity"));
@@ -3417,7 +3491,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
              .status-icon.recording { color: #e01b24; }\n\
              .status-icon.streaming { color: #9141ac; }\n\
              .status-icon.reconnecting { color: #e5a50a; }\n\
-             .field-error { color: #e01b24; }",
+             .field-error { color: #e01b24; }\n\
+             .source-row-button { min-height: 0; min-width: 0; padding: 4px; }",
         );
         if let Some(display) = gtk4::gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
@@ -4382,6 +4457,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 return;
             }
             let Some(src) = placement else { return };
+            if !src.visible {
+                return;
+            }
             let aw = w as f64;
             let ah = h as f64;
             let scale = (aw / canvas_w).min(ah / canvas_h).max(1e-6);
@@ -4410,9 +4488,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             cr.set_line_width(2.0);
             cr.rectangle(x, y, sw, sh);
             let _ = cr.stroke();
-            cr.set_source_rgba(0.25, 0.65, 0.98, 1.0);
-            cr.rectangle(x + sw - 5.0, y + sh - 5.0, 10.0, 10.0);
-            let _ = cr.fill();
+            if !src.locked {
+                cr.set_source_rgba(0.25, 0.65, 0.98, 1.0);
+                cr.rectangle(x + sw - 5.0, y + sh - 5.0, 10.0, 10.0);
+                let _ = cr.fill();
+            }
         });
     }
     {
@@ -4447,7 +4527,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 let mut hit: Option<(String, f32, f32, f32, f32)> = None;
                 if let Some(scene) = app.profile.scene(&editor_scene) {
                     for p in scene.placements.iter().rev() {
-                        if !p.visible {
+                        if !p.visible || p.locked {
                             continue;
                         }
                         let rect = bounds::placement_box(p);
