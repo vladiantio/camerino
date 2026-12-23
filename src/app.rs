@@ -32,6 +32,78 @@ pub fn next_id(prefix: &str) -> String {
     format!("{prefix}-{t}-{n}")
 }
 
+fn next_scene_id(profile: &Profile) -> String {
+    let mut idx = profile.scenes.len() + 1;
+    let mut id = format!("scene-{idx}");
+    while profile.scene(&id).is_some() {
+        idx += 1;
+        id = format!("scene-{idx}");
+    }
+    id
+}
+
+fn next_numbered_scene_name(profile: &Profile, base: &str, start: usize) -> String {
+    let mut n = start;
+    loop {
+        let candidate = format!("{base} {n}");
+        if !profile.scenes.iter().any(|scene| scene.name == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+pub fn default_new_scene_name(profile: &Profile) -> String {
+    next_numbered_scene_name(profile, "Scene", profile.scenes.len() + 1)
+}
+
+pub fn default_duplicate_scene_name(profile: &Profile, scene_id: &str) -> Option<String> {
+    let scene = profile.scene(scene_id)?;
+    Some(next_numbered_scene_name(profile, scene.name.trim(), 2))
+}
+
+pub fn validate_scene_name(
+    profile: &Profile,
+    exclude_scene_id: Option<&str>,
+    name: &str,
+) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Scene name cannot be empty".to_string());
+    }
+    if profile
+        .scenes
+        .iter()
+        .any(|scene| Some(scene.id.as_str()) != exclude_scene_id && scene.name == trimmed)
+    {
+        return Err(format!("A scene named '{trimmed}' already exists"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn insert_duplicate_scene(
+    profile: &mut Profile,
+    source_id: &str,
+    name: &str,
+) -> Result<String, String> {
+    let placements = profile
+        .scene(source_id)
+        .ok_or_else(|| "Scene not found".to_string())?
+        .placements
+        .clone();
+    let name = validate_scene_name(profile, None, name)?;
+    let index = profile
+        .scenes
+        .iter()
+        .position(|scene| scene.id == source_id)
+        .ok_or_else(|| "Scene not found".to_string())?;
+    let id = next_scene_id(profile);
+    let mut scene = SceneConfig::new(id.clone(), name);
+    scene.placements = placements;
+    profile.scenes.insert(index + 1, scene);
+    Ok(id)
+}
+
 pub struct PendingStreamConfirm {
     pub dialog: adw::AlertDialog,
     pub reply: Option<SyncSender<Response>>,
@@ -340,21 +412,40 @@ impl App {
         Ok(())
     }
 
-    pub fn add_scene(&mut self, name: &str) -> String {
-        let mut idx = self.profile.scenes.len() + 1;
-        let mut id = format!("scene-{idx}");
-        while self.profile.scene(&id).is_some() {
-            idx += 1;
-            id = format!("scene-{idx}");
-        }
+    pub fn add_scene(&mut self, name: &str) -> Result<String, String> {
         let name = if name.trim().is_empty() {
-            format!("Scene {idx}")
+            default_new_scene_name(&self.profile)
         } else {
-            name.trim().to_string()
+            validate_scene_name(&self.profile, None, name)?
         };
+        let id = next_scene_id(&self.profile);
         self.profile.scenes.push(SceneConfig::new(id.clone(), name));
         self.commit_profile("Add Scene");
-        id
+        Ok(id)
+    }
+
+    pub fn duplicate_scene(&mut self, source_id: &str, name: &str) -> Result<String, String> {
+        let id = insert_duplicate_scene(&mut self.profile, source_id, name)?;
+        self.commit_profile("Duplicate Scene");
+        Ok(id)
+    }
+
+    pub fn rename_scene(&mut self, id: &str, name: &str) -> Result<(), String> {
+        let old_name = self
+            .profile
+            .scene(id)
+            .ok_or_else(|| "Scene not found".to_string())?
+            .name
+            .clone();
+        let name = validate_scene_name(&self.profile, Some(id), name)?;
+        if old_name == name {
+            return Ok(());
+        }
+        if let Some(scene) = self.profile.scene_mut(id) {
+            scene.name = name;
+        }
+        self.commit_profile("Rename Scene");
+        Ok(())
     }
 
     pub fn remove_scene(&mut self, id: &str) -> Result<(), String> {
@@ -987,6 +1078,97 @@ pub fn outputs_active(app_rc: &Rc<RefCell<App>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_name_validation_trims_and_rejects_duplicates() {
+        let profile = Profile {
+            scenes: vec![
+                SceneConfig::new("scene-1", "Scene 1"),
+                SceneConfig::new("scene-2", "Scene 2"),
+            ],
+            ..Profile::default()
+        };
+        assert_eq!(
+            validate_scene_name(&profile, None, "  Scene 3  "),
+            Ok("Scene 3".to_string())
+        );
+        assert!(validate_scene_name(&profile, None, "   ").is_err());
+        assert!(validate_scene_name(&profile, None, "Scene 2").is_err());
+        assert_eq!(
+            validate_scene_name(&profile, Some("scene-2"), " Scene 2 "),
+            Ok("Scene 2".to_string())
+        );
+    }
+
+    #[test]
+    fn duplicate_scene_copies_placements_and_shares_sources() {
+        let mut profile = Profile {
+            scenes: vec![
+                SceneConfig::new("scene-1", "Scene 1"),
+                SceneConfig::new("scene-3", "Scene 3"),
+            ],
+            ..Profile::default()
+        };
+        let kind = SourceKind::SolidColor {
+            color: "#ffffff".into(),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Color", kind.clone()));
+        profile.scenes[0]
+            .placements
+            .push(SourcePlacement::new("src-1", &kind, 1920, 1080));
+
+        let new_id = insert_duplicate_scene(&mut profile, "scene-1", "Scene 1 2").unwrap();
+        let ids: Vec<&str> = profile.scenes.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["scene-1", new_id.as_str(), "scene-3"]);
+        assert_eq!(profile.scene(&new_id).unwrap().name, "Scene 1 2");
+        assert_eq!(
+            profile.scene(&new_id).unwrap().placements,
+            profile.scene("scene-1").unwrap().placements
+        );
+        assert_eq!(profile.sources.len(), 1);
+        assert_eq!(profile.audio_channels.len(), 0);
+        assert_eq!(profile.source_scene_count("src-1"), 2);
+
+        assert!(insert_duplicate_scene(&mut profile, "scene-1", "Scene 1").is_err());
+        assert_eq!(profile.scenes.len(), 3);
+    }
+
+    #[test]
+    fn default_scene_names_increment_without_collisions() {
+        let mut profile = Profile {
+            scenes: vec![SceneConfig::new("scene-1", "Scene 1")],
+            ..Profile::default()
+        };
+        assert_eq!(
+            default_duplicate_scene_name(&profile, "scene-1").as_deref(),
+            Some("Scene 1 2")
+        );
+        assert_eq!(default_duplicate_scene_name(&profile, "missing"), None);
+        assert_eq!(default_new_scene_name(&profile), "Scene 2");
+
+        profile
+            .scenes
+            .push(SceneConfig::new("scene-2", "Scene 1 2"));
+        assert_eq!(
+            default_duplicate_scene_name(&profile, "scene-1").as_deref(),
+            Some("Scene 1 3")
+        );
+        assert_eq!(
+            default_duplicate_scene_name(&profile, "scene-2").as_deref(),
+            Some("Scene 1 2 2")
+        );
+
+        let profile = Profile {
+            scenes: vec![
+                SceneConfig::new("custom-a", "Alpha"),
+                SceneConfig::new("custom-b", "Scene 3"),
+            ],
+            ..Profile::default()
+        };
+        assert_eq!(default_new_scene_name(&profile), "Scene 4");
+    }
 
     #[test]
     fn duration_format() {

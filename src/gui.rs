@@ -1,4 +1,6 @@
-use crate::app::{outputs_active, App};
+use crate::app::{
+    default_duplicate_scene_name, default_new_scene_name, outputs_active, validate_scene_name, App,
+};
 use crate::bounds;
 use crate::config::{
     self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, EncoderAq, EncoderCodec,
@@ -488,6 +490,19 @@ fn prompt_text<F: Fn(String) + 'static>(
     initial: &str,
     cb: F,
 ) {
+    prompt_text_validated(app_rc, title, initial, |text| Ok(text.to_string()), cb);
+}
+
+fn prompt_text_validated<V, F>(
+    app_rc: &Rc<RefCell<App>>,
+    title: &str,
+    initial: &str,
+    validate: V,
+    cb: F,
+) where
+    V: Fn(&str) -> Result<String, String> + 'static,
+    F: Fn(String) + 'static,
+{
     let Some(parent) = parent_window(app_rc) else {
         return;
     };
@@ -506,6 +521,11 @@ fn prompt_text<F: Fn(String) + 'static>(
     let entry = gtk4::Entry::new();
     entry.set_text(initial);
     entry.set_activates_default(true);
+    let error = gtk4::Label::new(None);
+    error.set_xalign(0.0);
+    error.set_wrap(true);
+    error.add_css_class("field-error");
+    error.set_visible(false);
     let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     buttons.set_halign(gtk4::Align::End);
     let cancel = gtk4::Button::with_label("Cancel");
@@ -514,17 +534,36 @@ fn prompt_text<F: Fn(String) + 'static>(
     buttons.append(&cancel);
     buttons.append(&ok);
     bx.append(&entry);
+    bx.append(&error);
     bx.append(&buttons);
     window.set_child(Some(&bx));
+    {
+        let error = error.clone();
+        entry.connect_changed(move |_| {
+            error.set_text("");
+            error.set_visible(false);
+        });
+    }
+    let validate = Rc::new(validate);
     let cb = Rc::new(cb);
     let finish: Rc<dyn Fn()> = {
         let window = window.clone();
         let entry = entry.clone();
+        let error = error.clone();
+        let validate = validate.clone();
         let cb = cb.clone();
         Rc::new(move || {
             let text = entry.text().to_string();
-            window.close();
-            cb(text);
+            match validate(&text) {
+                Ok(normalized) => {
+                    window.close();
+                    cb(normalized);
+                }
+                Err(message) => {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                }
+            }
         })
     };
     {
@@ -541,6 +580,7 @@ fn prompt_text<F: Fn(String) + 'static>(
     }
     window.present();
     entry.grab_focus();
+    entry.select_region(0, -1);
 }
 
 fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
@@ -3365,7 +3405,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
              .status-icon.idle { color: #9a9996; }\n\
              .status-icon.recording { color: #e01b24; }\n\
              .status-icon.streaming { color: #9141ac; }\n\
-             .status-icon.reconnecting { color: #e5a50a; }",
+             .status-icon.reconnecting { color: #e5a50a; }\n\
+             .field-error { color: #e01b24; }",
         );
         if let Some(display) = gtk4::gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
@@ -3440,10 +3481,16 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     scenes_title.set_hexpand(true);
     let add_scene_btn = gtk4::Button::from_icon_name("list-add-symbolic");
     add_scene_btn.set_tooltip_text(Some("Add scene"));
+    let duplicate_scene_btn = gtk4::Button::from_icon_name("edit-copy-symbolic");
+    duplicate_scene_btn.set_tooltip_text(Some("Duplicate selected scene"));
+    let rename_scene_btn = gtk4::Button::from_icon_name("document-edit-symbolic");
+    rename_scene_btn.set_tooltip_text(Some("Rename selected scene"));
     let remove_scene_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
     remove_scene_btn.set_tooltip_text(Some("Remove selected scene"));
     scenes_header.append(&scenes_title);
     scenes_header.append(&add_scene_btn);
+    scenes_header.append(&duplicate_scene_btn);
+    scenes_header.append(&rename_scene_btn);
     scenes_header.append(&remove_scene_btn);
     left.append(&scenes_header);
 
@@ -4036,21 +4083,102 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     }
     {
         let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
         add_scene_btn.connect_clicked(move |_| {
             let app_rc2 = app_rc.clone();
+            let overlay = overlay.clone();
             let default_name = {
                 let app = app_rc.borrow();
-                format!("Scene {}", app.profile.scenes.len() + 1)
+                default_new_scene_name(&app.profile)
             };
             let initial = default_name.clone();
-            prompt_text(&app_rc, "New Scene", &initial, move |name| {
-                let name = if name.trim().is_empty() {
-                    default_name.clone()
-                } else {
-                    name
+            let app_validate = app_rc.clone();
+            let default_validate = default_name.clone();
+            prompt_text_validated(
+                &app_rc,
+                "New Scene",
+                &initial,
+                move |input| {
+                    let candidate = if input.trim().is_empty() {
+                        default_validate.clone()
+                    } else {
+                        input.to_string()
+                    };
+                    let app = app_validate.borrow();
+                    validate_scene_name(&app.profile, None, &candidate)
+                },
+                move |name| {
+                    let res = app_rc2.borrow_mut().add_scene(&name);
+                    if let Err(e) = res {
+                        toast(&overlay, &e);
+                    }
+                },
+            );
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        duplicate_scene_btn.connect_clicked(move |_| {
+            let app_rc2 = app_rc.clone();
+            let overlay = overlay.clone();
+            let source_id = app_rc.borrow().editor_scene_id();
+            let initial = {
+                let app = app_rc.borrow();
+                let Some(initial) = default_duplicate_scene_name(&app.profile, &source_id) else {
+                    return;
                 };
-                app_rc2.borrow_mut().add_scene(&name);
-            });
+                initial
+            };
+            let app_validate = app_rc.clone();
+            prompt_text_validated(
+                &app_rc,
+                "Duplicate Scene",
+                &initial,
+                move |input| {
+                    let app = app_validate.borrow();
+                    validate_scene_name(&app.profile, None, input)
+                },
+                move |name| {
+                    let res = app_rc2.borrow_mut().duplicate_scene(&source_id, &name);
+                    if let Err(e) = res {
+                        toast(&overlay, &e);
+                    }
+                },
+            );
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        rename_scene_btn.connect_clicked(move |_| {
+            let app_rc2 = app_rc.clone();
+            let overlay = overlay.clone();
+            let scene_id = app_rc.borrow().editor_scene_id();
+            let initial = {
+                let app = app_rc.borrow();
+                let Some(scene) = app.profile.scene(&scene_id) else {
+                    return;
+                };
+                scene.name.clone()
+            };
+            let app_validate = app_rc.clone();
+            let scene_validate = scene_id.clone();
+            prompt_text_validated(
+                &app_rc,
+                "Rename Scene",
+                &initial,
+                move |input| {
+                    let app = app_validate.borrow();
+                    validate_scene_name(&app.profile, Some(&scene_validate), input)
+                },
+                move |name| {
+                    let res = app_rc2.borrow_mut().rename_scene(&scene_id, &name);
+                    if let Err(e) = res {
+                        toast(&overlay, &e);
+                    }
+                },
+            );
         });
     }
     {

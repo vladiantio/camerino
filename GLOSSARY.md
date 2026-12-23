@@ -11,7 +11,7 @@ The recording and streaming application described in this repository.
 The global composition area, with configurable resolution and frame rate, shared by all scenes. Each output may scale it to its own resolution.
 
 **Scene**:
-An ordered set of Source Placements that is composed as a unit and can appear in Preview or Program.
+An ordered set of Source Placements that is composed as a unit and can appear in Preview or Program. Scenes have unique names within the Profile.
 
 **Source**:
 A reusable visual element defined in a Profile, shared by every Source Placement that references it. Types: Monitor, Window, Camera, Image, Text, Solid Color, Media, Browser.
@@ -97,7 +97,7 @@ A processing stage inside an Audio Channel. Types: Noise Gate, Noise Suppression
 A named configuration: Canvas, Scenes, Sources, Audio Channels, filters, Outputs and their settings. A Profile does not contain its Stream Keys. Switching Profiles is only allowed while no Output is active.
 
 **Undo Step**:
-A single intentional edit to the active Profile that Undo reverts and Redo reapplies. A continuous gesture (dragging a Source Placement, dragging a slider, typing in a field) or a composite operation (adding a Media source, removing the last Source Placement of a Source, removing a Scene) counts as one Undo Step. Navigation, Take/Cut, Outputs, Profile management, Preferences and Studio Mode are not Undo Steps.
+A single intentional edit to the active Profile that Undo reverts and Redo reapplies. A continuous gesture (dragging a Source Placement, dragging a slider, typing in a field) or a composite operation (adding a Media source, removing the last Source Placement of a Source, removing, duplicating or renaming a Scene) counts as one Undo Step. Navigation, Take/Cut, Outputs, Profile management, Preferences and Studio Mode are not Undo Steps.
 _Avoid_: action, transaction, change
 
 **Undo History**:

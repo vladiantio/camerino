@@ -289,9 +289,9 @@ pub fn diff_focus(before: &UndoableProfile, after: &UndoableProfile) -> ChangeFo
         match (old, new) {
             (None, Some(_)) | (Some(_), None) => add_scene(&mut scenes, sid),
             (Some(old), Some(new)) => {
-                if old.placements != new.placements {
+                if old.name != new.name || old.placements != new.placements {
                     add_scene(&mut scenes, sid);
-                    if source_id.is_none() {
+                    if source_id.is_none() && old.placements != new.placements {
                         source_id = placement_diff_source(&old.placements, &new.placements);
                     }
                 }
@@ -778,6 +778,24 @@ mod tests {
         assert!(focus.scenes.is_empty());
         assert_eq!(focus.source_id, None);
         assert_eq!(focus.channel_id, None);
+    }
+
+    #[test]
+    fn diff_focus_renamed_scene() {
+        let before_profile = profile_with_placement("scene-b", "src-1");
+        let before = UndoableProfile::capture(&before_profile);
+        let mut after_profile = before_profile.clone();
+        after_profile.scenes[0].name = "Renamed Scene".into();
+        let after = UndoableProfile::capture(&after_profile);
+
+        let focus = diff_focus(&before, &after);
+        assert_eq!(focus.scenes, vec!["scene-b".to_string()]);
+        assert_eq!(focus.source_id, None);
+        assert_eq!(focus.channel_id, None);
+
+        let focus = diff_focus(&after, &before);
+        assert_eq!(focus.scenes, vec!["scene-b".to_string()]);
+        assert_eq!(focus.source_id, None);
     }
 
     #[test]
