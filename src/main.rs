@@ -7,6 +7,7 @@ mod engine;
 mod gui;
 mod history;
 mod ipc;
+mod metrics;
 mod notify;
 mod secrets;
 mod snapping;

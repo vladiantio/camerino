@@ -57,13 +57,84 @@ impl Default for DragState {
     }
 }
 
+struct StatusIndicator {
+    root: gtk4::Box,
+    icon: gtk4::Image,
+    label: gtk4::Label,
+}
+
+impl StatusIndicator {
+    fn new(icon_name: &str, state_class: Option<&str>, dim: bool) -> Self {
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        root.set_valign(gtk4::Align::Center);
+        let icon = gtk4::Image::from_icon_name(icon_name);
+        icon.set_pixel_size(14);
+        if let Some(class) = state_class {
+            icon.add_css_class("status-icon");
+            icon.add_css_class(class);
+        }
+        if dim {
+            icon.add_css_class("dim-label");
+        }
+        let label = gtk4::Label::new(None);
+        label.set_xalign(0.0);
+        if dim {
+            label.add_css_class("dim-label");
+        }
+        root.append(&icon);
+        root.append(&label);
+        Self { root, icon, label }
+    }
+
+    fn set_icon(&self, name: &str) {
+        if self.icon.icon_name().as_deref() != Some(name) {
+            self.icon.set_icon_name(Some(name));
+        }
+    }
+
+    fn set_text(&self, text: &str) {
+        if self.label.text() != text {
+            self.label.set_text(text);
+        }
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.root.set_visible(visible);
+    }
+
+    fn max_text_width(&self, candidates: &[&str]) -> i32 {
+        let original = self.label.text();
+        let mut max_width = 0;
+        for text in candidates {
+            self.label.set_text(text);
+            let (_, natural, _, _) = self.label.measure(gtk4::Orientation::Horizontal, -1);
+            max_width = max_width.max(natural);
+        }
+        self.label.set_text(&original);
+        max_width
+    }
+
+    fn fix_label_width(&self, candidates: &[&str]) -> i32 {
+        let width = self.max_text_width(candidates) + 2;
+        self.label.set_size_request(width, -1);
+        self.label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        width
+    }
+}
+
 pub struct Ui {
     pub window: adw::ApplicationWindow,
     record_button: gtk4::Button,
     pause_button: gtk4::Button,
     stream_button: gtk4::Button,
-    rec_status: gtk4::Label,
-    stream_status: gtk4::Label,
+    status_idle: StatusIndicator,
+    status_recording: StatusIndicator,
+    status_streaming: StatusIndicator,
+    primary_status_slot: gtk4::Box,
+    metric_fps: StatusIndicator,
+    metric_gpu: StatusIndicator,
+    metric_cpu: StatusIndicator,
+    metric_ram: StatusIndicator,
     profile_label: gtk4::Label,
     studio_toggle: gtk4::ToggleButton,
     preview_toggle: gtk4::ToggleButton,
@@ -108,6 +179,16 @@ pub struct Ui {
     last_preview_tick: Instant,
     last_meter_tick: Instant,
     last_slow_tick: Instant,
+    last_metrics_tick: Instant,
+    last_stream_icon_class: &'static str,
+    last_primary_status_mode: &'static str,
+    last_outputs_active: bool,
+    metrics_active: bool,
+    fps_measured: f64,
+    cpu_percent: Option<f64>,
+    ram_mb: Option<u64>,
+    system_sampler: crate::metrics::SystemSampler,
+    gpu_monitor: crate::metrics::GpuMonitor,
 }
 
 const TRANSITION_NAMES: [&str; 8] = [
@@ -3262,7 +3343,7 @@ fn populate_source_popover(
 }
 
 pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
-    let (application, initial_studio, profile_name, initial_preview_enabled) = {
+    let (application, initial_studio, profile_name, initial_preview_enabled, initial_canvas_fps) = {
         let app = app_rc.borrow();
         let app_obj = app
             .application
@@ -3273,12 +3354,18 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             app.profile.studio_mode,
             app.profile_name.clone(),
             app.global.preview.enabled,
+            app.profile.canvas.fps.max(1) as f64,
         )
     };
     {
         let provider = gtk4::CssProvider::new();
         provider.load_from_string(
-            ".preview-disabled-backdrop { background-color: rgba(128, 128, 128, 0.16); border-radius: 6px; }",
+            ".preview-disabled-backdrop { background-color: rgba(128, 128, 128, 0.16); border-radius: 6px; }\n\
+             .status-icon { color: #9a9996; }\n\
+             .status-icon.idle { color: #9a9996; }\n\
+             .status-icon.recording { color: #e01b24; }\n\
+             .status-icon.streaming { color: #9141ac; }\n\
+             .status-icon.reconnecting { color: #e5a50a; }",
         );
         if let Some(display) = gtk4::gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
@@ -3306,15 +3393,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     pause_button.set_visible(false);
     let stream_button = gtk4::Button::with_label("Stream");
     stream_button.set_tooltip_text(Some("Start or stop streaming"));
-    let rec_status = gtk4::Label::new(None);
-    rec_status.add_css_class("dim-label");
-    let stream_status = gtk4::Label::new(None);
-    stream_status.add_css_class("dim-label");
     header.pack_start(&record_button);
     header.pack_start(&pause_button);
     header.pack_start(&stream_button);
-    header.pack_start(&rec_status);
-    header.pack_start(&stream_status);
 
     let studio_toggle = gtk4::ToggleButton::with_label("Studio Mode");
     studio_toggle.set_active(initial_studio);
@@ -3656,9 +3737,67 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     content_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
     content_box.append(&mixer_panel);
 
+    // Bottom status bar: independent flat widgets with symbolic icons and fixed slots.
+    let status_idle = StatusIndicator::new("network-idle-symbolic", Some("idle"), false);
+    status_idle.set_text("Not streaming");
+    let idle_label_width = status_idle.max_text_width(&["Not streaming"]);
+    let status_recording = StatusIndicator::new("media-record-symbolic", Some("recording"), false);
+    let recording_label_width =
+        status_recording.fix_label_width(&["Recording 00:00:00", "Recording (paused) 00:00:00"]);
+    let primary_status_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    primary_status_slot.set_valign(gtk4::Align::Center);
+    primary_status_slot.set_size_request(14 + 4 + idle_label_width.max(recording_label_width), -1);
+    primary_status_slot.append(&status_idle.root);
+
+    let status_streaming = StatusIndicator::new(
+        "network-transmit-receive-symbolic",
+        Some("streaming"),
+        false,
+    );
+    status_streaming.fix_label_width(&[
+        "Streaming 00:00:00 · 60000 kbps",
+        "Reconnecting 00:00:00 · 60000 kbps",
+    ]);
+    status_streaming.set_visible(false);
+    let left_widgets = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    left_widgets.set_hexpand(true);
+    left_widgets.append(&primary_status_slot);
+    left_widgets.append(&status_streaming.root);
+
+    let metric_fps = StatusIndicator::new("video-display-symbolic", None, true);
+    metric_fps.fix_label_width(&["FPS 240.0/240.0", "FPS —/240.0"]);
+    metric_fps.set_text(&crate::metrics::format_fps(false, 0.0, initial_canvas_fps));
+    let metric_gpu = StatusIndicator::new("applications-graphics-symbolic", None, true);
+    metric_gpu.fix_label_width(&["GPU 100%", "GPU —"]);
+    metric_gpu.set_text("GPU —");
+    metric_gpu.set_visible(false);
+    let metric_cpu = StatusIndicator::new("applications-system-symbolic", None, true);
+    metric_cpu.fix_label_width(&["CPU 100.0%", "CPU —"]);
+    metric_cpu.set_text("CPU —");
+    let metric_ram = StatusIndicator::new("drive-harddisk-symbolic", None, true);
+    metric_ram.fix_label_width(&["RAM 99999 MB", "RAM —"]);
+    metric_ram.set_text("RAM —");
+    let right_widgets = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    right_widgets.append(&metric_fps.root);
+    right_widgets.append(&metric_gpu.root);
+    right_widgets.append(&metric_cpu.root);
+    right_widgets.append(&metric_ram.root);
+
+    let status_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    status_bar.set_margin_top(4);
+    status_bar.set_margin_bottom(4);
+    status_bar.set_margin_start(8);
+    status_bar.set_margin_end(8);
+    status_bar.append(&left_widgets);
+    status_bar.append(&right_widgets);
+    let bottom_bar = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    bottom_bar.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    bottom_bar.append(&status_bar);
+
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&content_box));
+    toolbar.add_bottom_bar(&bottom_bar);
     toast_overlay.set_child(Some(&toolbar));
     window.set_content(Some(&toast_overlay));
 
@@ -3667,8 +3806,14 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         record_button: record_button.clone(),
         pause_button: pause_button.clone(),
         stream_button: stream_button.clone(),
-        rec_status: rec_status.clone(),
-        stream_status: stream_status.clone(),
+        status_idle,
+        status_recording,
+        status_streaming,
+        primary_status_slot,
+        metric_fps,
+        metric_gpu,
+        metric_cpu,
+        metric_ram,
         profile_label: profile_label.clone(),
         studio_toggle: studio_toggle.clone(),
         preview_toggle: preview_toggle.clone(),
@@ -3713,6 +3858,16 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         last_preview_tick: Instant::now() - Duration::from_secs(1),
         last_meter_tick: Instant::now() - Duration::from_secs(1),
         last_slow_tick: Instant::now() - Duration::from_secs(1),
+        last_metrics_tick: Instant::now() - Duration::from_secs(1),
+        last_stream_icon_class: "streaming",
+        last_primary_status_mode: "idle",
+        last_outputs_active: false,
+        metrics_active: false,
+        fps_measured: 0.0,
+        cpu_percent: None,
+        ram_mb: None,
+        system_sampler: crate::metrics::SystemSampler::new(),
+        gpu_monitor: crate::metrics::GpuMonitor::start(),
     };
 
     // ---- Callbacks ----
@@ -4529,12 +4684,10 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         }
     }
 
-    // Header status
+    // Output state and timers (status bar, left side)
     let (
-        rec_active,
         rec_paused,
         rec_elapsed,
-        stream_active,
         stream_reconnecting,
         stream_elapsed,
         stream_bitrate,
@@ -4542,23 +4695,13 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     ) = {
         let app = app_rc.borrow();
         (
-            app.engine.recording.is_some(),
-            app.engine
-                .recording
-                .as_ref()
-                .map(|h| h.is_paused())
-                .unwrap_or(false),
+            app.engine.recording.as_ref().map(|h| h.is_paused()),
             app.engine
                 .recording
                 .as_ref()
                 .map(|h| h.elapsed())
                 .unwrap_or(Duration::ZERO),
-            app.engine.stream.is_some(),
-            app.engine
-                .stream
-                .as_ref()
-                .map(|h| h.is_reconnecting())
-                .unwrap_or(false),
+            app.engine.stream.as_ref().map(|h| h.is_reconnecting()),
             app.engine
                 .stream
                 .as_ref()
@@ -4567,56 +4710,141 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             app.engine
                 .stream
                 .as_ref()
-                .map(|h| h.bitrate_kbps())
+                .map(|h| h.total_bitrate_kbps())
                 .unwrap_or(0),
             app.profile_name.clone(),
         )
     };
+    let rec_active = rec_paused.is_some();
+    let stream_active = stream_reconnecting.is_some();
     if rec_active {
         ui.record_button.set_label("Stop");
         if !ui.record_button.has_css_class("destructive-action") {
             ui.record_button.add_css_class("destructive-action");
         }
         ui.pause_button.set_visible(true);
-        ui.pause_button.set_icon_name(if rec_paused {
-            "media-playback-start-symbolic"
-        } else {
-            "media-playback-pause-symbolic"
-        });
-        ui.rec_status.set_text(&format!(
-            "REC {} {}",
-            if rec_paused { "(paused)" } else { "" },
-            crate::app::fmt_duration(rec_elapsed)
-        ));
+        ui.pause_button
+            .set_icon_name(if rec_paused.unwrap_or(false) {
+                "media-playback-start-symbolic"
+            } else {
+                "media-playback-pause-symbolic"
+            });
     } else {
         ui.record_button.set_label("Record");
         ui.record_button.remove_css_class("destructive-action");
         ui.pause_button.set_visible(false);
-        ui.rec_status.set_text("");
     }
     if stream_active {
         ui.stream_button.set_label("Stop Stream");
         if !ui.stream_button.has_css_class("destructive-action") {
             ui.stream_button.add_css_class("destructive-action");
         }
-        let label = if stream_reconnecting {
-            "RECONNECTING"
-        } else {
-            "LIVE"
-        };
-        ui.stream_status.set_text(&format!(
-            "{label} {} · {stream_bitrate} kbps",
-            crate::app::fmt_duration(stream_elapsed)
-        ));
     } else {
         ui.stream_button.set_label("Stream");
         ui.stream_button.remove_css_class("destructive-action");
-        ui.stream_status.set_text("");
+    }
+    let primary_mode = if rec_active {
+        "recording"
+    } else if !stream_active {
+        "idle"
+    } else {
+        "none"
+    };
+    if ui.last_primary_status_mode != primary_mode {
+        if let Some(child) = ui.primary_status_slot.first_child() {
+            ui.primary_status_slot.remove(&child);
+        }
+        match primary_mode {
+            "recording" => ui.primary_status_slot.append(&ui.status_recording.root),
+            "idle" => ui.primary_status_slot.append(&ui.status_idle.root),
+            _ => {}
+        }
+        ui.last_primary_status_mode = primary_mode;
+    }
+    if let Some(paused) = rec_paused {
+        ui.status_recording.set_icon(if paused {
+            "media-playback-pause-symbolic"
+        } else {
+            "media-record-symbolic"
+        });
+        ui.status_recording
+            .set_text(&crate::metrics::recording_status_text(paused, rec_elapsed));
+    }
+    ui.status_streaming.set_visible(stream_active);
+    if let Some(reconnecting) = stream_reconnecting {
+        ui.status_streaming.set_icon(if reconnecting {
+            "network-offline-symbolic"
+        } else {
+            "network-transmit-receive-symbolic"
+        });
+        let icon_class = if reconnecting {
+            "reconnecting"
+        } else {
+            "streaming"
+        };
+        if ui.last_stream_icon_class != icon_class {
+            ui.status_streaming
+                .icon
+                .remove_css_class(ui.last_stream_icon_class);
+            ui.status_streaming.icon.add_css_class(icon_class);
+            ui.last_stream_icon_class = icon_class;
+        }
+        ui.status_streaming
+            .set_text(&crate::metrics::streaming_status_text(
+                reconnecting,
+                stream_elapsed,
+                stream_bitrate,
+            ));
     }
     let profile_text = format!("Profile: {profile_name}");
     if ui.profile_label.text() != profile_text {
         ui.profile_label.set_text(&profile_text);
     }
+
+    // Render/process metrics (status bar, right side): sampled at 1 Hz only while visible.
+    let visible_now = app_rc.borrow().window_visible;
+    if visible_now != ui.metrics_active {
+        ui.metrics_active = visible_now;
+        ui.gpu_monitor.set_active(visible_now);
+        ui.system_sampler.reset();
+        if visible_now {
+            ui.last_metrics_tick = now - Duration::from_secs(1);
+        }
+    }
+    let outputs_active = rec_active || stream_active;
+    if visible_now && now.duration_since(ui.last_metrics_tick) >= Duration::from_secs(1) {
+        ui.last_metrics_tick = now;
+        let snapshot = ui.system_sampler.sample(now);
+        ui.cpu_percent = snapshot.cpu_percent;
+        ui.ram_mb = snapshot.ram_mb;
+        if outputs_active {
+            ui.fps_measured = app_rc.borrow().engine.measured_output_fps(now);
+        }
+    }
+    if outputs_active != ui.last_outputs_active {
+        ui.last_outputs_active = outputs_active;
+        ui.fps_measured = if outputs_active {
+            app_rc.borrow().engine.measured_output_fps(now)
+        } else {
+            0.0
+        };
+    }
+    ui.metric_fps.set_text(&crate::metrics::format_fps(
+        outputs_active,
+        ui.fps_measured,
+        profile_snapshot.canvas.fps.max(1) as f64,
+    ));
+    match crate::metrics::format_gpu(ui.gpu_monitor.reading()) {
+        Some(text) => {
+            ui.metric_gpu.set_visible(true);
+            ui.metric_gpu.set_text(&text);
+        }
+        None => ui.metric_gpu.set_visible(false),
+    }
+    ui.metric_cpu
+        .set_text(&crate::metrics::format_cpu(ui.cpu_percent));
+    ui.metric_ram
+        .set_text(&crate::metrics::format_ram(ui.ram_mb));
 
     // Transition controls sync
     let selected_idx = TRANSITION_IDS
@@ -4657,7 +4885,6 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         }
     }
 
-    let visible_now = app_rc.borrow().window_visible;
     // Preview textures (~30 fps), only while the window is visible and Canvas preview is enabled.
     if visible_now
         && preview_enabled

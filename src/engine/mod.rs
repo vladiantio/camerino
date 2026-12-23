@@ -281,6 +281,7 @@ pub struct StreamHandle {
     stall_timeout: Duration,
     ladder: Vec<u32>,
     rung: usize,
+    audio_bitrate_kbps: u32,
     pressure_since: Option<Instant>,
     stable_since: Option<Instant>,
     adjust_retry_at: Option<Instant>,
@@ -297,6 +298,10 @@ impl StreamHandle {
 
     pub fn bitrate_kbps(&self) -> u32 {
         self.ladder.get(self.rung).copied().unwrap_or(0)
+    }
+
+    pub fn total_bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps().saturating_add(self.audio_bitrate_kbps)
     }
 
     fn update_adaptive(
@@ -380,6 +385,7 @@ pub struct Engine {
     pub last_tick: Instant,
     preview_dirty: bool,
     browser_seen: HashMap<String, u64>,
+    output_fps: crate::metrics::OutputFps,
     gl: Rc<GlEngine>,
 }
 
@@ -609,6 +615,7 @@ impl Engine {
             last_tick: Instant::now(),
             preview_dirty: true,
             browser_seen: HashMap::new(),
+            output_fps: crate::metrics::OutputFps::default(),
             gl,
         };
         engine.audio.refresh_defaults();
@@ -1479,6 +1486,12 @@ impl Engine {
         self.recording.is_some() || self.stream.is_some()
     }
 
+    /// Frames per second actually rendered and handed to active outputs over
+    /// the last second (not the configured Canvas FPS).
+    pub fn measured_output_fps(&self, now: Instant) -> f64 {
+        self.output_fps.measured(now)
+    }
+
     fn recording_track_senders(
         track_channels: &[(String, String)],
         audio_txs: &[Sender<Vec<f32>>],
@@ -1813,6 +1826,7 @@ impl Engine {
             stall_timeout: output::stream_stall_timeout(&self.profile),
             ladder,
             rung: 0,
+            audio_bitrate_kbps: self.profile.stream.audio_bitrate_kbps,
             pressure_since: None,
             stable_since: None,
             adjust_retry_at: None,
@@ -1983,6 +1997,7 @@ impl Engine {
             if let Some(handle) = self.stream.as_mut() {
                 handle.sink = Some(sink);
                 handle.sink_id = Some(sink_id);
+                handle.audio_bitrate_kbps = self.profile.stream.audio_bitrate_kbps;
             }
         }
         Ok(())
@@ -2075,6 +2090,7 @@ impl Engine {
         if let Some(handle) = self.stream.as_mut() {
             handle.sink = Some(sink);
             handle.sink_id = Some(sink_id);
+            handle.audio_bitrate_kbps = self.profile.stream.audio_bitrate_kbps;
             if let StreamPhase::Reconnecting {
                 next_attempt_at, ..
             } = &mut handle.phase
@@ -2395,6 +2411,7 @@ impl Engine {
             let ph = self.program_target.height;
             let mut buf = vec![0u8; (pw * ph * 4) as usize];
             if self.gl.read_target(&self.program_target, &mut buf) {
+                self.output_fps.record(now);
                 let frame = Arc::new(buf);
                 if need_own_rec {
                     if let Some(RecordingHandle {
@@ -3196,11 +3213,13 @@ mod tests {
             stall_timeout: Duration::from_secs(10),
             ladder: vec![6000, 4200, 3000],
             rung: 0,
+            audio_bitrate_kbps: 160,
             pressure_since: None,
             stable_since: None,
             adjust_retry_at: None,
         };
         assert!(!handle.is_reconnecting());
+        assert_eq!(handle.total_bitrate_kbps(), 6160);
         handle.phase = StreamPhase::Reconnecting {
             attempt: 1,
             next_attempt_at: None,
@@ -3218,6 +3237,7 @@ mod tests {
             stall_timeout: Duration::from_secs(10),
             ladder: vec![6000, 4200, 3000],
             rung: 0,
+            audio_bitrate_kbps: 160,
             pressure_since: None,
             stable_since: None,
             adjust_retry_at: None,
