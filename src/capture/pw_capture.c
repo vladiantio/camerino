@@ -43,6 +43,7 @@ struct camerino_video_node {
     uint32_t id;
     char name[160];
     char description[200];
+    char path[256];
 };
 
 static pthread_once_t g_pw_once = PTHREAD_ONCE_INIT;
@@ -210,6 +211,7 @@ static const struct spa_pod *push_raw_format(struct spa_pod_builder *b, uint32_t
 struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, int target_id, const char *target_object,
                                                   const uint64_t *modifiers, int n_modifiers,
                                                   int width_hint, int height_hint,
+                                                  int fixed_width, int fixed_height, int fixed_fps,
                                                   CamerinoCaptureCb cb, CamerinoCaptureDmaCb dma_cb,
                                                   void *user, char *errbuf, int errbuf_len)
 {
@@ -220,6 +222,12 @@ struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, int target_id, 
         width_hint = 1920;
     if (height_hint <= 0)
         height_hint = 1080;
+    int pin_size = fixed_width > 0 && fixed_height > 0;
+    int pin_fps = fixed_fps > 0;
+    if (pin_size) {
+        width_hint = fixed_width;
+        height_hint = fixed_height;
+    }
 
     struct CamerinoCapture *c = calloc(1, sizeof(*c));
     if (!c)
@@ -286,12 +294,13 @@ struct CamerinoCapture *camerino_pw_capture_start(int remote_fd, int target_id, 
     const struct spa_pod *params[10];
     int n_params = 0;
 
+    int fps = pin_fps ? fixed_fps : 30;
     struct spa_rectangle def_size = SPA_RECTANGLE((uint32_t)width_hint, (uint32_t)height_hint);
-    struct spa_rectangle min_size = SPA_RECTANGLE(1, 1);
-    struct spa_rectangle max_size = SPA_RECTANGLE(8192, 8192);
-    struct spa_fraction def_fps = SPA_FRACTION(30, 1);
-    struct spa_fraction min_fps = SPA_FRACTION(0, 1);
-    struct spa_fraction max_fps = SPA_FRACTION(240, 1);
+    struct spa_rectangle min_size = pin_size ? def_size : SPA_RECTANGLE(1, 1);
+    struct spa_rectangle max_size = pin_size ? def_size : SPA_RECTANGLE(8192, 8192);
+    struct spa_fraction def_fps = SPA_FRACTION(fps, 1);
+    struct spa_fraction min_fps = pin_fps ? def_fps : SPA_FRACTION(0, 1);
+    struct spa_fraction max_fps = pin_fps ? def_fps : SPA_FRACTION(240, 1);
 
     if (modifiers && n_modifiers > 0) {
         params[n_params++] = push_raw_format(&b, SPA_VIDEO_FORMAT_BGRA,
@@ -430,6 +439,12 @@ static void on_global(void *data, uint32_t id, uint32_t permissions, const char 
         desc = name;
     snprintf(n->name, sizeof(n->name), "%s", name ? name : "");
     snprintf(n->description, sizeof(n->description), "%s", desc ? desc : "");
+    const char *opath = spa_dict_lookup(props, PW_KEY_OBJECT_PATH);
+    if (!opath)
+        opath = "";
+    if (strncmp(opath, "v4l2:", 5) == 0)
+        opath += 5;
+    snprintf(n->path, sizeof(n->path), "%s", opath);
     s->count++;
 }
 

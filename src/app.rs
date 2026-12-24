@@ -642,10 +642,17 @@ impl App {
         (sources, sinks)
     }
 
-    pub fn list_cameras(&self) -> Vec<(u32, String, String)> {
+    pub fn list_cameras(&self) -> Vec<(u32, String, String, String)> {
         crate::capture::pw::list_video_sources()
             .into_iter()
-            .map(|n| (n.id, n.name_string(), n.description_string()))
+            .map(|n| {
+                (
+                    n.id,
+                    n.name_string(),
+                    n.description_string(),
+                    n.path_string(),
+                )
+            })
             .collect()
     }
 

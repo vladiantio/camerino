@@ -1,6 +1,6 @@
 use crate::secrets::{self, SecretStore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -218,6 +218,13 @@ impl SceneConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CameraFormat {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SourceKind {
@@ -276,6 +283,10 @@ pub enum SourceKind {
         node_id: u32,
         #[serde(default)]
         node_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<CameraFormat>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        controls: BTreeMap<String, i64>,
     },
 }
 
@@ -2039,6 +2050,54 @@ mod tests {
         let disabled_text = text.replace("use_stream_encoder = true", "use_stream_encoder = false");
         let disabled: Profile = toml::from_str(&disabled_text).unwrap();
         assert!(!disabled.recording.use_stream_encoder);
+    }
+
+    #[test]
+    fn camera_source_settings_roundtrip() {
+        let mut controls = BTreeMap::new();
+        controls.insert("brightness".to_string(), 12);
+        controls.insert("white_balance_temperature".to_string(), 4600);
+        let src = SourceConfig::new(
+            "cam1",
+            "Camera",
+            SourceKind::Camera {
+                node_id: 91,
+                node_name: "v4l2_input.test".to_string(),
+                format: Some(CameraFormat {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                }),
+                controls,
+            },
+        );
+        let text = toml::to_string_pretty(&src).unwrap();
+        let parsed: SourceConfig = toml::from_str(&text).unwrap();
+        assert_eq!(src, parsed);
+
+        let auto = SourceConfig::new(
+            "cam2",
+            "Camera",
+            SourceKind::Camera {
+                node_id: 0,
+                node_name: String::new(),
+                format: None,
+                controls: BTreeMap::new(),
+            },
+        );
+        let text = toml::to_string_pretty(&auto).unwrap();
+        assert!(!text.contains("format"));
+        assert!(!text.contains("controls"));
+        let parsed: SourceConfig = toml::from_str(&text).unwrap();
+        assert_eq!(auto, parsed);
+
+        let legacy: SourceConfig =
+            toml::from_str("id = \"cam\"\nname = \"Camera\"\ntype = \"camera\"\n").unwrap();
+        assert!(matches!(
+            legacy.kind,
+            SourceKind::Camera { node_id: 0, ref node_name, format: None, ref controls }
+                if node_name.is_empty() && controls.is_empty()
+        ));
     }
 
     #[test]

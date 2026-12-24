@@ -2,11 +2,12 @@ use crate::app::{
     default_duplicate_scene_name, default_new_scene_name, outputs_active, validate_scene_name, App,
 };
 use crate::bounds;
+use crate::capture::v4l2 as camera_v4l2;
 use crate::config::{
-    self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, ColorRange, ColorSpace,
-    EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput, EncoderPreset,
-    EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign, ScaleFilter,
-    SourceKind, SourcePlacement, VerticalAlign, WindowClose,
+    self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, CameraFormat, ColorRange,
+    ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput,
+    EncoderPreset, EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign,
+    ScaleFilter, SourceKind, SourcePlacement, VerticalAlign, WindowClose,
 };
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use crate::engine::{ExportedPreview, PreviewExportError};
@@ -15,7 +16,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2243,7 +2244,12 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             ui.inspector_box.append(&status);
             ui.inspector_box.append(&btn);
         }
-        SourceKind::Camera { node_id, .. } => {
+        SourceKind::Camera {
+            node_id,
+            node_name,
+            format,
+            controls,
+        } => {
             let status = gtk4::Label::new(Some("No camera selected"));
             status.set_xalign(0.0);
             status.set_wrap(true);
@@ -2256,12 +2262,18 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 lbl.set_xalign(0.0);
                 ui.inspector_box.append(&lbl);
             } else {
-                let names: Vec<String> = cameras.iter().map(|(_, _, d)| d.clone()).collect();
+                let names: Vec<String> = cameras.iter().map(|(_, _, d, _)| d.clone()).collect();
                 let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
                 let dropdown = gtk4::DropDown::from_strings(&refs);
                 let current_idx = cameras
                     .iter()
-                    .position(|(cid, _, _)| cid == node_id)
+                    .position(|(cid, cname, _, _)| {
+                        if !node_name.is_empty() {
+                            cname == node_name
+                        } else {
+                            cid == node_id
+                        }
+                    })
                     .unwrap_or(0);
                 dropdown.set_selected(current_idx as u32);
                 {
@@ -2270,7 +2282,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                     let cameras = cameras.clone();
                     dropdown.connect_selected_notify(move |dd| {
                         let idx = dd.selected() as usize;
-                        let Some((node_id, node_name, _)) = cameras.get(idx).cloned() else {
+                        let Some((node_id, node_name, _, _)) = cameras.get(idx).cloned() else {
                             return;
                         };
                         let mut app = app_rc.borrow_mut();
@@ -2278,16 +2290,102 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                             if let SourceKind::Camera {
                                 node_id: nid,
                                 node_name: nname,
+                                format,
+                                controls,
                             } = &mut src.kind
                             {
-                                *nid = node_id;
-                                *nname = node_name.clone();
+                                if *nid != node_id || *nname != node_name {
+                                    *nid = node_id;
+                                    *nname = node_name.clone();
+                                    *format = None;
+                                    controls.clear();
+                                }
                             }
                         }
                         app.commit_profile("Change Camera");
                     });
                 }
                 ui.inspector_box.append(&dropdown);
+
+                let shared = {
+                    let app = app_rc.borrow();
+                    app.profile
+                        .sources
+                        .iter()
+                        .filter(|s| {
+                            s.id != id
+                                && matches!(
+                                    &s.kind,
+                                    SourceKind::Camera {
+                                        node_id: oid,
+                                        node_name: oname,
+                                        ..
+                                    } if same_camera(*node_id, node_name, *oid, oname)
+                                )
+                        })
+                        .count()
+                };
+                if shared > 0 {
+                    let warn = gtk4::Label::new(Some(&format!(
+                        "Shared with {} other source{}; last applied settings win.",
+                        shared,
+                        if shared == 1 { "" } else { "s" }
+                    )));
+                    warn.set_xalign(0.0);
+                    warn.set_wrap(true);
+                    warn.add_css_class("dim-label");
+                    ui.inspector_box.append(&warn);
+                }
+
+                let format_summary = match format {
+                    Some(f) => format!("{}×{} @ {} fps", f.width, f.height, f.fps),
+                    None => "Auto".to_string(),
+                };
+                let custom = controls.len();
+                let summary_text = if custom == 0 {
+                    format!("Format: {format_summary} · No custom controls")
+                } else {
+                    format!(
+                        "Format: {format_summary} · {custom} custom control{}",
+                        if custom == 1 { "" } else { "s" }
+                    )
+                };
+                let summary = gtk4::Label::new(Some(&summary_text));
+                summary.set_xalign(0.0);
+                summary.set_wrap(true);
+                summary.add_css_class("dim-label");
+                ui.inspector_box.append(&summary);
+
+                let current_camera = cameras
+                    .iter()
+                    .find(|(cid, cname, _, _)| {
+                        if !node_name.is_empty() {
+                            cname == node_name
+                        } else {
+                            cid == node_id
+                        }
+                    })
+                    .cloned();
+                let device_path = current_camera
+                    .as_ref()
+                    .map(|(_, _, _, path)| path.clone())
+                    .unwrap_or_default();
+                let settings_btn = gtk4::Button::with_label("Camera Settings…");
+                settings_btn.set_sensitive(!device_path.is_empty());
+                if !device_path.is_empty() {
+                    let app_rc = app_rc.clone();
+                    let id = id.clone();
+                    settings_btn.connect_clicked(move |_| {
+                        open_camera_settings_dialog(&app_rc, &id, &device_path);
+                    });
+                }
+                ui.inspector_box.append(&settings_btn);
+                if current_camera.is_none() {
+                    let missing = gtk4::Label::new(Some("Camera device not found"));
+                    missing.set_xalign(0.0);
+                    missing.add_css_class("dim-label");
+                    ui.inspector_box.append(&missing);
+                }
             }
         }
     }
@@ -2304,6 +2402,690 @@ fn notify_error(app_rc: &Rc<RefCell<App>>, msg: &str) {
     } else {
         crate::notify::notify("Camerino error", msg);
     }
+}
+
+fn same_camera(a_id: u32, a_name: &str, b_id: u32, b_name: &str) -> bool {
+    if !a_name.is_empty() && !b_name.is_empty() {
+        return a_name == b_name;
+    }
+    a_id != 0 && a_id == b_id
+}
+
+fn camera_control_group(name: &str) -> &'static str {
+    match name {
+        "brightness"
+        | "contrast"
+        | "saturation"
+        | "hue"
+        | "gamma"
+        | "gain"
+        | "sharpness"
+        | "backlight_compensation" => "Image",
+        "auto_exposure" | "exposure_time_absolute" | "exposure_dynamic_framerate" => "Exposure",
+        "white_balance_automatic" | "white_balance_temperature" | "power_line_frequency" => {
+            "White Balance"
+        }
+        "focus_absolute" | "focus_automatic_continuous" | "zoom_absolute" | "zoom_continuous" => {
+            "Camera"
+        }
+        _ => "Other",
+    }
+}
+
+struct CameraIntegerWidgets {
+    scale: gtk4::Scale,
+    spin: gtk4::SpinButton,
+    unit: gtk4::Label,
+}
+
+impl CameraIntegerWidgets {
+    fn set_sensitive(&self, sensitive: bool) {
+        self.scale.set_sensitive(sensitive);
+        self.spin.set_sensitive(sensitive);
+        self.unit.set_sensitive(sensitive);
+    }
+}
+
+fn commit_camera_spin_edits(spins: &Rc<RefCell<Vec<gtk4::SpinButton>>>) {
+    let spins = spins.borrow().clone();
+    for spin in spins {
+        spin.update();
+    }
+}
+
+fn camera_integer_tooltip(control: &camera_v4l2::CameraControl, raw: i64) -> String {
+    format!(
+        "Raw V4L2 value: {raw} (range {}..{}, step {})",
+        control.min, control.max, control.step
+    )
+}
+
+fn update_camera_control_sensitivity(
+    app_rc: &Rc<RefCell<App>>,
+    source_id: &str,
+    defaults: &Rc<HashMap<String, i64>>,
+    widgets: &Rc<RefCell<HashMap<String, CameraIntegerWidgets>>>,
+) {
+    let controls = {
+        let app = app_rc.borrow();
+        match app.profile.source(source_id).map(|s| &s.kind) {
+            Some(SourceKind::Camera { controls, .. }) => controls.clone(),
+            _ => return,
+        }
+    };
+    let effective = |name: &str| -> i64 {
+        controls
+            .get(name)
+            .copied()
+            .or_else(|| defaults.get(name).copied())
+            .unwrap_or(0)
+    };
+    let widgets = widgets.borrow();
+    if let Some(w) = widgets.get("white_balance_temperature") {
+        w.set_sensitive(effective("white_balance_automatic") == 0);
+    }
+    if let Some(w) = widgets.get("exposure_time_absolute") {
+        w.set_sensitive(effective("auto_exposure") == 1);
+    }
+    if let Some(w) = widgets.get("focus_absolute") {
+        w.set_sensitive(effective("focus_automatic_continuous") == 0);
+    }
+}
+
+fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, device_path: &str) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let capabilities = match camera_v4l2::query(device_path) {
+        Ok(caps) => caps,
+        Err(e) => {
+            notify_error(app_rc, &format!("Could not query camera: {e}"));
+            return;
+        }
+    };
+    let (mut stored_format, node_id, node_name) = {
+        let app = app_rc.borrow();
+        match app.profile.source(source_id).map(|s| &s.kind) {
+            Some(SourceKind::Camera {
+                node_id,
+                node_name,
+                format,
+                ..
+            }) => (*format, *node_id, node_name.clone()),
+            _ => return,
+        }
+    };
+
+    let mut notice: Option<String> = None;
+    if let Some(f) = stored_format {
+        if !capabilities.supports_format(f.width, f.height, f.fps) {
+            notice = Some(format!(
+                "Saved format {}×{} @ {} fps is not supported by this camera; using Auto.",
+                f.width, f.height, f.fps
+            ));
+            stored_format = None;
+            {
+                let mut app = app_rc.borrow_mut();
+                if let Some(src) = app.profile.source_mut(source_id) {
+                    if let SourceKind::Camera { format, .. } = &mut src.kind {
+                        *format = None;
+                    }
+                }
+                app.commit_profile_raw();
+            }
+        }
+    }
+
+    let defaults: Rc<HashMap<String, i64>> = Rc::new(
+        capabilities
+            .controls
+            .iter()
+            .map(|c| (c.name.clone(), c.current_value))
+            .collect(),
+    );
+    let widgets: Rc<RefCell<HashMap<String, CameraIntegerWidgets>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    let camera_spins: Rc<RefCell<Vec<gtk4::SpinButton>>> = Rc::new(RefCell::new(Vec::new()));
+    let reset_in_progress = Rc::new(Cell::new(false));
+
+    let shared = {
+        let app = app_rc.borrow();
+        app.profile
+            .sources
+            .iter()
+            .filter(|s| {
+                s.id != source_id
+                    && matches!(
+                        &s.kind,
+                        SourceKind::Camera {
+                            node_id: oid,
+                            node_name: oname,
+                            ..
+                        } if same_camera(node_id, &node_name, *oid, oname)
+                    )
+            })
+            .count()
+    };
+
+    let window = gtk4::Window::builder()
+        .title("Camera Settings")
+        .transient_for(&parent)
+        .modal(true)
+        .default_width(560)
+        .default_height(680)
+        .build();
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+
+    if let Some(msg) = &notice {
+        let lbl = gtk4::Label::new(Some(msg));
+        lbl.set_xalign(0.0);
+        lbl.set_wrap(true);
+        lbl.add_css_class("dim-label");
+        root.append(&lbl);
+    }
+    if shared > 0 {
+        let lbl = gtk4::Label::new(Some(&format!(
+            "Shared with {} other source{}; last applied settings win.",
+            shared,
+            if shared == 1 { "" } else { "s" }
+        )));
+        lbl.set_xalign(0.0);
+        lbl.set_wrap(true);
+        lbl.add_css_class("dim-label");
+        root.append(&lbl);
+    }
+
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_vexpand(true);
+    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    scroller.set_child(Some(&content));
+
+    // Format section: resolution and frame rate.
+    let format_heading = gtk4::Label::new(Some("Format"));
+    format_heading.set_xalign(0.0);
+    format_heading.add_css_class("heading");
+    content.append(&format_heading);
+
+    let format_options = capabilities.formats.clone();
+    let mut res_names = vec!["Auto".to_string()];
+    for f in &format_options {
+        res_names.push(format!("{}×{}", f.width, f.height));
+    }
+    let res_refs: Vec<&str> = res_names.iter().map(String::as_str).collect();
+    let res_dd = gtk4::DropDown::from_strings(&res_refs);
+    let res_idx = stored_format
+        .and_then(|f| {
+            format_options
+                .iter()
+                .position(|o| o.width == f.width && o.height == f.height)
+        })
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    res_dd.set_selected(res_idx as u32);
+
+    let init_fps_labels: Vec<String> = if res_idx > 0 {
+        format_options[res_idx - 1]
+            .fps
+            .iter()
+            .map(|f| format!("{f} fps"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let init_fps_refs: Vec<&str> = if init_fps_labels.is_empty() {
+        vec!["Auto"]
+    } else {
+        init_fps_labels.iter().map(String::as_str).collect()
+    };
+    let fps_dd = gtk4::DropDown::from_strings(&init_fps_refs);
+    let fps_sensitive = res_idx > 0 && !format_options[res_idx - 1].fps.is_empty();
+    fps_dd.set_sensitive(fps_sensitive);
+    if res_idx > 0 {
+        if let Some(f) = stored_format {
+            let sel = format_options[res_idx - 1]
+                .fps
+                .iter()
+                .position(|&fps| fps == f.fps)
+                .unwrap_or(0);
+            fps_dd.set_selected(sel as u32);
+        }
+    }
+    let updating = Rc::new(Cell::new(false));
+    {
+        let app_rc = app_rc.clone();
+        let source_id = source_id.to_string();
+        let format_options = format_options.clone();
+        let fps_dd = fps_dd.clone();
+        let updating = updating.clone();
+        res_dd.connect_selected_notify(move |dd| {
+            if updating.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            let selected = if idx == 0 || idx > format_options.len() {
+                None
+            } else {
+                Some(format_options[idx - 1].clone())
+            };
+            let (fps_labels, chosen_fps, sensitive) = match &selected {
+                Some(opt) if !opt.fps.is_empty() => (
+                    opt.fps
+                        .iter()
+                        .map(|f| format!("{f} fps"))
+                        .collect::<Vec<_>>(),
+                    Some(opt.fps[0]),
+                    true,
+                ),
+                Some(_) => (vec!["Auto".to_string()], None, false),
+                None => (vec!["Auto".to_string()], None, false),
+            };
+            let refs: Vec<&str> = fps_labels.iter().map(String::as_str).collect();
+            updating.set(true);
+            fps_dd.set_model(Some(&gtk4::StringList::new(&refs)));
+            fps_dd.set_selected(0);
+            fps_dd.set_sensitive(sensitive);
+            updating.set(false);
+            let new_format = match (&selected, chosen_fps) {
+                (Some(opt), Some(fps)) => Some(CameraFormat {
+                    width: opt.width,
+                    height: opt.height,
+                    fps,
+                }),
+                _ => None,
+            };
+            let mut app = app_rc.borrow_mut();
+            if let Some(src) = app.profile.source_mut(&source_id) {
+                if let SourceKind::Camera { format, .. } = &mut src.kind {
+                    *format = new_format;
+                }
+            }
+            app.apply_live("Change Camera Format", None);
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let source_id = source_id.to_string();
+        let format_options = format_options.clone();
+        let res_dd = res_dd.clone();
+        let updating = updating.clone();
+        fps_dd.connect_selected_notify(move |dd| {
+            if updating.get() {
+                return;
+            }
+            let res_idx = res_dd.selected() as usize;
+            if res_idx == 0 || res_idx > format_options.len() {
+                return;
+            }
+            let opt = &format_options[res_idx - 1];
+            let fps_idx = dd.selected() as usize;
+            let Some(&fps) = opt.fps.get(fps_idx) else {
+                return;
+            };
+            let mut app = app_rc.borrow_mut();
+            if let Some(src) = app.profile.source_mut(&source_id) {
+                if let SourceKind::Camera { format, .. } = &mut src.kind {
+                    *format = Some(CameraFormat {
+                        width: opt.width,
+                        height: opt.height,
+                        fps,
+                    });
+                }
+            }
+            app.apply_live("Change Camera Format", None);
+        });
+    }
+    let format_grid = helper_grid();
+    attach_row(&format_grid, 0, "Resolution", &res_dd);
+    attach_row(&format_grid, 1, "Frame rate", &fps_dd);
+    content.append(&format_grid);
+
+    let stored_controls: BTreeMap<String, i64> = {
+        let app = app_rc.borrow();
+        match app.profile.source(source_id).map(|s| &s.kind) {
+            Some(SourceKind::Camera { controls, .. }) => controls.clone(),
+            _ => BTreeMap::new(),
+        }
+    };
+
+    const GROUPS: [&str; 5] = ["Image", "Exposure", "White Balance", "Camera", "Other"];
+    for group in GROUPS {
+        let group_controls: Vec<&camera_v4l2::CameraControl> = capabilities
+            .controls
+            .iter()
+            .filter(|c| camera_control_group(&c.name) == group)
+            .collect();
+        if group_controls.is_empty() {
+            continue;
+        }
+        let heading = gtk4::Label::new(Some(group));
+        heading.set_xalign(0.0);
+        heading.add_css_class("heading");
+        content.append(&heading);
+
+        for control in group_controls {
+            let kind = control.kind.clone();
+            if matches!(&kind, camera_v4l2::ControlKind::Menu(choices) if choices.is_empty()) {
+                continue;
+            }
+            let name = control.name.clone();
+            let effective = stored_controls
+                .get(&name)
+                .copied()
+                .unwrap_or(control.current_value);
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            let label = gtk4::Label::new(Some(&camera_v4l2::control_label(&name)));
+            label.set_xalign(0.0);
+            label.set_width_chars(24);
+            row.append(&label);
+
+            match kind {
+                camera_v4l2::ControlKind::Boolean => {
+                    let sw = gtk4::Switch::new();
+                    sw.set_active(effective != 0);
+                    sw.set_halign(gtk4::Align::End);
+                    sw.set_hexpand(true);
+                    {
+                        let app_rc = app_rc.clone();
+                        let source_id = source_id.to_string();
+                        let name = name.clone();
+                        let defaults = defaults.clone();
+                        let widgets = widgets.clone();
+                        sw.connect_state_set(move |_, active| {
+                            {
+                                let mut app = app_rc.borrow_mut();
+                                if let Some(src) = app.profile.source_mut(&source_id) {
+                                    if let SourceKind::Camera { controls, .. } = &mut src.kind {
+                                        controls.insert(name.clone(), if active { 1 } else { 0 });
+                                    }
+                                }
+                                let key = format!("camera-setting:{source_id}:{name}");
+                                app.apply_live("Change Camera Setting", Some(&key));
+                            }
+                            update_camera_control_sensitivity(
+                                &app_rc, &source_id, &defaults, &widgets,
+                            );
+                            glib::Propagation::Proceed
+                        });
+                    }
+                    row.append(&sw);
+                }
+                camera_v4l2::ControlKind::Integer => {
+                    let step = control.step.max(1);
+                    let scale = gtk4::Scale::with_range(
+                        gtk4::Orientation::Horizontal,
+                        control.min as f64,
+                        control.max as f64,
+                        step as f64,
+                    );
+                    scale.set_draw_value(false);
+                    scale.set_hexpand(true);
+                    scale.set_value(effective as f64);
+                    let spec = control.display_spec();
+                    let spin = gtk4::SpinButton::with_range(spec.min, spec.max, spec.step);
+                    spin.set_digits(spec.digits);
+                    spin.set_update_policy(gtk4::SpinButtonUpdatePolicy::Always);
+                    spin.set_width_chars(8);
+                    spin.set_halign(gtk4::Align::End);
+                    spin.set_value(control.raw_to_display(effective));
+                    let tooltip = camera_integer_tooltip(control, effective);
+                    scale.set_tooltip_text(Some(&tooltip));
+                    spin.set_tooltip_text(Some(&tooltip));
+                    let unit_lbl = gtk4::Label::new(Some(spec.unit));
+                    unit_lbl.set_xalign(0.0);
+                    unit_lbl.set_width_chars(2);
+                    widgets.borrow_mut().insert(
+                        name.clone(),
+                        CameraIntegerWidgets {
+                            scale: scale.clone(),
+                            spin: spin.clone(),
+                            unit: unit_lbl.clone(),
+                        },
+                    );
+                    camera_spins.borrow_mut().push(spin.clone());
+                    break_coalesce_on_focus_leave(&scale, app_rc);
+                    break_coalesce_on_focus_leave(&spin, app_rc);
+                    let updating_ui = Rc::new(Cell::new(false));
+                    spin.connect_input(|s| {
+                        let text = s.text();
+                        let normalized = text.trim().replace(',', ".");
+                        let parsed = normalized.parse::<f64>().ok().filter(|v| v.is_finite());
+                        Some(Ok(parsed.unwrap_or_else(|| s.value())))
+                    });
+                    {
+                        let app_rc = app_rc.clone();
+                        let source_id = source_id.to_string();
+                        let name = name.clone();
+                        let control = (*control).clone();
+                        let spin_sync = spin.clone();
+                        let updating_ui = updating_ui.clone();
+                        scale.connect_value_changed(move |s| {
+                            if updating_ui.get() {
+                                return;
+                            }
+                            let min = control.min as f64;
+                            let step = control.step.max(1) as f64;
+                            let raw = min + ((s.value() - min) / step).round() * step;
+                            let value = raw.round() as i64;
+                            let changed = {
+                                let mut app = app_rc.borrow_mut();
+                                let changed = if let Some(src) = app.profile.source_mut(&source_id)
+                                {
+                                    if let SourceKind::Camera { controls, .. } = &mut src.kind {
+                                        let prev = controls.insert(name.clone(), value);
+                                        prev != Some(value)
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if changed {
+                                    let key = format!("camera-setting:{source_id}:{name}:slider");
+                                    app.apply_live("Change Camera Setting", Some(&key));
+                                }
+                                changed
+                            };
+                            let _ = changed;
+                            let tooltip = camera_integer_tooltip(&control, value);
+                            s.set_tooltip_text(Some(&tooltip));
+                            updating_ui.set(true);
+                            spin_sync.set_value(control.raw_to_display(value));
+                            updating_ui.set(false);
+                            spin_sync.set_tooltip_text(Some(&tooltip));
+                        });
+                    }
+                    {
+                        let app_rc = app_rc.clone();
+                        let source_id = source_id.to_string();
+                        let name = name.clone();
+                        let control = (*control).clone();
+                        let scale_sync = scale.clone();
+                        let updating_ui = updating_ui.clone();
+                        spin.connect_value_changed(move |s| {
+                            if updating_ui.get() {
+                                return;
+                            }
+                            let raw = control.display_to_raw(s.value());
+                            let changed = {
+                                let mut app = app_rc.borrow_mut();
+                                let changed = if let Some(src) = app.profile.source_mut(&source_id)
+                                {
+                                    if let SourceKind::Camera { controls, .. } = &mut src.kind {
+                                        let prev = controls.insert(name.clone(), raw);
+                                        prev != Some(raw)
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if changed {
+                                    let key = format!("camera-setting:{source_id}:{name}:spin");
+                                    app.apply_live("Change Camera Setting", Some(&key));
+                                }
+                                changed
+                            };
+                            let _ = changed;
+                            let tooltip = camera_integer_tooltip(&control, raw);
+                            updating_ui.set(true);
+                            scale_sync.set_value(raw as f64);
+                            s.set_value(control.raw_to_display(raw));
+                            updating_ui.set(false);
+                            scale_sync.set_tooltip_text(Some(&tooltip));
+                            s.set_tooltip_text(Some(&tooltip));
+                        });
+                    }
+                    row.append(&scale);
+                    row.append(&spin);
+                    row.append(&unit_lbl);
+                }
+                camera_v4l2::ControlKind::Menu(choices) => {
+                    let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+                    let dd = gtk4::DropDown::from_strings(&labels);
+                    let selected = choices
+                        .iter()
+                        .position(|c| c.value == effective)
+                        .unwrap_or(0);
+                    dd.set_selected(selected as u32);
+                    dd.set_hexpand(true);
+                    {
+                        let app_rc = app_rc.clone();
+                        let source_id = source_id.to_string();
+                        let name = name.clone();
+                        let defaults = defaults.clone();
+                        let widgets = widgets.clone();
+                        dd.connect_selected_notify(move |dd| {
+                            let idx = dd.selected() as usize;
+                            let Some(choice) = choices.get(idx).cloned() else {
+                                return;
+                            };
+                            {
+                                let mut app = app_rc.borrow_mut();
+                                if let Some(src) = app.profile.source_mut(&source_id) {
+                                    if let SourceKind::Camera { controls, .. } = &mut src.kind {
+                                        controls.insert(name.clone(), choice.value);
+                                    }
+                                }
+                                let key = format!("camera-setting:{source_id}:{name}");
+                                app.apply_live("Change Camera Setting", Some(&key));
+                            }
+                            update_camera_control_sensitivity(
+                                &app_rc, &source_id, &defaults, &widgets,
+                            );
+                        });
+                    }
+                    row.append(&dd);
+                }
+            }
+            content.append(&row);
+        }
+    }
+    update_camera_control_sensitivity(app_rc, source_id, &defaults, &widgets);
+    root.append(&scroller);
+
+    let button_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let reset_btn = gtk4::Button::with_label("Reset to defaults");
+    reset_btn.set_focus_on_click(false);
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    let close_btn = gtk4::Button::with_label("Close");
+    button_row.append(&reset_btn);
+    button_row.append(&spacer);
+    button_row.append(&close_btn);
+    {
+        let app_rc = app_rc.clone();
+        let source_id = source_id.to_string();
+        let device_path = device_path.to_string();
+        let reset_in_progress = reset_in_progress.clone();
+        let reset_manual: Vec<(String, i64)> = capabilities
+            .controls
+            .iter()
+            .map(|c| {
+                let value = match c.name.as_str() {
+                    "white_balance_automatic" | "focus_automatic_continuous" => 0,
+                    "auto_exposure" => 1,
+                    _ => c.default_value,
+                };
+                (c.name.clone(), value)
+            })
+            .collect();
+        let reset_auto: Vec<(String, i64)> = capabilities
+            .controls
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.name.as_str(),
+                    "white_balance_automatic" | "focus_automatic_continuous" | "auto_exposure"
+                )
+            })
+            .map(|c| (c.name.clone(), c.default_value))
+            .collect();
+        let window = window.clone();
+        reset_btn.connect_clicked(move |_| {
+            reset_in_progress.set(true);
+            let mut manual_map = BTreeMap::new();
+            for (name, value) in &reset_manual {
+                manual_map.insert(name.clone(), *value);
+            }
+            if let Err(e) = camera_v4l2::apply(&device_path, &manual_map) {
+                notify_error(&app_rc, &e);
+            }
+            let mut auto_map = BTreeMap::new();
+            for (name, value) in &reset_auto {
+                auto_map.insert(name.clone(), *value);
+            }
+            if !auto_map.is_empty() {
+                if let Err(e) = camera_v4l2::apply(&device_path, &auto_map) {
+                    notify_error(&app_rc, &e);
+                }
+            }
+            {
+                let mut app = app_rc.borrow_mut();
+                if let Some(src) = app.profile.source_mut(&source_id) {
+                    if let SourceKind::Camera {
+                        format, controls, ..
+                    } = &mut src.kind
+                    {
+                        *format = None;
+                        controls.clear();
+                    }
+                }
+                app.commit_profile("Reset Camera Settings");
+            }
+            window.close();
+        });
+    }
+    {
+        let window = window.clone();
+        let camera_spins = camera_spins.clone();
+        close_btn.connect_clicked(move |_| {
+            commit_camera_spin_edits(&camera_spins);
+            window.close();
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let camera_spins = camera_spins.clone();
+        let reset_in_progress = reset_in_progress.clone();
+        window.connect_close_request(move |_| {
+            if reset_in_progress.get() {
+                return glib::Propagation::Proceed;
+            }
+            commit_camera_spin_edits(&camera_spins);
+            let mut app = app_rc.borrow_mut();
+            app.commit_profile_raw();
+            glib::Propagation::Proceed
+        });
+    }
+    root.append(&button_row);
+
+    window.set_child(Some(&root));
+    window.present();
 }
 
 fn open_filters_dialog(app_rc: &Rc<RefCell<App>>, channel_id: &str) {
@@ -4801,11 +5583,13 @@ fn add_source_by_index(app_rc: &Rc<RefCell<App>>, idx: usize) -> Result<(), Stri
         ),
         2 => {
             let cams = app.list_cameras();
-            if let Some((id, nname, desc)) = cams.first() {
+            if let Some((id, nname, desc, _)) = cams.first() {
                 (
                     SourceKind::Camera {
                         node_id: *id,
                         node_name: nname.clone(),
+                        format: None,
+                        controls: BTreeMap::new(),
                     },
                     format!("Camera: {}", truncate_chars(desc, 20)),
                 )
@@ -4814,6 +5598,8 @@ fn add_source_by_index(app_rc: &Rc<RefCell<App>>, idx: usize) -> Result<(), Stri
                     SourceKind::Camera {
                         node_id: 0,
                         node_name: String::new(),
+                        format: None,
+                        controls: BTreeMap::new(),
                     },
                     "Camera".to_string(),
                 )

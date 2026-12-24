@@ -11,6 +11,7 @@ pub struct VideoNode {
     pub id: u32,
     pub name: [c_char; 160],
     pub description: [c_char; 200],
+    pub path: [c_char; 256],
 }
 
 fn c_chars_to_string(buf: &[c_char]) -> String {
@@ -34,6 +35,9 @@ impl VideoNode {
     pub fn description_string(&self) -> String {
         c_chars_to_string(&self.description)
     }
+    pub fn path_string(&self) -> String {
+        c_chars_to_string(&self.path)
+    }
 }
 
 type CaptureFn = Box<dyn Fn(&[u8], u32, u32, i32, u32) + Send + 'static>;
@@ -53,6 +57,9 @@ extern "C" {
         n_modifiers: c_int,
         width_hint: c_int,
         height_hint: c_int,
+        fixed_width: c_int,
+        fixed_height: c_int,
+        fixed_fps: c_int,
         cb: Option<extern "C" fn(*mut c_void, *const u8, c_int, c_int, c_int, u32)>,
         dma_cb: Option<extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, u32, u32, u64)>,
         user: *mut c_void,
@@ -126,6 +133,7 @@ impl PwCapture {
         modifiers: &[u64],
         width_hint: u32,
         height_hint: u32,
+        fixed_format: Option<(u32, u32, u32)>,
         cpu_callback: F,
         dma_callback: G,
     ) -> Result<Self, String>
@@ -153,6 +161,9 @@ impl PwCapture {
                 modifiers.len().min(c_int::MAX as usize) as c_int,
                 width_hint as c_int,
                 height_hint as c_int,
+                fixed_format.map(|f| f.0 as c_int).unwrap_or(0),
+                fixed_format.map(|f| f.1 as c_int).unwrap_or(0),
+                fixed_format.map(|f| f.2 as c_int).unwrap_or(0),
                 Some(capture_trampoline),
                 Some(dma_capture_trampoline),
                 user as *mut c_void,
@@ -199,6 +210,7 @@ pub fn list_video_sources() -> Vec<VideoNode> {
         id: 0,
         name: [0; 160],
         description: [0; 200],
+        path: [0; 256],
     }; 16];
     let n = unsafe { camerino_pw_list_video_sources(out.as_mut_ptr(), out.len() as c_int) };
     let n = (n.max(0) as usize).min(out.len());

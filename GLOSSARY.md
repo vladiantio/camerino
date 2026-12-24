@@ -38,7 +38,7 @@ A source that captures a whole display output.
 A source that captures a single window.
 
 **Camera**:
-A source that captures a camera device.
+A source that captures a camera device. Its optional capture format and modified V4L2 controls are stored in the Source; changing the selected camera clears both.
 
 **Image**:
 A source that displays a static image file.

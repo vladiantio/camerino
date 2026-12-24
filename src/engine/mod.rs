@@ -10,6 +10,7 @@ use crate::audio::mixer::{AudioEngine, AudioRing};
 use crate::bounds;
 use crate::capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
 use crate::capture::pw::PwCapture;
+use crate::capture::v4l2 as camera_v4l2;
 use crate::config::{
     AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
     SourceConfig, SourceKind,
@@ -27,7 +28,7 @@ use crate::engine::render_util::{color_to_rgb, load_image, render_text};
 use crate::engine::stinger::StingerRuntime;
 use crate::web::{WebEngine, WebView};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_int, c_void};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -186,6 +187,10 @@ struct SourceRuntime {
     portal_stop: Option<tokio::sync::oneshot::Sender<()>>,
     token: Option<String>,
     capture_status: String,
+    camera_device: Option<String>,
+    camera_defaults: HashMap<String, i64>,
+    camera_applied_controls: BTreeMap<String, i64>,
+    camera_apply_error: Option<String>,
 }
 
 impl SourceRuntime {
@@ -199,6 +204,10 @@ impl SourceRuntime {
             portal_stop: None,
             token: None,
             capture_status: String::new(),
+            camera_device: None,
+            camera_defaults: HashMap::new(),
+            camera_applied_controls: BTreeMap::new(),
+            camera_apply_error: None,
         }
     }
 }
@@ -866,6 +875,79 @@ impl Engine {
         // Audio channels first so media sources get their rings.
         self.audio.sync_channels(profile);
         self.sync_sources(profile);
+        self.apply_camera_controls(profile);
+    }
+
+    fn apply_camera_controls(&mut self, profile: &Profile) {
+        let mut failures = Vec::new();
+        for src in &profile.sources {
+            let SourceKind::Camera { controls, .. } = &src.kind else {
+                continue;
+            };
+            let Some((device, defaults, previous)) = self.sources.get(&src.id).and_then(|rt| {
+                rt.camera_device.as_ref().map(|device| {
+                    (
+                        device.clone(),
+                        rt.camera_defaults.clone(),
+                        rt.camera_applied_controls.clone(),
+                    )
+                })
+            }) else {
+                continue;
+            };
+            if &previous == controls {
+                continue;
+            }
+            let mut apply_map = controls.clone();
+            for name in previous.keys() {
+                if !apply_map.contains_key(name) {
+                    if let Some(default) = defaults.get(name) {
+                        apply_map.insert(name.clone(), *default);
+                    }
+                }
+            }
+            let res = camera_v4l2::apply(&device, &apply_map);
+            if let Some(rt) = self.sources.get_mut(&src.id) {
+                match res {
+                    Ok(()) => {
+                        rt.camera_apply_error = None;
+                        rt.camera_applied_controls = controls.clone();
+                    }
+                    Err(e) => {
+                        let msg = format!("Camera '{}': {e}", src.name);
+                        let is_new = rt.camera_apply_error.as_deref() != Some(msg.as_str());
+                        rt.camera_apply_error = Some(msg.clone());
+                        if is_new {
+                            failures.push(msg);
+                        }
+                    }
+                }
+            }
+        }
+        for msg in failures {
+            self.events.push(EngineEvent::Error(msg));
+        }
+    }
+
+    fn camera_device_path(node_id: u32, node_name: &str) -> Option<String> {
+        let nodes = crate::capture::pw::list_video_sources();
+        if !node_name.is_empty() {
+            if let Some(node) = nodes.iter().find(|n| n.name_string() == node_name) {
+                let path = node.path_string();
+                if !path.is_empty() {
+                    return Some(path);
+                }
+            }
+        }
+        if node_id != 0 {
+            if let Some(node) = nodes.iter().find(|n| n.id == node_id) {
+                let path = node.path_string();
+                if !path.is_empty() {
+                    return Some(path);
+                }
+            }
+        }
+        None
     }
 
     /// Updates the maximum preview box and resizes the preview render targets.
@@ -899,6 +981,13 @@ impl Engine {
                 canvas.width.max(2),
                 canvas.height.max(2)
             ),
+            // Camera controls are applied live; only device and format recreate capture.
+            SourceKind::Camera {
+                node_id,
+                node_name,
+                format,
+                ..
+            } => format!("camera:{node_id}:{node_name}:{format:?}"),
             // Muting a browser source is handled live without recreating its web view.
             SourceKind::Browser {
                 url,
@@ -1161,8 +1250,13 @@ impl Engine {
                     }
                 }
             }
-            SourceKind::Camera { node_id, node_name } => {
-                rt.capture_status = if *node_id == 0 {
+            SourceKind::Camera {
+                node_id,
+                node_name,
+                format,
+                ..
+            } => {
+                rt.capture_status = if *node_id == 0 && node_name.is_empty() {
                     "No camera selected".to_string()
                 } else {
                     format!("Starting camera {node_name}...")
@@ -1173,7 +1267,29 @@ impl Engine {
                     } else {
                         (Some(*node_id), String::new())
                     };
-                    match self.create_capture(target_id, &target_object, None) {
+                    let device_path = Self::camera_device_path(*node_id, node_name);
+                    rt.camera_device = device_path.clone();
+                    let capabilities = device_path
+                        .as_deref()
+                        .and_then(|device| camera_v4l2::query(device).ok());
+                    if let Some(caps) = &capabilities {
+                        rt.camera_defaults = caps
+                            .controls
+                            .iter()
+                            .map(|c| (c.name.clone(), c.default_value))
+                            .collect();
+                    }
+                    let mut fixed_format = format.map(|f| (f.width, f.height, f.fps));
+                    if let (Some(caps), Some(f)) = (capabilities.as_ref(), format) {
+                        if !caps.supports_format(f.width, f.height, f.fps) {
+                            fixed_format = None;
+                            self.emit(EngineEvent::Info(format!(
+                                "Camera '{}' does not support {}×{} @ {} fps; using Auto format",
+                                src.name, f.width, f.height, f.fps
+                            )));
+                        }
+                    }
+                    match self.create_capture(target_id, &target_object, None, fixed_format) {
                         Ok(capture) => {
                             rt.capture = Some(capture);
                             rt.capture_status = "Capturing".to_string();
@@ -1238,6 +1354,7 @@ impl Engine {
         target_id: Option<u32>,
         target_object: &str,
         remote_fd: Option<i32>,
+        fixed_format: Option<(u32, u32, u32)>,
     ) -> Result<CaptureRuntime, String> {
         let latest = Arc::new(Mutex::new(CaptureLatest {
             data: Vec::new(),
@@ -1259,6 +1376,7 @@ impl Engine {
             &modifiers,
             hint_w,
             hint_h,
+            fixed_format,
             capture_callback_for(cb_latest),
             dma_capture_callback_for(dma_latest),
         )?;
@@ -1277,7 +1395,7 @@ impl Engine {
         target_object: &str,
         remote_fd: Option<i32>,
     ) {
-        match self.create_capture(target_id, target_object, remote_fd) {
+        match self.create_capture(target_id, target_object, remote_fd, None) {
             Ok(capture) => {
                 if let Some(rt) = self.sources.get_mut(&src.id) {
                     rt.capture = Some(capture);

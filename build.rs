@@ -4,6 +4,7 @@ fn main() {
         "src/engine/render_util.c",
         "src/audio/pulse.c",
         "src/capture/pw_capture.c",
+        "src/capture/v4l2_camera.c",
         "src/web/wpe_platform.c",
     ];
     for f in c_files {
@@ -11,6 +12,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/engine/gl_compositor.h");
     println!("cargo:rerun-if-changed=src/audio/pulse.h");
+    println!("cargo:rerun-if-changed=src/capture/v4l2_camera.h");
     println!("cargo:rerun-if-changed=src/web/wpe_platform.h");
 
     let mut build = cc::Build::new();
