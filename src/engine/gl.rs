@@ -1,3 +1,4 @@
+use crate::config::{ColorRange, ColorSpace, ScaleFilter};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
 
@@ -27,6 +28,13 @@ extern "C" {
     fn camerino_gl_drm_render_node(gl: *mut CamerinoGL) -> *const c_char;
 
     fn camerino_gl_target_new(gl: *mut CamerinoGL, w: c_int, h: c_int) -> *mut CamerinoTarget;
+    fn camerino_gl_target_new_format(
+        gl: *mut CamerinoGL,
+        w: c_int,
+        h: c_int,
+        format_kind: c_int,
+    ) -> *mut CamerinoTarget;
+    fn camerino_gl_target_destroy(gl: *mut CamerinoGL, target: *mut CamerinoTarget);
     fn camerino_gl_target_resize(
         gl: *mut CamerinoGL,
         target: *mut CamerinoTarget,
@@ -121,6 +129,143 @@ extern "C" {
         target: *mut CamerinoTarget,
         dst: *mut u8,
     ) -> c_int;
+    fn camerino_gl_convert_yuv(
+        gl: *mut CamerinoGL,
+        src: *mut CamerinoTarget,
+        y: *mut CamerinoTarget,
+        u: *mut CamerinoTarget,
+        v: *mut CamerinoTarget,
+        format: c_int,
+        color_space: c_int,
+        color_range: c_int,
+        scale_filter: c_int,
+        out_w: c_int,
+        out_h: c_int,
+    ) -> c_int;
+    fn camerino_gl_read_plane(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        dst: *mut u8,
+    ) -> c_int;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum YuvFormat {
+    Nv12,
+    I420,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct YuvConversionSpec {
+    pub width: u32,
+    pub height: u32,
+    pub format: YuvFormat,
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
+    pub scale_filter: ScaleFilter,
+}
+
+pub struct YuvFrameConverter {
+    width: u32,
+    height: u32,
+    format: YuvFormat,
+    y: GlTarget,
+    u: GlTarget,
+    v: Option<GlTarget>,
+}
+
+impl YuvFrameConverter {
+    pub fn new(gl: &GlEngine, width: u32, height: u32, format: YuvFormat) -> Option<Self> {
+        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return None;
+        }
+        let y = gl.target_new_format(width, height, 1)?;
+        let (u, v) = match format {
+            YuvFormat::Nv12 => (gl.target_new_format(width / 2, height / 2, 2)?, None),
+            YuvFormat::I420 => (
+                gl.target_new_format(width / 2, height / 2, 1)?,
+                Some(gl.target_new_format(width / 2, height / 2, 1)?),
+            ),
+        };
+        Some(Self {
+            width,
+            height,
+            format,
+            y,
+            u,
+            v,
+        })
+    }
+
+    pub fn convert(
+        &self,
+        gl: &GlEngine,
+        source: &GlTarget,
+        spec: &YuvConversionSpec,
+    ) -> Option<Vec<u8>> {
+        if spec.width != self.width || spec.height != self.height || spec.format != self.format {
+            return None;
+        }
+        gl.make_current();
+        let format = match self.format {
+            YuvFormat::Nv12 => 0,
+            YuvFormat::I420 => 1,
+        };
+        let color_space = match spec.color_space {
+            ColorSpace::Bt709 => 0,
+            ColorSpace::Bt601 => 1,
+        };
+        let color_range = match spec.color_range {
+            ColorRange::Limited => 0,
+            ColorRange::Full => 1,
+        };
+        let scale_filter = match spec.scale_filter {
+            ScaleFilter::Nearest => 0,
+            ScaleFilter::Area => 1,
+            ScaleFilter::Bilinear => 2,
+            ScaleFilter::Bicubic => 3,
+        };
+        let v_ptr = self.v.as_ref().map(|t| t.ptr).unwrap_or(ptr::null_mut());
+        let ok = unsafe {
+            camerino_gl_convert_yuv(
+                gl.ptr,
+                source.ptr,
+                self.y.ptr,
+                self.u.ptr,
+                v_ptr,
+                format,
+                color_space,
+                color_range,
+                scale_filter,
+                self.width as c_int,
+                self.height as c_int,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let y_len = (self.width as usize) * (self.height as usize);
+        let chroma_len = y_len / 4;
+        let mut out = vec![0u8; y_len + chroma_len * 2];
+        let out_ptr = out.as_mut_ptr();
+        let read_y = unsafe { camerino_gl_read_plane(gl.ptr, self.y.ptr, out_ptr) != 0 };
+        if !read_y {
+            return None;
+        }
+        let read_u = unsafe { camerino_gl_read_plane(gl.ptr, self.u.ptr, out_ptr.add(y_len)) != 0 };
+        if !read_u {
+            return None;
+        }
+        if let Some(v) = self.v.as_ref() {
+            let read_v = unsafe {
+                camerino_gl_read_plane(gl.ptr, v.ptr, out_ptr.add(y_len + chroma_len)) != 0
+            };
+            if !read_v {
+                return None;
+            }
+        }
+        Some(out)
+    }
 }
 
 pub unsafe fn raw_make_current(ptr: *mut CamerinoGL) {
@@ -199,6 +344,20 @@ impl GlEngine {
             width: w,
             height: h,
         }
+    }
+
+    pub fn target_new_format(&self, w: u32, h: u32, format_kind: c_int) -> Option<GlTarget> {
+        let ptr =
+            unsafe { camerino_gl_target_new_format(self.ptr, w as c_int, h as c_int, format_kind) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(GlTarget {
+            ptr,
+            gl: self.ptr,
+            width: w,
+            height: h,
+        })
     }
 
     pub fn bind_target(&self, target: Option<&GlTarget>) {
@@ -427,5 +586,14 @@ impl GlTarget {
         }
         self.width = w;
         self.height = h;
+    }
+}
+
+impl Drop for GlTarget {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && !self.gl.is_null() {
+            unsafe { camerino_gl_target_destroy(self.gl, self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
     }
 }

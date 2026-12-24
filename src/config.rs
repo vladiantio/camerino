@@ -978,6 +978,70 @@ impl EncoderAq {
     }
 }
 
+#[derive(Clone, Copy, Debug, Hash, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorSpace {
+    Bt709,
+    Bt601,
+}
+
+impl ColorSpace {
+    pub fn options() -> &'static [ColorSpace] {
+        &[Self::Bt709, Self::Bt601]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bt709 => "BT.709",
+            Self::Bt601 => "BT.601",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorRange {
+    Limited,
+    Full,
+}
+
+impl ColorRange {
+    pub fn options() -> &'static [ColorRange] {
+        &[Self::Limited, Self::Full]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Limited => "Limited (TV)",
+            Self::Full => "Full (PC)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleFilter {
+    Nearest,
+    Area,
+    Bilinear,
+    Bicubic,
+}
+
+impl ScaleFilter {
+    pub fn options() -> &'static [ScaleFilter] {
+        &[Self::Nearest, Self::Area, Self::Bilinear, Self::Bicubic]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nearest => "Nearest",
+            Self::Area => "Area",
+            Self::Bilinear => "Bilinear",
+            Self::Bicubic => "Bicubic",
+        }
+    }
+}
+
 pub fn max_b_frames(codec: EncoderCodec) -> u32 {
     match codec {
         EncoderCodec::LibX264 => 16,
@@ -1026,6 +1090,12 @@ pub struct EncoderConfig {
     pub lookahead: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aq: Option<EncoderAq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<ColorSpace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_range: Option<ColorRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_filter: Option<ScaleFilter>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1037,6 +1107,9 @@ pub struct ResolvedEncoderConfig {
     pub multipass: EncoderMultipass,
     pub lookahead: i32,
     pub aq: EncoderAq,
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
+    pub scale_filter: ScaleFilter,
 }
 
 impl EncoderConfig {
@@ -1091,6 +1164,9 @@ impl EncoderConfig {
             multipass,
             lookahead,
             aq,
+            color_space: self.color_space.unwrap_or(ColorSpace::Bt709),
+            color_range: self.color_range.unwrap_or(ColorRange::Limited),
+            scale_filter: self.scale_filter.unwrap_or(ScaleFilter::Bicubic),
         }
     }
 
@@ -1980,6 +2056,9 @@ mod tests {
         assert_eq!(resolved.multipass, EncoderMultipass::Disabled);
         assert_eq!(resolved.lookahead, -1);
         assert_eq!(resolved.aq, EncoderAq::Fast);
+        assert_eq!(resolved.color_space, ColorSpace::Bt709);
+        assert_eq!(resolved.color_range, ColorRange::Limited);
+        assert_eq!(resolved.scale_filter, ScaleFilter::Bicubic);
 
         let stream =
             EncoderConfig::default().resolved(EncoderCodec::LibX264, EncoderOutput::Streaming);
@@ -2008,12 +2087,18 @@ mod tests {
             multipass: Some(EncoderMultipass::Fullres),
             lookahead: Some(24),
             aq: Some(EncoderAq::SpatialTemporal),
+            color_space: Some(ColorSpace::Bt601),
+            color_range: Some(ColorRange::Full),
+            scale_filter: Some(ScaleFilter::Area),
         };
         let text = toml::to_string_pretty(&profile).unwrap();
         assert!(text.contains("preset = \"p7\""));
         assert!(text.contains("encoder_profile = \"main\""));
         assert!(text.contains("b_frames = 4"));
         assert!(text.contains("aq = \"spatial_temporal\""));
+        assert!(text.contains("color_space = \"bt601\""));
+        assert!(text.contains("color_range = \"full\""));
+        assert!(text.contains("scale_filter = \"area\""));
         let parsed: Profile = toml::from_str(&text).unwrap();
         assert_eq!(parsed, profile);
     }
@@ -2022,6 +2107,12 @@ mod tests {
     fn encoder_settings_reject_invalid_values_and_ignore_inapplicable_ones() {
         let bad: Result<Profile, _> = toml::from_str("[recording]\npreset = \"bogus\"\n");
         assert!(bad.is_err());
+        let bad_color: Result<Profile, _> =
+            toml::from_str("[recording]\ncolor_space = \"bogus\"\n");
+        assert!(bad_color.is_err());
+        let bad_scale: Result<Profile, _> =
+            toml::from_str("[stream]\nscale_filter = \"lanczos\"\n");
+        assert!(bad_scale.is_err());
 
         let mut profile = Profile::default();
         profile.recording.encoder.b_frames = Some(5);
@@ -2058,6 +2149,9 @@ mod tests {
             multipass: Some(EncoderMultipass::Fullres),
             lookahead: Some(-1),
             aq: Some(EncoderAq::Spatial),
+            color_space: Some(ColorSpace::Bt601),
+            color_range: Some(ColorRange::Full),
+            scale_filter: Some(ScaleFilter::Area),
         };
         let resolved = inapplicable.resolved(EncoderCodec::LibX264, EncoderOutput::Recording);
         assert_eq!(resolved.preset, EncoderPreset::Medium);
@@ -2067,6 +2161,9 @@ mod tests {
         assert_eq!(resolved.multipass, EncoderMultipass::Disabled);
         assert_eq!(resolved.lookahead, -1);
         assert_eq!(resolved.aq, EncoderAq::Fast);
+        assert_eq!(resolved.color_space, ColorSpace::Bt601);
+        assert_eq!(resolved.color_range, ColorRange::Full);
+        assert_eq!(resolved.scale_filter, ScaleFilter::Area);
 
         let hevc = inapplicable.resolved(EncoderCodec::HevcNvenc, EncoderOutput::Recording);
         assert_eq!(hevc.preset, EncoderPreset::P4);

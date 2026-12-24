@@ -13,6 +13,19 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef GL_RED
+#define GL_RED 0x1903
+#endif
+#ifndef GL_RG
+#define GL_RG 0x8227
+#endif
+#ifndef GL_R8
+#define GL_R8 0x8229
+#endif
+#ifndef GL_RG8
+#define GL_RG8 0x822B
+#endif
+
 typedef void (*PFNGLIMAGE2D)(GLenum, GLeglImageOES);
 
 struct CamerinoGL {
@@ -32,6 +45,17 @@ struct CamerinoGL {
     GLint u_premult;
     GLint u_opaque;
     GLuint vbo;
+    GLuint yuv_prog;
+    GLint yuv_a_pos;
+    GLint yuv_u_tex;
+    GLint yuv_u_src_size;
+    GLint yuv_u_out_size;
+    GLint yuv_u_filter;
+    GLint yuv_u_plane;
+    GLint yuv_u_identity;
+    GLint yuv_u_kr;
+    GLint yuv_u_kb;
+    GLint yuv_u_full_range;
     PFNGLIMAGE2D image_target;
     PFNEGLCREATEIMAGEKHRPROC create_image;
     PFNEGLDESTROYIMAGEKHRPROC destroy_image;
@@ -45,6 +69,9 @@ struct CamerinoTarget {
     GLuint tex;
     int w;
     int h;
+    GLenum internal_format;
+    GLenum format;
+    int channels;
 };
 
 static char g_error[512] = "";
@@ -137,6 +164,172 @@ static int init_shader(CamerinoGL *gl)
     gl->u_premult = glGetUniformLocation(gl->prog, "u_premult");
     gl->u_opaque = glGetUniformLocation(gl->prog, "u_opaque");
     glGenBuffers(1, &gl->vbo);
+    return 1;
+}
+
+static int init_yuv_shader(CamerinoGL *gl)
+{
+    static const char *vs =
+        "attribute vec2 a_pos;\n"
+        "void main() {\n"
+        "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs =
+        "precision mediump float;\n"
+        "uniform sampler2D u_tex;\n"
+        "uniform vec2 u_src_size;\n"
+        "uniform vec2 u_out_size;\n"
+        "uniform int u_filter;\n"
+        "uniform int u_plane;\n"
+        "uniform int u_identity;\n"
+        "uniform float u_kr;\n"
+        "uniform float u_kb;\n"
+        "uniform float u_full_range;\n"
+        "vec3 sample_tex(vec2 source_xy) {\n"
+        "  return texture2D(u_tex, vec2(source_xy.x / u_src_size.x, 1.0 - source_xy.y / u_src_size.y)).rgb;\n"
+        "}\n"
+        "vec3 sample_nearest(vec2 out_pos) {\n"
+        "  vec2 ratio = u_src_size / u_out_size;\n"
+        "  vec2 p = floor(out_pos * ratio) + 0.5;\n"
+        "  return sample_tex(p);\n"
+        "}\n"
+        "vec3 sample_bilinear(vec2 out_pos) {\n"
+        "  vec2 ratio = u_src_size / u_out_size;\n"
+        "  return sample_tex(out_pos * ratio);\n"
+        "}\n"
+        "vec3 sample_bicubic(vec2 out_pos) {\n"
+        "  vec2 ratio = u_src_size / u_out_size;\n"
+        "  vec2 g = out_pos * ratio - 0.5;\n"
+        "  vec2 b = floor(g);\n"
+        "  vec2 f = g - b;\n"
+        "  float fx2 = f.x * f.x;\n"
+        "  float fx3 = fx2 * f.x;\n"
+        "  float fy2 = f.y * f.y;\n"
+        "  float fy3 = fy2 * f.y;\n"
+        "  float wx0 = -0.5 * fx3 + fx2 - 0.5 * f.x;\n"
+        "  float wx1 = 1.5 * fx3 - 2.5 * fx2 + 1.0;\n"
+        "  float wx2 = -1.5 * fx3 + 2.0 * fx2 + 0.5 * f.x;\n"
+        "  float wx3 = 0.5 * fx3 - 0.5 * fx2;\n"
+        "  float wy0 = -0.5 * fy3 + fy2 - 0.5 * f.y;\n"
+        "  float wy1 = 1.5 * fy3 - 2.5 * fy2 + 1.0;\n"
+        "  float wy2 = -1.5 * fy3 + 2.0 * fy2 + 0.5 * f.y;\n"
+        "  float wy3 = 0.5 * fy3 - 0.5 * fy2;\n"
+        "  float x0 = b.x - 0.5;\n"
+        "  float y0 = b.y - 0.5;\n"
+        "  vec3 row0 = sample_tex(vec2(x0, y0)) * wx0\n"
+        "            + sample_tex(vec2(x0 + 1.0, y0)) * wx1\n"
+        "            + sample_tex(vec2(x0 + 2.0, y0)) * wx2\n"
+        "            + sample_tex(vec2(x0 + 3.0, y0)) * wx3;\n"
+        "  vec3 row1 = sample_tex(vec2(x0, y0 + 1.0)) * wx0\n"
+        "            + sample_tex(vec2(x0 + 1.0, y0 + 1.0)) * wx1\n"
+        "            + sample_tex(vec2(x0 + 2.0, y0 + 1.0)) * wx2\n"
+        "            + sample_tex(vec2(x0 + 3.0, y0 + 1.0)) * wx3;\n"
+        "  vec3 row2 = sample_tex(vec2(x0, y0 + 2.0)) * wx0\n"
+        "            + sample_tex(vec2(x0 + 1.0, y0 + 2.0)) * wx1\n"
+        "            + sample_tex(vec2(x0 + 2.0, y0 + 2.0)) * wx2\n"
+        "            + sample_tex(vec2(x0 + 3.0, y0 + 2.0)) * wx3;\n"
+        "  vec3 row3 = sample_tex(vec2(x0, y0 + 3.0)) * wx0\n"
+        "            + sample_tex(vec2(x0 + 1.0, y0 + 3.0)) * wx1\n"
+        "            + sample_tex(vec2(x0 + 2.0, y0 + 3.0)) * wx2\n"
+        "            + sample_tex(vec2(x0 + 3.0, y0 + 3.0)) * wx3;\n"
+        "  return row0 * wy0 + row1 * wy1 + row2 * wy2 + row3 * wy3;\n"
+        "}\n"
+        "vec3 sample_area(vec2 out_pos, float px_size) {\n"
+        "  if (u_out_size.x > u_src_size.x || u_out_size.y > u_src_size.y) {\n"
+        "    return sample_bilinear(out_pos);\n"
+        "  }\n"
+        "  vec2 ratio = u_src_size / u_out_size;\n"
+        "  float fx = ratio.x * px_size;\n"
+        "  float fy = ratio.y * px_size;\n"
+        "  float nx = clamp(ceil(fx), 1.0, 3.0);\n"
+        "  float ny = clamp(ceil(fy), 1.0, 3.0);\n"
+        "  vec2 origin = (out_pos - vec2(px_size * 0.5)) * ratio;\n"
+        "  vec3 sum = vec3(0.0);\n"
+        "  for (int j = 0; j < 3; j++) {\n"
+        "    if (float(j) < ny) {\n"
+        "      for (int i = 0; i < 3; i++) {\n"
+        "        if (float(i) < nx) {\n"
+        "          vec2 p = origin + vec2((float(i) + 0.5) * fx / nx,\n"
+        "                                 (float(j) + 0.5) * fy / ny);\n"
+        "          sum += sample_tex(p);\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  return sum / (nx * ny);\n"
+        "}\n"
+        "vec3 rgb_to_yuv(vec3 rgb) {\n"
+        "  float kg = 1.0 - u_kr - u_kb;\n"
+        "  float y = u_kr * rgb.r + kg * rgb.g + u_kb * rgb.b;\n"
+        "  float cb = (rgb.b - y) / (2.0 * (1.0 - u_kb));\n"
+        "  float cr = (rgb.r - y) / (2.0 * (1.0 - u_kr));\n"
+        "  if (u_full_range > 0.5) {\n"
+        "    return vec3(y, 0.5 + cb, 0.5 + cr);\n"
+        "  }\n"
+        "  return vec3((16.0 + 219.0 * y) / 255.0,\n"
+        "              (128.0 + 224.0 * cb) / 255.0,\n"
+        "              (128.0 + 224.0 * cr) / 255.0);\n"
+        "}\n"
+        "void main() {\n"
+        "  float px_size = (u_plane == 0) ? 1.0 : 2.0;\n"
+        "  vec2 out_pos = gl_FragCoord.xy * px_size;\n"
+        "  vec3 rgb;\n"
+        "  if (u_identity != 0) {\n"
+        "    rgb = sample_tex(out_pos);\n"
+        "  } else if (u_filter == 0) {\n"
+        "    rgb = sample_nearest(out_pos);\n"
+        "  } else if (u_filter == 1) {\n"
+        "    rgb = sample_area(out_pos, px_size);\n"
+        "  } else if (u_filter == 3) {\n"
+        "    rgb = sample_bicubic(out_pos);\n"
+        "  } else {\n"
+        "    rgb = sample_bilinear(out_pos);\n"
+        "  }\n"
+        "  vec3 yuv = clamp(rgb_to_yuv(rgb), 0.0, 1.0);\n"
+        "  if (u_plane == 0) {\n"
+        "    gl_FragColor = vec4(yuv.x, 0.0, 0.0, 1.0);\n"
+        "  } else if (u_plane == 1) {\n"
+        "    gl_FragColor = vec4(yuv.y, yuv.z, 0.0, 1.0);\n"
+        "  } else if (u_plane == 2) {\n"
+        "    gl_FragColor = vec4(yuv.y, 0.0, 0.0, 1.0);\n"
+        "  } else {\n"
+        "    gl_FragColor = vec4(yuv.z, 0.0, 0.0, 1.0);\n"
+        "  }\n"
+        "}\n";
+    GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
+    if (!v)
+        return 0;
+    GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);
+    if (!f) {
+        glDeleteShader(v);
+        return 0;
+    }
+    gl->yuv_prog = glCreateProgram();
+    glAttachShader(gl->yuv_prog, v);
+    glAttachShader(gl->yuv_prog, f);
+    glLinkProgram(gl->yuv_prog);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(gl->yuv_prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetProgramInfoLog(gl->yuv_prog, sizeof(log), NULL, log);
+        set_error("yuv shader link failed: %s", log);
+        glDeleteProgram(gl->yuv_prog);
+        gl->yuv_prog = 0;
+        return 0;
+    }
+    gl->yuv_a_pos = glGetAttribLocation(gl->yuv_prog, "a_pos");
+    gl->yuv_u_tex = glGetUniformLocation(gl->yuv_prog, "u_tex");
+    gl->yuv_u_src_size = glGetUniformLocation(gl->yuv_prog, "u_src_size");
+    gl->yuv_u_out_size = glGetUniformLocation(gl->yuv_prog, "u_out_size");
+    gl->yuv_u_filter = glGetUniformLocation(gl->yuv_prog, "u_filter");
+    gl->yuv_u_plane = glGetUniformLocation(gl->yuv_prog, "u_plane");
+    gl->yuv_u_identity = glGetUniformLocation(gl->yuv_prog, "u_identity");
+    gl->yuv_u_kr = glGetUniformLocation(gl->yuv_prog, "u_kr");
+    gl->yuv_u_kb = glGetUniformLocation(gl->yuv_prog, "u_kb");
+    gl->yuv_u_full_range = glGetUniformLocation(gl->yuv_prog, "u_full_range");
     return 1;
 }
 
@@ -257,7 +450,7 @@ CamerinoGL *camerino_gl_create(const char *render_node)
         (PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC)eglGetProcAddress("eglExportDMABUFImageQueryMESA");
     gl->export_dmabuf_image =
         (PFNEGLEXPORTDMABUFIMAGEMESAPROC)eglGetProcAddress("eglExportDMABUFImageMESA");
-    if (!init_shader(gl)) {
+    if (!init_shader(gl) || !init_yuv_shader(gl)) {
         camerino_gl_destroy(gl);
         return NULL;
     }
@@ -311,16 +504,36 @@ const char *camerino_gl_drm_render_node(CamerinoGL *gl)
     return gl ? gl->render : "";
 }
 
-static void create_target_storage(CamerinoGL *gl, CamerinoTarget *t, int w, int h)
+static void target_format_params(int format_kind, GLenum *internal_format, GLenum *format, int *channels)
 {
-    (void)gl;
+    switch (format_kind) {
+    case CAM_TARGET_R8:
+        *internal_format = GL_R8;
+        *format = GL_RED;
+        *channels = 1;
+        break;
+    case CAM_TARGET_RG8:
+        *internal_format = GL_RG8;
+        *format = GL_RG;
+        *channels = 2;
+        break;
+    default:
+        *internal_format = GL_RGBA;
+        *format = GL_RGBA;
+        *channels = 4;
+        break;
+    }
+}
+
+static void create_target_storage(CamerinoTarget *t, int w, int h)
+{
     glGenTextures(1, &t->tex);
     glBindTexture(GL_TEXTURE_2D, t->tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexImage2D(GL_TEXTURE_2D, 0, t->internal_format, w, h, 0, t->format, GL_UNSIGNED_BYTE, NULL);
     glGenFramebuffers(1, &t->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
@@ -329,15 +542,33 @@ static void create_target_storage(CamerinoGL *gl, CamerinoTarget *t, int w, int 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-CamerinoTarget *camerino_gl_target_new(CamerinoGL *gl, int w, int h)
+CamerinoTarget *camerino_gl_target_new_format(CamerinoGL *gl, int w, int h, int format_kind)
 {
+    if (!gl)
+        return NULL;
     if (w < 1) w = 1;
     if (h < 1) h = 1;
     CamerinoTarget *t = calloc(1, sizeof(*t));
     if (!t)
         return NULL;
-    create_target_storage(gl, t, w, h);
+    target_format_params(format_kind, &t->internal_format, &t->format, &t->channels);
+    create_target_storage(t, w, h);
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        set_error("target framebuffer incomplete: 0x%x", status);
+        glDeleteFramebuffers(1, &t->fbo);
+        glDeleteTextures(1, &t->tex);
+        free(t);
+        return NULL;
+    }
     return t;
+}
+
+CamerinoTarget *camerino_gl_target_new(CamerinoGL *gl, int w, int h)
+{
+    return camerino_gl_target_new_format(gl, w, h, CAM_TARGET_RGBA8);
 }
 
 void camerino_gl_target_destroy(CamerinoGL *gl, CamerinoTarget *t)
@@ -358,7 +589,7 @@ void camerino_gl_target_resize(CamerinoGL *gl, CamerinoTarget *t, int w, int h)
     if (h < 1) h = 1;
     (void)gl;
     glBindTexture(GL_TEXTURE_2D, t->tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexImage2D(GL_TEXTURE_2D, 0, t->internal_format, w, h, 0, t->format, GL_UNSIGNED_BYTE, NULL);
     t->w = w;
     t->h = h;
 }
@@ -718,5 +949,99 @@ int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst
         memcpy(b, tmp, row);
     }
     free(tmp);
+    return 1;
+}
+
+static int draw_yuv_plane(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
+                          int plane, int filter, int identity, float kr, float kb, float full_range,
+                          int out_w, int out_h)
+{
+    if (!gl || !dst || !src)
+        return 0;
+    camerino_gl_bind_target(gl, dst);
+    glDisable(GL_BLEND);
+    glUseProgram(gl->yuv_prog);
+    static const float verts[8] = {
+        -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f
+    };
+    glBindBuffer(GL_ARRAY_BUFFER, gl->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+    glEnableVertexAttribArray((GLuint)gl->yuv_a_pos);
+    glVertexAttribPointer((GLuint)gl->yuv_a_pos, 2, GL_FLOAT, GL_FALSE, 0, (void *)0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, src->tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glUniform1i(gl->yuv_u_tex, 0);
+    glUniform2f(gl->yuv_u_src_size, (float)src->w, (float)src->h);
+    glUniform2f(gl->yuv_u_out_size, (float)out_w, (float)out_h);
+    glUniform1i(gl->yuv_u_filter, filter);
+    glUniform1i(gl->yuv_u_plane, plane);
+    glUniform1i(gl->yuv_u_identity, identity);
+    glUniform1f(gl->yuv_u_kr, kr);
+    glUniform1f(gl->yuv_u_kb, kb);
+    glUniform1f(gl->yuv_u_full_range, full_range);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray((GLuint)gl->yuv_a_pos);
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        set_error("yuv conversion draw failed: 0x%x", err);
+        return 0;
+    }
+    return 1;
+}
+
+int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
+                            CamerinoTarget *y, CamerinoTarget *u, CamerinoTarget *v,
+                            int format, int color_space, int color_range, int scale_filter,
+                            int out_w, int out_h)
+{
+    if (!gl || !src || !y || !u || out_w < 2 || out_h < 2 || (out_w & 1) || (out_h & 1))
+        return 0;
+    if (format != CAM_YUV_NV12 && format != CAM_YUV_I420)
+        return 0;
+    if (format == CAM_YUV_I420 && !v)
+        return 0;
+    if (!gl->yuv_prog) {
+        set_error("yuv shader program missing");
+        return 0;
+    }
+    float kr = 0.2126f;
+    float kb = 0.0722f;
+    if (color_space == CAM_COLOR_SPACE_BT601) {
+        kr = 0.299f;
+        kb = 0.114f;
+    }
+    float full_range = color_range == CAM_COLOR_RANGE_FULL ? 1.0f : 0.0f;
+    int identity = (src->w == out_w && src->h == out_h) ? 1 : 0;
+    if (!draw_yuv_plane(gl, y, src, 0, scale_filter, identity, kr, kb, full_range, out_w, out_h))
+        return 0;
+    if (format == CAM_YUV_NV12) {
+        if (!draw_yuv_plane(gl, u, src, 1, scale_filter, identity, kr, kb, full_range, out_w, out_h))
+            return 0;
+    } else {
+        if (!draw_yuv_plane(gl, u, src, 2, scale_filter, identity, kr, kb, full_range, out_w, out_h))
+            return 0;
+        if (!draw_yuv_plane(gl, v, src, 3, scale_filter, identity, kr, kb, full_range, out_w, out_h))
+            return 0;
+    }
+    glFinish();
+    return 1;
+}
+
+int camerino_gl_read_plane(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst)
+{
+    if (!gl || !target || !dst)
+        return 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, target->w, target->h, target->format, GL_UNSIGNED_BYTE, dst);
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        set_error("plane read failed: 0x%x", err);
+        return 0;
+    }
     return 1;
 }

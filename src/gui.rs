@@ -3,10 +3,10 @@ use crate::app::{
 };
 use crate::bounds;
 use crate::config::{
-    self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, EncoderAq, EncoderCodec,
-    EncoderConfig, EncoderMultipass, EncoderOutput, EncoderPreset, EncoderProfile, EncoderTune,
-    FilterConfig, GlobalConfig, HorizontalAlign, SourceKind, SourcePlacement, VerticalAlign,
-    WindowClose,
+    self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, ColorRange, ColorSpace,
+    EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput, EncoderPreset,
+    EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign, ScaleFilter,
+    SourceKind, SourcePlacement, VerticalAlign, WindowClose,
 };
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use crate::engine::{ExportedPreview, PreviewExportError};
@@ -936,6 +936,9 @@ struct EncoderControlState {
     profiles: Vec<EncoderProfile>,
     multipasses: Vec<EncoderMultipass>,
     aqs: Vec<EncoderAq>,
+    color_spaces: Vec<ColorSpace>,
+    color_ranges: Vec<ColorRange>,
+    scale_filters: Vec<ScaleFilter>,
 }
 
 #[derive(Clone)]
@@ -949,6 +952,9 @@ struct EncoderControls {
     lookahead: gtk4::SpinButton,
     lookahead_label: gtk4::Label,
     aq: gtk4::DropDown,
+    color_space: gtk4::DropDown,
+    color_range: gtk4::DropDown,
+    scale_filter: gtk4::DropDown,
     state: Rc<RefCell<EncoderControlState>>,
 }
 
@@ -999,12 +1005,18 @@ impl EncoderControls {
             lookahead: spin_new(la_min as f64, la_max as f64, 1.0, 0),
             lookahead_label,
             aq: dropdown_from_options(aqs, |a| a.label()),
+            color_space: dropdown_from_options(ColorSpace::options(), |v| v.label()),
+            color_range: dropdown_from_options(ColorRange::options(), |v| v.label()),
+            scale_filter: dropdown_from_options(ScaleFilter::options(), |v| v.label()),
             state: Rc::new(RefCell::new(EncoderControlState {
                 presets: presets.to_vec(),
                 tunes: tunes.to_vec(),
                 profiles: profiles.to_vec(),
                 multipasses: multipasses.to_vec(),
                 aqs: aqs.to_vec(),
+                color_spaces: ColorSpace::options().to_vec(),
+                color_ranges: ColorRange::options().to_vec(),
+                scale_filters: ScaleFilter::options().to_vec(),
             })),
         };
         controls.set_from_config(codec, output, config);
@@ -1073,6 +1085,27 @@ impl EncoderControls {
             |a| a.label(),
             resolved.aq,
         );
+        set_dropdown_options(
+            &self.color_space,
+            &mut state.color_spaces,
+            ColorSpace::options(),
+            |v| v.label(),
+            resolved.color_space,
+        );
+        set_dropdown_options(
+            &self.color_range,
+            &mut state.color_ranges,
+            ColorRange::options(),
+            |v| v.label(),
+            resolved.color_range,
+        );
+        set_dropdown_options(
+            &self.scale_filter,
+            &mut state.scale_filters,
+            ScaleFilter::options(),
+            |v| v.label(),
+            resolved.scale_filter,
+        );
     }
 
     fn current_config(&self) -> EncoderConfig {
@@ -1102,6 +1135,21 @@ impl EncoderControls {
             .get(self.aq.selected() as usize)
             .copied()
             .unwrap_or(EncoderAq::Off);
+        let color_space = state
+            .color_spaces
+            .get(self.color_space.selected() as usize)
+            .copied()
+            .unwrap_or(ColorSpace::Bt709);
+        let color_range = state
+            .color_ranges
+            .get(self.color_range.selected() as usize)
+            .copied()
+            .unwrap_or(ColorRange::Limited);
+        let scale_filter = state
+            .scale_filters
+            .get(self.scale_filter.selected() as usize)
+            .copied()
+            .unwrap_or(ScaleFilter::Bicubic);
         EncoderConfig {
             preset: Some(preset),
             tune: Some(tune),
@@ -1110,6 +1158,9 @@ impl EncoderControls {
             multipass: Some(multipass),
             lookahead: Some(self.lookahead.value().round() as i32),
             aq: Some(aq),
+            color_space: Some(color_space),
+            color_range: Some(color_range),
+            scale_filter: Some(scale_filter),
         }
     }
 
@@ -1142,6 +1193,9 @@ fn encoder_options_expander(
     controls.lookahead.set_hexpand(true);
     grid.attach(&controls.lookahead, 1, 5, 1, 1);
     attach_row(&grid, 6, "Adaptive quantization", &controls.aq);
+    attach_row(&grid, 7, "Color space", &controls.color_space);
+    attach_row(&grid, 8, "Color range", &controls.color_range);
+    attach_row(&grid, 9, "Scaling filter", &controls.scale_filter);
     expander.set_child(Some(&grid));
     content.append(&expander);
     controls

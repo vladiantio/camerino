@@ -24,7 +24,26 @@ void *camerino_gl_egl_display(CamerinoGL *gl);
 const char *camerino_gl_drm_card(CamerinoGL *gl);
 const char *camerino_gl_drm_render_node(CamerinoGL *gl);
 
+#define CAM_TARGET_RGBA8 0
+#define CAM_TARGET_R8 1
+#define CAM_TARGET_RG8 2
+
+#define CAM_YUV_NV12 0
+#define CAM_YUV_I420 1
+
+#define CAM_COLOR_SPACE_BT709 0
+#define CAM_COLOR_SPACE_BT601 1
+
+#define CAM_COLOR_RANGE_LIMITED 0
+#define CAM_COLOR_RANGE_FULL 1
+
+#define CAM_SCALE_NEAREST 0
+#define CAM_SCALE_AREA 1
+#define CAM_SCALE_BILINEAR 2
+#define CAM_SCALE_BICUBIC 3
+
 CamerinoTarget *camerino_gl_target_new(CamerinoGL *gl, int w, int h);
+CamerinoTarget *camerino_gl_target_new_format(CamerinoGL *gl, int w, int h, int format_kind);
 void camerino_gl_target_destroy(CamerinoGL *gl, CamerinoTarget *target);
 void camerino_gl_target_resize(CamerinoGL *gl, CamerinoTarget *target, int w, int h);
 uint32_t camerino_gl_target_texture(CamerinoTarget *target);
@@ -59,6 +78,11 @@ int camerino_gl_target_export_dmabuf(CamerinoGL *gl, CamerinoTarget *target,
                                      uint32_t *out_fourcc, uint64_t *out_modifier,
                                      int *out_fd, int *out_stride, int *out_offset);
 int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
+int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
+                            CamerinoTarget *y, CamerinoTarget *u, CamerinoTarget *v,
+                            int format, int color_space, int color_range, int scale_filter,
+                            int out_w, int out_h);
+int camerino_gl_read_plane(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
 
 #ifdef __cplusplus
 }

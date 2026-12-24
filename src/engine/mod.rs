@@ -14,7 +14,8 @@ use crate::config::{
     SourceKind,
 };
 use crate::engine::gl::{
-    GlEngine, GlTarget, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE, FLAG_PREMULT, FLAG_SWIZZLE,
+    GlEngine, GlTarget, YuvConversionSpec, YuvFormat, YuvFrameConverter, FLAG_COPY, FLAG_FLIP,
+    FLAG_OPAQUE, FLAG_PREMULT, FLAG_SWIZZLE,
 };
 use crate::engine::media::MediaRuntime;
 use crate::engine::output::{
@@ -536,6 +537,7 @@ pub struct Engine {
     preview_dirty: bool,
     browser_seen: HashMap<String, u64>,
     output_fps: crate::metrics::OutputFps,
+    yuv_converters: HashMap<(u32, u32, YuvFormat), YuvFrameConverter>,
     gl: Rc<GlEngine>,
 }
 
@@ -770,6 +772,7 @@ impl Engine {
             preview_dirty: true,
             browser_seen: HashMap::new(),
             output_fps: crate::metrics::OutputFps::default(),
+            yuv_converters: HashMap::new(),
             gl,
         };
         engine.audio.refresh_defaults();
@@ -2559,39 +2562,63 @@ impl Engine {
                     ..
                 }) if state.segment.is_some()
             );
-        let mut need_own_rec = false;
-        let mut need_shared = false;
+        let mut own_spec: Option<YuvConversionSpec> = None;
+        let mut shared_spec: Option<YuvConversionSpec> = None;
         if let Some(rec) = self.recording.as_mut() {
             if let RecordingMode::Own(handle) = &mut rec.mode {
                 if handle.should_emit_frame(canvas_fps) {
-                    need_own_rec = true;
+                    own_spec = Some(handle.conversion);
                 }
             }
         }
         if shared_consumer {
             if let Some(encoder) = self.shared_encoder.as_mut() {
                 if encoder.should_emit_frame(canvas_fps) {
-                    need_shared = true;
+                    shared_spec = Some(encoder.spec().conversion());
                 }
             }
         }
-        if need_own_rec || need_shared {
-            let pw = self.program_target.width;
-            let ph = self.program_target.height;
-            let mut buf = vec![0u8; (pw * ph * 4) as usize];
-            if self.gl.read_target(&self.program_target, &mut buf) {
+        if own_spec.is_some() || shared_spec.is_some() {
+            let gl = Rc::clone(&self.gl);
+            let mut frames: HashMap<YuvConversionSpec, Arc<Vec<u8>>> = HashMap::new();
+            for spec in [own_spec, shared_spec].into_iter().flatten() {
+                if frames.contains_key(&spec) {
+                    continue;
+                }
+                let key = (spec.width, spec.height, spec.format);
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.yuv_converters.entry(key)
+                {
+                    if let Some(converter) =
+                        YuvFrameConverter::new(&gl, spec.width, spec.height, spec.format)
+                    {
+                        entry.insert(converter);
+                    }
+                }
+                let converted = self
+                    .yuv_converters
+                    .get(&key)
+                    .and_then(|converter| converter.convert(&gl, &self.program_target, &spec));
+                if let Some(buf) = converted {
+                    frames.insert(spec, Arc::new(buf));
+                }
+            }
+            if !frames.is_empty() {
                 self.output_fps.record(now);
-                let frame = Arc::new(buf);
-                if need_own_rec {
+            }
+            if let Some(spec) = own_spec {
+                if let Some(frame) = frames.get(&spec).cloned() {
                     if let Some(RecordingHandle {
                         mode: RecordingMode::Own(handle),
                         ..
                     }) = self.recording.as_ref()
                     {
-                        handle.send_video(frame.clone());
+                        handle.send_video(frame);
                     }
                 }
-                if need_shared {
+            }
+            if let Some(spec) = shared_spec {
+                if let Some(frame) = frames.get(&spec).cloned() {
                     if let Some(encoder) = self.shared_encoder.as_ref() {
                         encoder.send_video(frame);
                     }
@@ -3333,6 +3360,7 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ColorRange, ColorSpace, ScaleFilter};
 
     #[test]
     fn preview_dims_fits_box_and_caps_to_canvas() {
@@ -3486,6 +3514,77 @@ mod tests {
         gl.texture_destroy(red_tex);
         gl.texture_destroy(blue_tex);
         gl.texture_destroy(imported);
+    }
+
+    #[test]
+    fn gpu_yuv_conversion_preserves_orientation_and_color() {
+        let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+            "/dev/dri/renderD129"
+        } else {
+            "/dev/dri/renderD128"
+        };
+        let Ok(gl) = GlEngine::new(render_node) else {
+            return;
+        };
+        gl.make_current();
+        let src = gl.target_new(4, 4);
+        let red = [255u8, 0, 0, 255];
+        let blue = [0u8, 0, 255, 255];
+        let red_tex = gl.texture_create(1, 1, &red);
+        let blue_tex = gl.texture_create(1, 1, &blue);
+        gl.bind_target(Some(&src));
+        gl.clear(0.0, 0.0, 0.0, 1.0);
+        gl.draw_texture(
+            &src,
+            red_tex,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            4.0,
+            2.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_OPAQUE,
+            1.0,
+        );
+        gl.draw_texture(
+            &src,
+            blue_tex,
+            1.0,
+            1.0,
+            0.0,
+            2.0,
+            4.0,
+            2.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_OPAQUE,
+            1.0,
+        );
+        let spec = YuvConversionSpec {
+            width: 4,
+            height: 4,
+            format: YuvFormat::Nv12,
+            color_space: ColorSpace::Bt709,
+            color_range: ColorRange::Limited,
+            scale_filter: ScaleFilter::Bilinear,
+        };
+        let converter = YuvFrameConverter::new(&gl, 4, 4, YuvFormat::Nv12).unwrap();
+        let frame = converter.convert(&gl, &src, &spec).unwrap();
+        assert_eq!(frame.len(), 4 * 4 * 3 / 2);
+        assert_eq!(frame[0], 63, "top red luma");
+        assert_eq!(frame[12], 32, "bottom blue luma");
+        assert_eq!(frame[16], 102, "red Cb");
+        assert_eq!(frame[17], 240, "red Cr");
+        gl.texture_destroy(red_tex);
+        gl.texture_destroy(blue_tex);
     }
 
     #[test]

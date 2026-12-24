@@ -1,6 +1,8 @@
 use crate::config::{
-    recording_directory, EncoderCodec, EncoderConfig, EncoderOutput, Profile, RecordingConfig,
+    recording_directory, ColorRange, ColorSpace, EncoderCodec, EncoderConfig, EncoderOutput,
+    Profile, RecordingConfig,
 };
+use crate::engine::gl::{YuvConversionSpec, YuvFormat};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -32,6 +34,7 @@ pub struct OutputHandle {
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     pub paused_flag: Arc<AtomicBool>,
     pub fps: u32,
+    pub conversion: YuvConversionSpec,
     pub frame_accumulator: f64,
     threads: Vec<JoinHandle<()>>,
     child: Child,
@@ -226,6 +229,46 @@ fn normalize_codec(codec: &str) -> &'static str {
     EncoderCodec::from_id(codec).ffmpeg_name()
 }
 
+fn yuv_format_for(codec: EncoderCodec) -> YuvFormat {
+    if codec == EncoderCodec::LibX264 {
+        YuvFormat::I420
+    } else {
+        YuvFormat::Nv12
+    }
+}
+
+fn pixel_format_name(format: YuvFormat) -> &'static str {
+    match format {
+        YuvFormat::Nv12 => "nv12",
+        YuvFormat::I420 => "yuv420p",
+    }
+}
+
+fn append_color_metadata_args(
+    args: &mut Vec<String>,
+    color_space: ColorSpace,
+    color_range: ColorRange,
+) {
+    let (space, primaries, trc) = match color_space {
+        ColorSpace::Bt709 => ("bt709", "bt709", "bt709"),
+        ColorSpace::Bt601 => ("smpte170m", "smpte170m", "smpte170m"),
+    };
+    let range = match color_range {
+        ColorRange::Limited => "tv",
+        ColorRange::Full => "pc",
+    };
+    args.extend([
+        "-color_range".to_string(),
+        range.to_string(),
+        "-colorspace".to_string(),
+        space.to_string(),
+        "-color_primaries".to_string(),
+        primaries.to_string(),
+        "-color_trc".to_string(),
+        trc.to_string(),
+    ]);
+}
+
 struct CodecArgs<'a> {
     codec: &'a str,
     recording: bool,
@@ -334,7 +377,7 @@ fn append_video_codec_args(args: &mut Vec<String>, spec: CodecArgs<'_>) {
             }
         }
     }
-    args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+    append_color_metadata_args(args, resolved.color_space, resolved.color_range);
     if spec.recording && encoder_codec == EncoderCodec::HevcNvenc {
         args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
     }
@@ -373,8 +416,6 @@ fn resolve_fps(configured: u32, canvas_fps: u32) -> u32 {
 
 #[derive(Clone, Debug)]
 pub struct VideoSpec {
-    pub in_w: u32,
-    pub in_h: u32,
     pub out_w: u32,
     pub out_h: u32,
     pub fps: u32,
@@ -391,8 +432,6 @@ impl VideoSpec {
         let in_w = canvas.width.max(2);
         let in_h = canvas.height.max(2);
         Self {
-            in_w,
-            in_h,
             out_w: resolve_output_dimension(stream.width, in_w, MIN_OUTPUT_WIDTH),
             out_h: resolve_output_dimension(stream.height, in_h, MIN_OUTPUT_HEIGHT),
             fps: resolve_fps(stream.fps, canvas.fps),
@@ -406,6 +445,42 @@ impl VideoSpec {
     pub fn is_hevc(&self) -> bool {
         self.codec == "hevc_nvenc"
     }
+
+    pub fn conversion(&self) -> YuvConversionSpec {
+        let codec = EncoderCodec::from_id(&self.codec);
+        let resolved = self.encoder.resolved(codec, EncoderOutput::Streaming);
+        YuvConversionSpec {
+            width: self.out_w,
+            height: self.out_h,
+            format: yuv_format_for(codec),
+            color_space: resolved.color_space,
+            color_range: resolved.color_range,
+            scale_filter: resolved.scale_filter,
+        }
+    }
+}
+
+fn recording_video(profile: &Profile) -> (YuvConversionSpec, u32) {
+    let rec = &profile.recording;
+    let canvas = &profile.canvas;
+    let in_w = canvas.width.max(2);
+    let in_h = canvas.height.max(2);
+    let out_w = resolve_output_dimension(rec.width, in_w, MIN_OUTPUT_WIDTH);
+    let out_h = resolve_output_dimension(rec.height, in_h, MIN_OUTPUT_HEIGHT);
+    let fps = resolve_fps(rec.fps, canvas.fps);
+    let codec = EncoderCodec::from_id(&rec.codec);
+    let resolved = rec.encoder.resolved(codec, EncoderOutput::Recording);
+    (
+        YuvConversionSpec {
+            width: out_w,
+            height: out_h,
+            format: yuv_format_for(codec),
+            color_space: resolved.color_space,
+            color_range: resolved.color_range,
+            scale_filter: resolved.scale_filter,
+        },
+        fps,
+    )
 }
 
 pub fn validate_stream_url(profile: &Profile) -> Result<(), String> {
@@ -820,6 +895,8 @@ fn encoder_reader_loop(
 }
 
 fn encoder_args(spec: &VideoSpec) -> Vec<String> {
+    let codec = EncoderCodec::from_id(&spec.codec);
+    let resolved = spec.encoder.resolved(codec, EncoderOutput::Streaming);
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -827,20 +904,14 @@ fn encoder_args(spec: &VideoSpec) -> Vec<String> {
         "-f".into(),
         "rawvideo".into(),
         "-pixel_format".into(),
-        "rgba".into(),
+        pixel_format_name(spec.conversion().format).into(),
         "-video_size".into(),
-        format!("{}x{}", spec.in_w, spec.in_h),
+        format!("{}x{}", spec.out_w, spec.out_h),
         "-framerate".into(),
         spec.fps.to_string(),
-        "-i".into(),
-        "pipe:0".into(),
     ];
-    if spec.out_w != spec.in_w || spec.out_h != spec.in_h {
-        args.extend([
-            "-vf".into(),
-            format!("scale={}:{}:flags=bicubic", spec.out_w, spec.out_h),
-        ]);
-    }
+    append_color_metadata_args(&mut args, resolved.color_space, resolved.color_range);
+    args.extend(["-i".into(), "pipe:0".into()]);
     append_video_codec_args(
         &mut args,
         CodecArgs {
@@ -1392,12 +1463,9 @@ pub fn start_recording(
     track_channels: Vec<(String, String)>, // (id, name) for optional separate tracks
 ) -> Result<OutputHandle, String> {
     let rec = &profile.recording;
-    let canvas = &profile.canvas;
-    let in_w = canvas.width.max(2);
-    let in_h = canvas.height.max(2);
-    let out_w = resolve_output_dimension(rec.width, in_w, MIN_OUTPUT_WIDTH);
-    let out_h = resolve_output_dimension(rec.height, in_h, MIN_OUTPUT_HEIGHT);
-    let fps = resolve_fps(rec.fps, canvas.fps);
+    let (conversion, fps) = recording_video(profile);
+    let out_w = conversion.width;
+    let out_h = conversion.height;
 
     let dir = recording_directory(rec);
     fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
@@ -1413,6 +1481,10 @@ pub fn start_recording(
     };
     let audio_inputs = 1 + tracks.len();
 
+    let encoder_codec = EncoderCodec::from_id(&rec.codec);
+    let resolved = rec
+        .encoder
+        .resolved(encoder_codec, EncoderOutput::Recording);
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1420,14 +1492,14 @@ pub fn start_recording(
         "-f".into(),
         "rawvideo".into(),
         "-pixel_format".into(),
-        "rgba".into(),
+        pixel_format_name(conversion.format).into(),
         "-video_size".into(),
-        format!("{in_w}x{in_h}"),
+        format!("{out_w}x{out_h}"),
         "-framerate".into(),
         fps.to_string(),
-        "-i".into(),
-        "pipe:0".into(),
     ];
+    append_color_metadata_args(&mut args, resolved.color_space, resolved.color_range);
+    args.extend(["-i".into(), "pipe:0".into()]);
     for i in 0..audio_inputs {
         args.extend([
             "-f".into(),
@@ -1441,9 +1513,6 @@ pub fn start_recording(
         ]);
     }
     args.extend(["-map".into(), "0:v:0".into()]);
-    if out_w != in_w || out_h != in_h {
-        args.extend(["-vf".into(), format!("scale={out_w}:{out_h}:flags=bicubic")]);
-    }
     append_video_codec_args(
         &mut args,
         CodecArgs {
@@ -1551,6 +1620,7 @@ pub fn start_recording(
         audio_txs,
         paused_flag,
         fps,
+        conversion,
         frame_accumulator: 0.0,
         threads,
         child,
@@ -1592,7 +1662,9 @@ pub fn unique_recording_path(dir: &Path, rec: &RecordingConfig) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EncoderAq, EncoderMultipass, EncoderPreset, EncoderProfile, EncoderTune};
+    use crate::config::{
+        EncoderAq, EncoderMultipass, EncoderPreset, EncoderProfile, EncoderTune, ScaleFilter,
+    };
 
     fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         args.iter()
@@ -1666,6 +1738,54 @@ mod tests {
     }
 
     #[test]
+    fn encoder_args_feed_yuv_at_output_resolution_with_color_tags() {
+        let mut profile = Profile::default();
+        profile.canvas.width = 1920;
+        profile.canvas.height = 1080;
+        profile.stream.codec = "h264_nvenc".to_string();
+        profile.stream.width = 1280;
+        profile.stream.height = 720;
+        profile.stream.fps = 30;
+        let spec = VideoSpec::for_stream(&profile);
+        assert_eq!(spec.conversion().format, YuvFormat::Nv12);
+        assert_eq!(spec.conversion().width, 1280);
+        assert_eq!(spec.conversion().height, 720);
+        let args = encoder_args(&spec);
+        assert_eq!(arg_value(&args, "-f"), Some("rawvideo"));
+        assert_eq!(arg_value(&args, "-pixel_format"), Some("nv12"));
+        assert_eq!(arg_value(&args, "-video_size"), Some("1280x720"));
+        assert!(!args.iter().any(|a| a == "-vf"));
+        assert!(!args.iter().any(|a| a == "-pix_fmt"));
+        assert_eq!(arg_value(&args, "-colorspace"), Some("bt709"));
+        assert_eq!(arg_value(&args, "-color_primaries"), Some("bt709"));
+        assert_eq!(arg_value(&args, "-color_trc"), Some("bt709"));
+        assert_eq!(arg_value(&args, "-color_range"), Some("tv"));
+
+        profile.stream.codec = "libx264".to_string();
+        profile.stream.encoder.color_space = Some(ColorSpace::Bt601);
+        profile.stream.encoder.color_range = Some(ColorRange::Full);
+        profile.stream.encoder.scale_filter = Some(ScaleFilter::Area);
+        let spec = VideoSpec::for_stream(&profile);
+        let spec_conversion = spec.conversion();
+        assert_eq!(spec_conversion.format, YuvFormat::I420);
+        assert_eq!(spec_conversion.color_space, ColorSpace::Bt601);
+        assert_eq!(spec_conversion.color_range, ColorRange::Full);
+        assert_eq!(spec_conversion.scale_filter, ScaleFilter::Area);
+        let args = encoder_args(&spec);
+        assert_eq!(arg_value(&args, "-pixel_format"), Some("yuv420p"));
+        assert_eq!(arg_value(&args, "-colorspace"), Some("smpte170m"));
+        assert_eq!(arg_value(&args, "-color_primaries"), Some("smpte170m"));
+        assert_eq!(arg_value(&args, "-color_trc"), Some("smpte170m"));
+        assert_eq!(arg_value(&args, "-color_range"), Some("pc"));
+
+        profile.stream.codec = "hevc_nvenc".to_string();
+        assert_eq!(
+            VideoSpec::for_stream(&profile).conversion().format,
+            YuvFormat::Nv12
+        );
+    }
+
+    #[test]
     fn encoder_args_apply_configured_options_per_codec() {
         let hevc_config = EncoderConfig {
             preset: Some(EncoderPreset::P7),
@@ -1675,6 +1795,7 @@ mod tests {
             multipass: Some(EncoderMultipass::Qres),
             lookahead: Some(24),
             aq: Some(EncoderAq::SpatialTemporal),
+            ..Default::default()
         };
         let hevc = encode_args("hevc_nvenc", true, 20, &hevc_config);
         assert_eq!(arg_value(&hevc, "-preset"), Some("p7"));
@@ -1694,6 +1815,7 @@ mod tests {
             multipass: Some(EncoderMultipass::Fullres),
             lookahead: Some(16),
             aq: Some(EncoderAq::Spatial),
+            ..Default::default()
         };
         let h264 = encode_args("h264_nvenc", false, 0, &h264_config);
         assert_eq!(arg_value(&h264, "-preset"), Some("p5"));
@@ -1712,6 +1834,7 @@ mod tests {
             multipass: Some(EncoderMultipass::Fullres),
             lookahead: Some(40),
             aq: Some(EncoderAq::DarkBias),
+            ..Default::default()
         };
         let recording = encode_args("libx264", true, 18, &x264);
         assert_eq!(arg_value(&recording, "-preset"), Some("slow"));
@@ -1768,7 +1891,7 @@ mod tests {
         let handle = start_recording(&profile, Vec::new()).unwrap();
         let OutputKind::Recording { path } = &handle.kind;
         let path = path.clone();
-        let frame = Arc::new(vec![128u8; 320 * 180 * 4]);
+        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for i in 0..15 {
             handle.send_video(frame.clone());
@@ -1799,8 +1922,6 @@ mod tests {
 
     fn shared_test_spec() -> VideoSpec {
         VideoSpec {
-            in_w: 320,
-            in_h: 180,
             out_w: 320,
             out_h: 180,
             fps: 20,
@@ -1841,7 +1962,7 @@ mod tests {
         let encoder = SharedVideoEncoder::new(shared_test_spec()).unwrap();
         let sink = start_shared_recording_sink(&rec, Vec::new(), &encoder, 1).unwrap();
         let path = sink.path.clone();
-        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for _ in 0..45 {
             encoder.send_video(frame.clone());
@@ -1877,7 +1998,7 @@ mod tests {
         let spec = VideoSpec::for_stream(&profile);
         let encoder = SharedVideoEncoder::new(spec).unwrap();
         let sink = spawn_stream_sink(&profile, "", &encoder, 3).unwrap();
-        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for _ in 0..45 {
             encoder.send_video(frame.clone());
@@ -1914,7 +2035,7 @@ mod tests {
         let sink = start_shared_recording_sink(&rec, tracks, &encoder, 4).unwrap();
         let path = sink.path.clone();
         assert_eq!(sink.audio_txs.len(), 3);
-        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for _ in 0..45 {
             encoder.send_video(frame.clone());
@@ -1954,7 +2075,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let rec = shared_test_config(&dir);
         let encoder = SharedVideoEncoder::new(shared_test_spec()).unwrap();
-        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
         for _ in 0..25 {
             encoder.send_video(frame.clone());
             thread::sleep(Duration::from_millis(8));
@@ -1997,7 +2118,7 @@ mod tests {
         profile.stream.keyframe_seconds = 1;
         let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
         let first = spawn_stream_sink(&profile, "", &encoder, 11).unwrap();
-        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for _ in 0..25 {
             encoder.send_video(frame.clone());
@@ -2039,7 +2160,7 @@ mod tests {
         let ladder = bitrate_ladder_kbps(profile.stream.bitrate_kbps);
         assert_eq!(ladder, vec![500, 400, 300]);
 
-        let frame = Arc::new(vec![96u8; 320 * 180 * 4]);
+        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
         let first = spawn_stream_sink(&profile, "", &encoder, 21).unwrap();
