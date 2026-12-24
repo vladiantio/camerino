@@ -4,20 +4,21 @@ use crate::config::{
 };
 use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{YuvConversionSpec, YuvFormat};
+use crate::engine::rtmp::{self, RtmpPump, RtmpShared, RtmpTarget};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-type SpawnOutput = (Child, Option<ChildStdin>, Vec<File>, Vec<JoinHandle<()>>);
+type SpawnOutput = (Child, Option<ChildStdin>, Option<ChildStdout>, Vec<File>);
 type VideoChannel = (SyncSender<Arc<VideoFrame>>, Receiver<Arc<VideoFrame>>);
 
 #[derive(Clone, Debug)]
@@ -138,37 +139,10 @@ fn write_f32_block(file: &mut File, block: &[f32]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
-fn redact_secret(text: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        text.to_string()
-    } else {
-        text.replace(secret, "***")
-    }
-}
-
-fn pump_redacted_stderr(mut stderr: ChildStderr, secret: String) {
-    let mut reader = BufReader::new(&mut stderr);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&buf);
-                let redacted = redact_secret(&text, &secret);
-                let mut err = io::stderr().lock();
-                let _ = err.write_all(redacted.as_bytes());
-                let _ = err.flush();
-            }
-            Err(_) => break,
-        }
-    }
-}
-
 fn spawn_ffmpeg(
     args: &[String],
     pipe_count: usize,
-    redact: Option<&str>,
+    capture_stdout: bool,
 ) -> Result<SpawnOutput, String> {
     let mut read_ends: Vec<OwnedFd> = Vec::new();
     let mut write_ends: Vec<File> = Vec::new();
@@ -178,15 +152,15 @@ fn spawn_ffmpeg(
         write_ends.push(w);
     }
     let raw_fds: Vec<RawFd> = read_ends.iter().map(|fd| fd.as_raw_fd()).collect();
-    let redact = redact.filter(|s| !s.is_empty()).map(|s| s.to_string());
     let mut cmd = Command::new("ffmpeg");
     cmd.args(args);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::null());
-    if redact.is_some() {
-        cmd.stderr(Stdio::piped());
+    cmd.stdin(Stdio::piped());
+    if capture_stdout {
+        cmd.stdout(Stdio::piped());
     } else {
-        cmd.stderr(Stdio::inherit());
+        cmd.stdout(Stdio::null());
     }
+    cmd.stderr(Stdio::inherit());
     unsafe {
         cmd.pre_exec(move || {
             let mut saved: Vec<RawFd> = Vec::with_capacity(raw_fds.len());
@@ -215,15 +189,12 @@ fn spawn_ffmpeg(
         .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
     drop(read_ends);
     let stdin = child.stdin.take();
-    let mut log_threads = Vec::new();
-    if let (Some(secret), Some(stderr)) = (redact, child.stderr.take()) {
-        let handle = thread::Builder::new()
-            .name("camerino-ffmpeg-stderr".into())
-            .spawn(move || pump_redacted_stderr(stderr, secret))
-            .map_err(|e| format!("thread spawn failed: {e}"))?;
-        log_threads.push(handle);
-    }
-    Ok((child, stdin, write_ends, log_threads))
+    let stdout = if capture_stdout {
+        child.stdout.take()
+    } else {
+        None
+    };
+    Ok((child, stdin, stdout, write_ends))
 }
 
 fn normalize_codec(codec: &str) -> &'static str {
@@ -485,31 +456,7 @@ fn recording_video(profile: &Profile) -> (YuvConversionSpec, u32) {
 }
 
 pub fn validate_stream_url(profile: &Profile) -> Result<(), String> {
-    if profile.stream.url.trim().is_empty() {
-        Err("Stream URL is not configured".to_string())
-    } else {
-        Ok(())
-    }
-}
-
-fn build_stream_target(
-    profile: &Profile,
-    stream_key: &str,
-) -> Result<(String, Option<String>), String> {
-    validate_stream_url(profile)?;
-    let url = profile.stream.url.trim();
-    let key = stream_key.trim();
-    let target = if key.is_empty() {
-        url.to_string()
-    } else {
-        format!("{}/{}", url.trim_end_matches('/'), key)
-    };
-    let redact = if key.is_empty() {
-        None
-    } else {
-        Some(key.to_string())
-    };
-    Ok((target, redact))
+    rtmp::validate_url(&profile.stream.url)
 }
 
 const TS_CHUNK_QUEUE: usize = 64;
@@ -1135,6 +1082,7 @@ pub struct StreamSinkHandle {
     progress: SinkProgress,
     metrics: Arc<SinkMetrics>,
     ts_writer: Option<TsSinkWriter>,
+    rtmp: RtmpPump,
     threads: Vec<JoinHandle<()>>,
     child: Child,
 }
@@ -1161,9 +1109,12 @@ impl StreamSinkHandle {
         })
     }
 
-    /// Returns an error when the ffmpeg process exited or stopped consuming
-    /// the video pipe for longer than `stall_timeout`.
+    /// Returns an error when the ffmpeg process exited, the RTMP connection
+    /// failed, or the video pipe stalled for longer than `stall_timeout`.
     pub fn check_health(&mut self, now: Instant, stall_timeout: Duration) -> Result<(), String> {
+        if let Some(reason) = self.rtmp.error() {
+            return Err(reason);
+        }
         match self.child.try_wait() {
             Ok(Some(status)) => return Err(format!("ffmpeg exited with status {status}")),
             Err(e) => return Err(format!("ffmpeg wait failed: {e}")),
@@ -1171,7 +1122,7 @@ impl StreamSinkHandle {
         }
         if self.progress.stalled(now, stall_timeout) {
             return Err(format!(
-                "no video written to ffmpeg for {}s",
+                "no video written to stream sink for {}s",
                 stall_timeout.as_secs()
             ));
         }
@@ -1191,6 +1142,7 @@ impl StreamSinkHandle {
     fn stop_impl(&mut self, encoder: &SharedVideoEncoder, kill_first: bool) {
         encoder.detach_sink(self.sink_id);
         self.audio_txs.clear();
+        self.rtmp.shutdown();
         if kill_first {
             let _ = self.child.kill();
         }
@@ -1201,6 +1153,7 @@ impl StreamSinkHandle {
             let _ = handle.join();
         }
         wait_child_exit(&mut self.child, Duration::from_secs(5));
+        self.rtmp.join();
     }
 }
 
@@ -1210,8 +1163,29 @@ pub fn spawn_stream_sink(
     encoder: &SharedVideoEncoder,
     sink_id: u64,
 ) -> Result<StreamSinkHandle, String> {
+    spawn_stream_sink_inner(profile, stream_key, encoder, sink_id, None)
+}
+
+#[cfg(test)]
+fn spawn_stream_sink_with_database(
+    profile: &Profile,
+    stream_key: &str,
+    encoder: &SharedVideoEncoder,
+    sink_id: u64,
+    database: &gio::TlsDatabase,
+) -> Result<StreamSinkHandle, String> {
+    spawn_stream_sink_inner(profile, stream_key, encoder, sink_id, Some(database))
+}
+
+fn spawn_stream_sink_inner(
+    profile: &Profile,
+    stream_key: &str,
+    encoder: &SharedVideoEncoder,
+    sink_id: u64,
+    tls_database: Option<&gio::TlsDatabase>,
+) -> Result<StreamSinkHandle, String> {
     let stream = &profile.stream;
-    let (target, redact) = build_stream_target(profile, stream_key)?;
+    let target: RtmpTarget = rtmp::parse_target(&profile.stream.url, stream_key)?;
     // The TS input starts on a keyframe, so skip ffmpeg's large probe window to keep the sink live.
     let args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -1257,11 +1231,20 @@ pub fn spawn_stream_sink(
         "flv".into(),
         "-flvflags".into(),
         "no_duration_filesize".into(),
-        "-y".into(),
-        target,
+        "pipe:1".into(),
     ];
-    let (child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, 1, redact.as_deref())?;
+    let (mut child, stdin, stdout, write_ends) = spawn_ffmpeg(&args, 1, true)?;
     let stdin = stdin.ok_or_else(|| "Stream video pipe missing".to_string())?;
+    let flv_stdout = stdout.ok_or_else(|| "Stream FLV pipe missing".to_string())?;
+    let shared = Arc::new(RtmpShared::new(stream_key.trim().to_string()));
+    let rtmp = match rtmp::spawn_flv_rtmp_pump(target, flv_stdout, shared, tls_database.cloned()) {
+        Ok(pump) => pump,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("thread spawn failed: {e}"));
+        }
+    };
     let (client, writer) = spawn_ts_sink(stdin)?;
     let gate = client.started.clone();
     let started = client.started.clone();
@@ -1290,7 +1273,6 @@ pub fn spawn_stream_sink(
                 .map_err(|e| format!("thread spawn failed: {e}"))?,
         );
     }
-    threads.extend(log_threads);
     Ok(StreamSinkHandle {
         sink_id,
         audio_txs,
@@ -1298,6 +1280,7 @@ pub fn spawn_stream_sink(
         progress,
         metrics,
         ts_writer: Some(writer),
+        rtmp,
         threads,
         child,
     })
@@ -1418,7 +1401,7 @@ pub fn start_shared_recording_sink(
         path.to_string_lossy().into_owned(),
     ]);
 
-    let (mut child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, audio_inputs, None)?;
+    let (mut child, stdin, _stdout, write_ends) = spawn_ffmpeg(&args, audio_inputs, false)?;
     if let Ok(Some(status)) = child.try_wait() {
         return Err(format!("ffmpeg exited immediately with status {status}"));
     }
@@ -1448,7 +1431,6 @@ pub fn start_shared_recording_sink(
                 .map_err(|e| format!("thread spawn failed: {e}"))?,
         );
     }
-    threads.extend(log_threads);
     Ok(SharedRecordingSink {
         path,
         audio_txs,
@@ -1567,7 +1549,7 @@ pub fn start_recording(
         path.to_string_lossy().into_owned(),
     ]);
 
-    let (mut child, stdin, write_ends, log_threads) = spawn_ffmpeg(&args, audio_inputs, None)?;
+    let (mut child, stdin, _stdout, write_ends) = spawn_ffmpeg(&args, audio_inputs, false)?;
     let paused_flag = Arc::new(AtomicBool::new(false));
     let (video_tx, video_rx): VideoChannel = sync_channel(2);
     let mut threads = Vec::new();
@@ -1607,7 +1589,6 @@ pub fn start_recording(
                 .map_err(|e| format!("thread spawn failed: {e}"))?,
         );
     }
-    threads.extend(log_threads);
     if let Ok(Some(status)) = child.try_wait() {
         return Err(format!("ffmpeg exited immediately with status {status}"));
     }
@@ -1666,6 +1647,74 @@ mod tests {
     use crate::config::{
         EncoderAq, EncoderMultipass, EncoderPreset, EncoderProfile, EncoderTune, ScaleFilter,
     };
+    use crate::engine::rtmp::test_server::{ca_cert_path, ConnRecord, FakeRtmpServer, ServerMode};
+    use gio::prelude::*;
+
+    fn stream_test_profile(url: String) -> Profile {
+        let mut profile = Profile::default();
+        profile.canvas.width = 320;
+        profile.canvas.height = 180;
+        profile.canvas.fps = 20;
+        profile.stream.url = url;
+        profile.stream.codec = "libx264".to_string();
+        profile.stream.bitrate_kbps = 500;
+        profile.stream.keyframe_seconds = 1;
+        profile
+    }
+
+    fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        condition()
+    }
+
+    fn append_flv_tag(out: &mut Vec<u8>, tag_type: u8, timestamp: u32, data: &[u8]) {
+        out.push(tag_type);
+        let size = data.len() as u32;
+        out.push(((size >> 16) & 0xff) as u8);
+        out.push(((size >> 8) & 0xff) as u8);
+        out.push((size & 0xff) as u8);
+        out.push(((timestamp >> 16) & 0xff) as u8);
+        out.push(((timestamp >> 8) & 0xff) as u8);
+        out.push((timestamp & 0xff) as u8);
+        out.push(((timestamp >> 24) & 0xff) as u8);
+        out.extend_from_slice(&[0u8, 0, 0]);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&(11 + size).to_be_bytes());
+    }
+
+    fn build_flv_from_record(record: &ConnRecord) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FLV");
+        out.push(1);
+        out.push(0x05);
+        out.extend_from_slice(&9u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        for payload in &record.script {
+            let prefix = [
+                0x02, 0x00, 0x0d, b'@', b's', b'e', b't', b'D', b'a', b't', b'a', b'F', b'r', b'a',
+                b'm', b'e',
+            ];
+            let data = if payload.starts_with(&prefix) {
+                &payload[prefix.len()..]
+            } else {
+                &payload[..]
+            };
+            append_flv_tag(&mut out, 18, 0, data);
+        }
+        for (timestamp, data) in &record.audio {
+            append_flv_tag(&mut out, 8, *timestamp, data);
+        }
+        for (timestamp, data) in &record.video {
+            append_flv_tag(&mut out, 9, *timestamp, data);
+        }
+        out
+    }
 
     fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         args.iter()
@@ -1860,15 +1909,6 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_stderr_redacts_stream_key() {
-        let line = "Error opening output rtmp://host/app/super-secret-key: Connection refused";
-        let redacted = redact_secret(line, "super-secret-key");
-        assert!(!redacted.contains("super-secret-key"));
-        assert!(redacted.contains("rtmp://host/app/***"));
-        assert_eq!(redact_secret("plain line", ""), "plain line");
-    }
-
-    #[test]
     fn zero_configured_fps_follows_canvas() {
         assert_eq!(resolve_fps(0, 60), 60);
         assert_eq!(resolve_fps(0, 0), 1);
@@ -1980,39 +2020,93 @@ mod tests {
     }
 
     #[test]
-    fn shared_stream_sink_copies_encoded_video_to_flv() {
-        let dir = std::env::temp_dir().join(format!(
-            "camerino-shared-stream-test-{}",
-            std::process::id()
-        ));
+    fn shared_stream_sink_sends_flv_tags_over_rtmp_without_exposing_key() {
+        let server = FakeRtmpServer::start(ServerMode::Normal);
+        let profile = stream_test_profile(server.url("live/app"));
+        let key = "super-secret-stream-key";
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let sink = spawn_stream_sink(&profile, key, &encoder, 3).unwrap();
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let audio = vec![0.0f32; 960 * 2];
+        let pid = sink.child.id();
+        for i in 0..60 {
+            encoder.send_video(frame.clone());
+            let _ = sink.audio_txs[0].send(audio.clone());
+            if i == 5 {
+                let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let cmdline = String::from_utf8_lossy(&cmdline);
+                assert!(!cmdline.contains(key), "stream key leaked in ffmpeg argv");
+                assert!(
+                    !cmdline.contains("rtmp://"),
+                    "RTMP URL leaked in ffmpeg argv"
+                );
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                server.connections().first().is_some_and(|record| {
+                    !record.script.is_empty()
+                        && !record.video.is_empty()
+                        && !record.audio.is_empty()
+                        && record.ping_responses > 0
+                        && record.acks > 0
+                })
+            }),
+            "server did not receive script, audio, video, ping response and ack"
+        );
+        sink.stop(&encoder);
+        encoder.stop();
+
+        let connections = server.connections();
+        assert!(!connections.is_empty());
+        let record = &connections[0];
+        assert_eq!(record.app, "live/app");
+        assert!(record.tc_url.ends_with("/live/app"));
+        assert_eq!(record.publish_name, key);
+        assert!(record
+            .script
+            .iter()
+            .any(|payload| payload.windows(13).any(|w| w == b"@setDataFrame")
+                && payload.windows(10).any(|w| w == b"onMetaData")));
+        assert!(record.ping_requests > 0);
+
+        let flv = build_flv_from_record(record);
+        let dir =
+            std::env::temp_dir().join(format!("camerino-rtmp-stream-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let out_path = dir.join("out.flv");
-        let mut profile = Profile::default();
-        profile.canvas.width = 320;
-        profile.canvas.height = 180;
-        profile.canvas.fps = 20;
-        profile.stream.url = out_path.to_string_lossy().into_owned();
-        profile.stream.codec = "libx264".to_string();
-        profile.stream.bitrate_kbps = 500;
-        profile.stream.keyframe_seconds = 1;
-        let spec = VideoSpec::for_stream(&profile);
-        let encoder = SharedVideoEncoder::new(spec).unwrap();
-        let sink = spawn_stream_sink(&profile, "", &encoder, 3).unwrap();
-        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
-        let audio = vec![0.0f32; 960 * 2];
-        for _ in 0..45 {
-            encoder.send_video(frame.clone());
-            let _ = sink.audio_txs[0].send(audio.clone());
-            thread::sleep(Duration::from_millis(8));
-        }
-        sink.stop(&encoder);
-        encoder.stop();
-        let len = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        fs::write(&out_path, &flv).unwrap();
         let frames = ffprobe_video_frames(&out_path);
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&out_path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let audio_streams = text.lines().filter(|line| line.trim() == "audio").count();
         let _ = fs::remove_dir_all(&dir);
-        assert!(len > 0, "shared stream output is empty");
-        assert!(frames > 0, "shared stream output has no video frames");
+        assert!(frames > 0, "reconstructed FLV has no video frames");
+        assert_eq!(audio_streams, 1, "expected one audio stream: {text}");
+    }
+
+    #[test]
+    fn stream_sink_url_validation_rejects_non_rtmp_urls() {
+        let mut profile = Profile::default();
+        profile.stream.url = "/tmp/out.flv".to_string();
+        assert!(validate_stream_url(&profile).is_err());
+        profile.stream.url = "http://host/app".to_string();
+        assert!(validate_stream_url(&profile).is_err());
+        profile.stream.url = "rtmp://host/app".to_string();
+        assert!(validate_stream_url(&profile).is_ok());
     }
 
     #[test]
@@ -2103,98 +2197,88 @@ mod tests {
 
     #[test]
     fn stream_sink_can_reattach_to_running_shared_encoder() {
-        let dir = std::env::temp_dir().join(format!(
-            "camerino-stream-reattach-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let mut profile = Profile::default();
-        profile.canvas.width = 320;
-        profile.canvas.height = 180;
-        profile.canvas.fps = 20;
-        profile.stream.url = dir.join("first.flv").to_string_lossy().into_owned();
-        profile.stream.codec = "libx264".to_string();
-        profile.stream.bitrate_kbps = 500;
-        profile.stream.keyframe_seconds = 1;
+        let server = FakeRtmpServer::start(ServerMode::Normal);
+        let profile = stream_test_profile(server.url("app"));
         let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
-        let first = spawn_stream_sink(&profile, "", &encoder, 11).unwrap();
+        let first = spawn_stream_sink(&profile, "first-key", &encoder, 11).unwrap();
         let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
-        for _ in 0..25 {
+        for _ in 0..30 {
             encoder.send_video(frame.clone());
             let _ = first.audio_txs[0].send(audio.clone());
             thread::sleep(Duration::from_millis(8));
         }
+        assert!(wait_for(Duration::from_secs(5), || {
+            server
+                .connections()
+                .first()
+                .is_some_and(|record| !record.video.is_empty())
+        }));
         first.abort(&encoder);
-        profile.stream.url = dir.join("second.flv").to_string_lossy().into_owned();
-        let second = spawn_stream_sink(&profile, "", &encoder, 12).unwrap();
+        let second = spawn_stream_sink(&profile, "second-key", &encoder, 12).unwrap();
         for _ in 0..45 {
             encoder.send_video(frame.clone());
             let _ = second.audio_txs[0].send(audio.clone());
             thread::sleep(Duration::from_millis(8));
         }
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                let connections = server.connections();
+                connections.len() >= 2
+                    && connections[1].publish_name == "second-key"
+                    && !connections[1].video.is_empty()
+            }),
+            "replacement stream sink received no video"
+        );
         second.stop(&encoder);
         encoder.stop();
-        let out_path = dir.join("second.flv");
-        let frames = ffprobe_video_frames(&out_path);
-        let _ = fs::remove_dir_all(&dir);
-        assert!(frames > 0, "replacement stream sink received no video");
     }
 
     #[test]
     fn encoder_restart_at_lower_ladder_rung_feeds_replacement_sink() {
-        let dir = std::env::temp_dir().join(format!(
-            "camerino-adaptive-restart-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let mut profile = Profile::default();
-        profile.canvas.width = 320;
-        profile.canvas.height = 180;
-        profile.canvas.fps = 20;
-        profile.stream.url = dir.join("first.flv").to_string_lossy().into_owned();
-        profile.stream.codec = "libx264".to_string();
-        profile.stream.bitrate_kbps = 500;
-        profile.stream.keyframe_seconds = 1;
+        let server = FakeRtmpServer::start(ServerMode::Normal);
+        let profile = stream_test_profile(server.url("app"));
         let ladder = bitrate_ladder_kbps(profile.stream.bitrate_kbps);
         assert_eq!(ladder, vec![500, 400, 300]);
 
         let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
-        let first = spawn_stream_sink(&profile, "", &encoder, 21).unwrap();
+        let first = spawn_stream_sink(&profile, "low-ladder-key", &encoder, 21).unwrap();
         for _ in 0..30 {
             encoder.send_video(frame.clone());
             let _ = first.audio_txs[0].send(audio.clone());
             thread::sleep(Duration::from_millis(8));
         }
+        assert!(wait_for(Duration::from_secs(5), || {
+            server
+                .connections()
+                .first()
+                .is_some_and(|record| !record.video.is_empty())
+        }));
         first.abort(&encoder);
         encoder.stop();
 
         let mut lower_spec = VideoSpec::for_stream(&profile);
         lower_spec.bitrate_kbps = ladder[1];
         let lower = SharedVideoEncoder::new(lower_spec).unwrap();
-        profile.stream.url = dir.join("second.flv").to_string_lossy().into_owned();
-        let second = spawn_stream_sink(&profile, "", &lower, 22).unwrap();
-        for _ in 0..40 {
+        let second = spawn_stream_sink(&profile, "low-ladder-key", &lower, 22).unwrap();
+        for _ in 0..45 {
             lower.send_video(frame.clone());
             let _ = second.audio_txs[0].send(audio.clone());
             thread::sleep(Duration::from_millis(8));
         }
-        second.stop(&lower);
-        lower.stop();
-        let first_path = dir.join("first.flv");
-        let second_path = dir.join("second.flv");
-        let first_frames = ffprobe_video_frames(&first_path);
-        let second_frames = ffprobe_video_frames(&second_path);
-        let _ = fs::remove_dir_all(&dir);
-        assert!(first_frames > 0, "initial stream sink received no video");
         assert!(
-            second_frames > 0,
+            wait_for(Duration::from_secs(5), || {
+                server
+                    .connections()
+                    .get(1)
+                    .is_some_and(|record| !record.video.is_empty())
+            }),
             "replacement lower-bitrate stream sink received no video"
         );
+        second.stop(&lower);
+        lower.stop();
     }
 
     #[test]
@@ -2221,22 +2305,10 @@ mod tests {
 
     #[test]
     fn stream_sink_health_reports_ffmpeg_exit() {
-        let dir = std::env::temp_dir().join(format!(
-            "camerino-stream-health-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let mut profile = Profile::default();
-        profile.canvas.width = 320;
-        profile.canvas.height = 180;
-        profile.canvas.fps = 20;
-        profile.stream.url = dir.join("out.flv").to_string_lossy().into_owned();
-        profile.stream.codec = "libx264".to_string();
-        profile.stream.bitrate_kbps = 500;
-        profile.stream.keyframe_seconds = 1;
+        let server = FakeRtmpServer::start(ServerMode::Normal);
+        let profile = stream_test_profile(server.url("app"));
         let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
-        let mut sink = spawn_stream_sink(&profile, "", &encoder, 7).unwrap();
+        let mut sink = spawn_stream_sink(&profile, "key", &encoder, 7).unwrap();
         sink.child.kill().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2250,6 +2322,159 @@ mod tests {
         }
         sink.abort(&encoder);
         encoder.stop();
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_sink_health_reports_connection_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let profile = stream_test_profile(format!("rtmp://127.0.0.1:{port}/app"));
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let mut sink = spawn_stream_sink(&profile, "key", &encoder, 8).unwrap();
+        let mut error = None;
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                match sink.check_health(Instant::now(), Duration::from_secs(10)) {
+                    Err(reason) => {
+                        error = Some(reason);
+                        true
+                    }
+                    Ok(()) => false,
+                }
+            }),
+            "connection failure was not reported"
+        );
+        let error = error.unwrap();
+        assert!(error.contains("RTMP"), "unexpected error: {error}");
+        sink.abort(&encoder);
+        encoder.stop();
+    }
+
+    #[test]
+    fn stream_sink_health_reports_server_close_after_publish() {
+        let server = FakeRtmpServer::start(ServerMode::CloseAfterPublish);
+        let profile = stream_test_profile(server.url("app"));
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let mut sink = spawn_stream_sink(&profile, "key", &encoder, 10).unwrap();
+        let mut error = None;
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                match sink.check_health(Instant::now(), Duration::from_secs(10)) {
+                    Err(reason) => {
+                        error = Some(reason);
+                        true
+                    }
+                    Ok(()) => false,
+                }
+            }),
+            "server close was not reported"
+        );
+        let error = error.unwrap();
+        assert!(
+            error.contains("RTMP connection closed") || error.contains("RTMP"),
+            "unexpected error: {error}"
+        );
+        sink.abort(&encoder);
+        encoder.stop();
+    }
+
+    #[test]
+    fn stream_sink_reports_publish_rejection_without_key() {
+        for mode in [
+            ServerMode::RejectPublishError,
+            ServerMode::RejectPublishStatus,
+        ] {
+            let server = FakeRtmpServer::start(mode);
+            let profile = stream_test_profile(server.url("app"));
+            let key = "top-secret-key-123";
+            let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+            let mut sink = spawn_stream_sink(&profile, key, &encoder, 9).unwrap();
+            let mut error = None;
+            assert!(
+                wait_for(Duration::from_secs(5), || {
+                    match sink.check_health(Instant::now(), Duration::from_secs(10)) {
+                        Err(reason) => {
+                            error = Some(reason);
+                            true
+                        }
+                        Ok(()) => false,
+                    }
+                }),
+                "publish rejection was not reported"
+            );
+            let error = error.unwrap();
+            assert!(
+                error.contains("RTMP publish rejected"),
+                "unexpected error: {error}"
+            );
+            assert!(error.contains("BadName"), "unexpected error: {error}");
+            assert!(!error.contains(key), "stream key leaked in error: {error}");
+            assert!(error.contains("***"), "expected redacted key: {error}");
+            sink.abort(&encoder);
+            encoder.stop();
+        }
+    }
+
+    #[test]
+    fn rtmp_stream_sink_works_over_tls_with_custom_ca() {
+        let server = FakeRtmpServer::start_tls(ServerMode::Normal);
+        let ca_path = ca_cert_path("trusted");
+        let file_db = gio::TlsFileDatabase::new(&ca_path).unwrap();
+        let database: gio::TlsDatabase = file_db.upcast();
+        let profile = stream_test_profile(server.url("app"));
+        let key = "tls-secret-key";
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let sink = spawn_stream_sink_with_database(&profile, key, &encoder, 31, &database).unwrap();
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let audio = vec![0.0f32; 960 * 2];
+        for _ in 0..50 {
+            encoder.send_video(frame.clone());
+            let _ = sink.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                server
+                    .connections()
+                    .first()
+                    .is_some_and(|record| !record.video.is_empty())
+            }),
+            "TLS stream sink delivered no video"
+        );
+        sink.stop(&encoder);
+        encoder.stop();
+        let _ = fs::remove_file(&ca_path);
+        let connections = server.connections();
+        assert_eq!(connections[0].publish_name, key);
+        assert!(!connections[0].audio.is_empty());
+    }
+
+    #[test]
+    fn rtmps_stream_sink_rejects_untrusted_certificate() {
+        let server = FakeRtmpServer::start_tls(ServerMode::Normal);
+        let profile = stream_test_profile(server.url("app"));
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let mut sink = spawn_stream_sink(&profile, "key", &encoder, 32).unwrap();
+        let mut error = None;
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                match sink.check_health(Instant::now(), Duration::from_secs(10)) {
+                    Err(reason) => {
+                        error = Some(reason);
+                        true
+                    }
+                    Ok(()) => false,
+                }
+            }),
+            "untrusted certificate was not rejected"
+        );
+        let error = error.unwrap();
+        assert!(
+            error.contains("RTMPS") || error.contains("TLS"),
+            "unexpected error: {error}"
+        );
+        sink.abort(&encoder);
+        encoder.stop();
     }
 }

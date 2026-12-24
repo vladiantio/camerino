@@ -3,6 +3,7 @@ pub mod gl;
 pub mod media;
 pub mod output;
 pub mod render_util;
+pub mod rtmp;
 pub mod stinger;
 
 use crate::audio::filter::SAMPLE_RATE;
