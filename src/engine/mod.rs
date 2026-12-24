@@ -848,22 +848,20 @@ impl Engine {
         if !valid_ids.contains(self.program_scene_id.as_str()) {
             self.program_scene_id = self.preview_scene_id.clone();
         }
-        if !profile.studio_mode {
-            if self.transition.is_some() {
+        if self.transition.is_some() {
+            let invalid = self.transition.as_ref().is_some_and(|t| {
+                !valid_ids.contains(t.to_scene.as_str())
+                    || !valid_ids.contains(t.from_scene.as_str())
+            });
+            if invalid {
                 self.cancel_transition();
             }
-            if self.preview_scene_id != self.program_scene_id {
-                self.preview_scene_id = self.program_scene_id.clone();
-            }
         }
-        if self.transition.is_some() {
-            if let Some(t) = &self.transition {
-                if !valid_ids.contains(t.to_scene.as_str())
-                    || !valid_ids.contains(t.from_scene.as_str())
-                {
-                    self.cancel_transition();
-                }
-            }
+        if !profile.studio_mode
+            && self.transition.is_none()
+            && self.preview_scene_id != self.program_scene_id
+        {
+            self.preview_scene_id = self.program_scene_id.clone();
         }
         // Audio channels first so media sources get their rings.
         self.audio.sync_channels(profile);
@@ -1450,17 +1448,27 @@ impl Engine {
     }
 
     pub fn select_scene_preview(&mut self, scene_id: &str) -> Result<(), String> {
-        self.preview_dirty = true;
         if self.profile.scene(scene_id).is_none() {
             return Err("Scene not found".to_string());
         }
         if self.profile.studio_mode {
+            self.preview_dirty = true;
             self.preview_scene_id = scene_id.to_string();
-        } else {
-            self.preview_scene_id = scene_id.to_string();
-            self.cut_to(scene_id);
+            return Ok(());
         }
-        Ok(())
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|t| t.to_scene == scene_id)
+        {
+            return Ok(());
+        }
+        if self.transition.is_none() && scene_id == self.program_scene_id {
+            return Ok(());
+        }
+        self.preview_dirty = true;
+        self.preview_scene_id = scene_id.to_string();
+        self.take_transition()
     }
 
     fn resolve_scene_name(&self, target: &str) -> Option<String> {
@@ -1488,14 +1496,14 @@ impl Engine {
 
     /// Scene switch via CLI/GUI action; resolves name/next/prev and performs cut/transition.
     pub fn scene_change(&mut self, target: &str, cut: bool) -> Result<String, String> {
-        let base = if self.profile.studio_mode {
-            &self.preview_scene_id
+        let base = if self.profile.studio_mode || self.transition.is_some() {
+            self.preview_scene_id.clone()
         } else {
-            &self.program_scene_id
+            self.program_scene_id.clone()
         };
         let resolved = match target {
-            "next" => self.offset_scene(base, 1),
-            "prev" => self.offset_scene(base, -1),
+            "next" => self.offset_scene(&base, 1),
+            "prev" => self.offset_scene(&base, -1),
             other => self.resolve_scene_name(other),
         }
         .ok_or_else(|| format!("Scene not found: {target}"))?;
@@ -1512,8 +1520,25 @@ impl Engine {
                 self.take_transition()?;
             }
         } else {
+            if self
+                .transition
+                .as_ref()
+                .is_some_and(|t| t.to_scene == resolved)
+            {
+                if cut {
+                    self.cut_to(&resolved);
+                }
+                return Ok(name);
+            }
+            if !cut && self.transition.is_none() && resolved == self.program_scene_id {
+                return Ok(name);
+            }
             self.preview_scene_id = resolved.clone();
-            self.cut_to(&resolved);
+            if cut {
+                self.cut_to(&resolved);
+            } else {
+                self.take_transition()?;
+            }
         }
         Ok(name)
     }
@@ -1528,6 +1553,10 @@ impl Engine {
     pub fn cut_to_preview(&mut self) {
         let id = self.preview_scene_id.clone();
         self.cut_to(&id);
+    }
+
+    pub fn transition_active(&self) -> bool {
+        self.transition.is_some()
     }
 
     pub fn cancel_transition(&mut self) {
@@ -1548,9 +1577,6 @@ impl Engine {
     }
 
     pub fn take_transition(&mut self) -> Result<(), String> {
-        if !self.profile.studio_mode {
-            return Ok(());
-        }
         if self.preview_scene_id == self.program_scene_id && self.transition.is_none() {
             return Ok(());
         }
@@ -1558,8 +1584,16 @@ impl Engine {
         if self.transition.is_some() {
             self.finish_transition();
         }
+        if !self.profile.studio_mode && self.preview_scene_id == self.program_scene_id {
+            return Ok(());
+        }
         let spec = self.transition_spec_from_selected();
-        self.apply_transition_spec(spec)
+        let result = self.apply_transition_spec(spec);
+        if result.is_err() && !self.profile.studio_mode {
+            self.preview_scene_id = self.program_scene_id.clone();
+            self.preview_dirty = true;
+        }
+        result
     }
 
     fn apply_transition_spec(&mut self, spec: TransitionSpec) -> Result<(), String> {
@@ -2647,22 +2681,8 @@ impl Engine {
         if let Some((kind, dir, t, elapsed_ms, point_ms, _duration)) =
             self.transition_render_info(now)
         {
-            let (from_id, to_id) = match &self.transition {
-                Some(tr) => (tr.from_scene.clone(), tr.to_scene.clone()),
-                None => (String::new(), String::new()),
-            };
-            if let Some(scene) = profile.scene(&from_id).cloned() {
-                self.render_scene(&scene, &self.scene_a, 1.0);
-            } else {
-                self.gl.bind_target(Some(&self.scene_a));
-                self.gl.clear(0.0, 0.0, 0.0, 1.0);
-            }
-            if let Some(scene) = profile.scene(&to_id).cloned() {
-                self.render_scene(&scene, &self.scene_b, 1.0);
-            } else {
-                self.gl.bind_target(Some(&self.scene_b));
-                self.gl.clear(0.0, 0.0, 0.0, 1.0);
-            }
+            let (from_id, to_id) = self.transition_scene_ids();
+            self.render_transition_scene_pair(&profile, &from_id, &to_id);
             self.composite_transition(kind, dir, t, elapsed_ms, point_ms, cw, ch, 1.0);
         } else {
             let program_scene_id = self.program_scene_id.clone();
@@ -2745,6 +2765,28 @@ impl Engine {
         Some((kind, dir, progress, elapsed_ms, point_ms, duration_ms))
     }
 
+    fn transition_scene_ids(&self) -> (String, String) {
+        match &self.transition {
+            Some(tr) => (tr.from_scene.clone(), tr.to_scene.clone()),
+            None => (String::new(), String::new()),
+        }
+    }
+
+    fn render_transition_scene_pair(&self, profile: &Profile, from_id: &str, to_id: &str) {
+        if let Some(scene) = profile.scene(from_id) {
+            self.render_scene(scene, &self.scene_a, 1.0);
+        } else {
+            self.gl.bind_target(Some(&self.scene_a));
+            self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        }
+        if let Some(scene) = profile.scene(to_id) {
+            self.render_scene(scene, &self.scene_b, 1.0);
+        } else {
+            self.gl.bind_target(Some(&self.scene_b));
+            self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        }
+    }
+
     /// Renders the preview canvas (and optionally the Program preview pane) on demand.
     /// Returns true when the preview images changed and should be uploaded to the UI.
     pub fn render_previews(&mut self, include_program: bool) -> bool {
@@ -2773,19 +2815,42 @@ impl Engine {
         let cw = profile.canvas.width.max(2);
         let ch = profile.canvas.height.max(2);
         let preview_w = self.preview_target.width;
-        let preview_h = self.preview_target.height;
         let preview_scale = preview_w as f32 / cw as f32;
+        let now = Instant::now();
+        let transition_info = self.transition_render_info(now);
 
-        let preview_scene_id = if profile.studio_mode {
-            self.preview_scene_id.clone()
+        if !profile.studio_mode {
+            if let Some((kind, dir, t, elapsed_ms, point_ms, _duration)) = transition_info {
+                let (from_id, to_id) = self.transition_scene_ids();
+                self.render_transition_scene_pair(&profile, &from_id, &to_id);
+                self.composite_transition_preview(
+                    &self.preview_target,
+                    kind,
+                    dir,
+                    t,
+                    elapsed_ms,
+                    point_ms,
+                    cw,
+                    ch,
+                    preview_scale,
+                );
+            } else {
+                let preview_scene_id = self.program_scene_id.clone();
+                if let Some(scene) = profile.scene(&preview_scene_id).cloned() {
+                    self.render_scene(&scene, &self.preview_target, preview_scale);
+                } else {
+                    self.gl.bind_target(Some(&self.preview_target));
+                    self.gl.clear(0.0, 0.0, 0.0, 1.0);
+                }
+            }
         } else {
-            self.program_scene_id.clone()
-        };
-        if let Some(scene) = profile.scene(&preview_scene_id).cloned() {
-            self.render_scene(&scene, &self.preview_target, preview_scale);
-        } else {
-            self.gl.bind_target(Some(&self.preview_target));
-            self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            let preview_scene_id = self.preview_scene_id.clone();
+            if let Some(scene) = profile.scene(&preview_scene_id).cloned() {
+                self.render_scene(&scene, &self.preview_target, preview_scale);
+            } else {
+                self.gl.bind_target(Some(&self.preview_target));
+                self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            }
         }
 
         if !include_program {
@@ -2795,27 +2860,11 @@ impl Engine {
             }
             return true;
         }
-        let now = Instant::now();
-        if let Some((kind, dir, t, elapsed_ms, point_ms, _duration)) =
-            self.transition_render_info(now)
-        {
-            let (from_id, to_id) = match &self.transition {
-                Some(tr) => (tr.from_scene.clone(), tr.to_scene.clone()),
-                None => (String::new(), String::new()),
-            };
-            if let Some(scene) = profile.scene(&from_id).cloned() {
-                self.render_scene(&scene, &self.scene_a, 1.0);
-            } else {
-                self.gl.bind_target(Some(&self.scene_a));
-                self.gl.clear(0.0, 0.0, 0.0, 1.0);
-            }
-            if let Some(scene) = profile.scene(&to_id).cloned() {
-                self.render_scene(&scene, &self.scene_b, 1.0);
-            } else {
-                self.gl.bind_target(Some(&self.scene_b));
-                self.gl.clear(0.0, 0.0, 0.0, 1.0);
-            }
+        if let Some((kind, dir, t, elapsed_ms, point_ms, _duration)) = transition_info {
+            let (from_id, to_id) = self.transition_scene_ids();
+            self.render_transition_scene_pair(&profile, &from_id, &to_id);
             self.composite_transition_preview(
+                &self.program_preview_target,
                 kind,
                 dir,
                 t,
@@ -2824,8 +2873,6 @@ impl Engine {
                 cw,
                 ch,
                 preview_scale,
-                preview_w,
-                preview_h,
             );
         } else {
             let program_scene_id = self.program_scene_id.clone();
@@ -3185,6 +3232,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn composite_transition_preview(
         &self,
+        target: &GlTarget,
         kind: u8,
         dir: SlideDir,
         t: f32,
@@ -3193,17 +3241,14 @@ impl Engine {
         cw: u32,
         ch: u32,
         scale: f32,
-        _pw: u32,
-        _ph: u32,
     ) {
-        self.gl.bind_target(Some(&self.program_preview_target));
+        self.gl.bind_target(Some(target));
         self.gl.clear(0.0, 0.0, 0.0, 1.0);
         let w = cw as f32;
         let h = ch as f32;
         let stinger_tex = self.stinger_texture;
         let stinger_w = self.stinger_tex_w as f32;
         let stinger_h = self.stinger_tex_h as f32;
-        let target = &self.program_preview_target;
         let a = &self.scene_a;
         let b = &self.scene_b;
         let gl = &self.gl;
@@ -3457,7 +3502,7 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ColorRange, ColorSpace, ScaleFilter};
+    use crate::config::{ColorRange, ColorSpace, ScaleFilter, TransitionsConfig};
     use crate::engine::gl::YuvFormat;
 
     #[test]
@@ -3845,5 +3890,123 @@ mod tests {
             ),
             AdaptiveDecision::None
         );
+    }
+
+    fn transition_test_profile(studio_mode: bool) -> Profile {
+        Profile {
+            studio_mode,
+            scenes: vec![
+                SceneConfig::new("scene-1", "Scene 1"),
+                SceneConfig::new("scene-2", "Scene 2"),
+                SceneConfig::new("scene-3", "Scene 3"),
+            ],
+            transitions: TransitionsConfig {
+                selected: "fade".to_string(),
+                fade_duration_ms: 300,
+                ..TransitionsConfig::default()
+            },
+            ..Profile::default()
+        }
+    }
+
+    fn transition_test_engine(studio_mode: bool) -> Option<Engine> {
+        Engine::new(
+            transition_test_profile(studio_mode),
+            PreviewConfig::default(),
+        )
+        .ok()
+    }
+
+    #[test]
+    fn non_studio_scene_selection_transitions_and_repeat_is_noop() {
+        let Some(mut engine) = transition_test_engine(false) else {
+            return;
+        };
+        engine.select_scene_preview("scene-2").unwrap();
+        assert!(engine.transition_active());
+        assert_eq!(engine.preview_scene_id, "scene-2");
+        assert_eq!(engine.program_scene_id, "scene-1");
+        let started = engine.transition.as_ref().unwrap().started;
+        let (from, to) = engine.transition_scene_ids();
+        assert_eq!((from.as_str(), to.as_str()), ("scene-1", "scene-2"));
+        engine.select_scene_preview("scene-2").unwrap();
+        assert!(engine.transition_active());
+        assert_eq!(engine.transition.as_ref().unwrap().started, started);
+        assert_eq!(engine.program_scene_id, "scene-1");
+    }
+
+    #[test]
+    fn non_studio_transition_survives_profile_edits_and_finishes_on_tick() {
+        let Some(mut engine) = transition_test_engine(false) else {
+            return;
+        };
+        engine.select_scene_preview("scene-2").unwrap();
+        let mut edited = engine.profile.clone();
+        edited.transitions.fade_duration_ms = 900;
+        engine.apply_profile(&edited);
+        assert!(engine.transition_active());
+        assert_eq!(engine.preview_scene_id, "scene-2");
+        assert_eq!(engine.program_scene_id, "scene-1");
+        match &engine.transition.as_ref().unwrap().kind {
+            ActiveTransitionKind::Fade { duration_ms } => assert_eq!(*duration_ms, 300),
+            _ => panic!("expected fade transition"),
+        }
+        let started = engine.transition.as_ref().unwrap().started;
+        engine.tick(started + Duration::from_millis(301));
+        assert!(!engine.transition_active());
+        assert_eq!(engine.program_scene_id, "scene-2");
+        assert_eq!(engine.preview_scene_id, "scene-2");
+    }
+
+    #[test]
+    fn non_studio_scene_change_mid_transition_commits_then_transitions() {
+        let Some(mut engine) = transition_test_engine(false) else {
+            return;
+        };
+        engine.select_scene_preview("scene-2").unwrap();
+        assert_eq!(engine.scene_change("Scene 3", false).unwrap(), "Scene 3");
+        assert_eq!(engine.program_scene_id, "scene-2");
+        assert_eq!(engine.preview_scene_id, "scene-3");
+        let (from, to) = engine.transition_scene_ids();
+        assert_eq!((from.as_str(), to.as_str()), ("scene-2", "scene-3"));
+        let started = engine.transition.as_ref().unwrap().started;
+        assert_eq!(engine.scene_change("Scene 3", false).unwrap(), "Scene 3");
+        assert_eq!(engine.transition.as_ref().unwrap().started, started);
+        assert_eq!(engine.program_scene_id, "scene-2");
+        assert_eq!(engine.scene_change("Scene 3", true).unwrap(), "Scene 3");
+        assert!(!engine.transition_active());
+        assert_eq!(engine.program_scene_id, "scene-3");
+        assert_eq!(engine.preview_scene_id, "scene-3");
+    }
+
+    #[test]
+    fn non_studio_failed_stinger_restores_current_scene() {
+        let Some(mut engine) = transition_test_engine(false) else {
+            return;
+        };
+        let mut profile = engine.profile.clone();
+        profile.transitions.selected = "stinger".to_string();
+        profile.transitions.stinger_path = "/nonexistent/camerino-stinger.webm".to_string();
+        engine.apply_profile(&profile);
+        let err = engine.select_scene_preview("scene-2").unwrap_err();
+        assert!(err.contains("not found"), "unexpected error: {err}");
+        assert!(!engine.transition_active());
+        assert_eq!(engine.program_scene_id, "scene-1");
+        assert_eq!(engine.preview_scene_id, "scene-1");
+        assert!(engine
+            .events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::Error(_))));
+    }
+
+    #[test]
+    fn studio_mode_scene_change_still_transitions() {
+        let Some(mut engine) = transition_test_engine(true) else {
+            return;
+        };
+        assert_eq!(engine.scene_change("Scene 2", false).unwrap(), "Scene 2");
+        assert!(engine.transition_active());
+        assert_eq!(engine.preview_scene_id, "scene-2");
+        assert_eq!(engine.program_scene_id, "scene-1");
     }
 }

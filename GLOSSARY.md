@@ -67,7 +67,7 @@ The composed signal currently being sent to the outputs.
 Editing mode with separate Preview and Program canvases, where changes move from Preview to Program through an explicit Transition.
 
 **Transition**:
-Animation applied when Program changes from one scene to another. Types: Cut, Fade, Slide, Random, Stinger.
+Animation applied when Program changes from one scene to another, both in Studio Mode and when changing Scenes directly outside Studio Mode. Types: Cut, Fade, Slide, Random, Stinger.
 
 **Cut**:
 An instantaneous Transition with no animation.

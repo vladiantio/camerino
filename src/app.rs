@@ -488,11 +488,7 @@ impl App {
     }
 
     pub fn editor_scene_id(&self) -> String {
-        if self.profile.studio_mode {
-            self.engine.preview_scene_id.clone()
-        } else {
-            self.engine.program_scene_id.clone()
-        }
+        self.engine.preview_scene_id.clone()
     }
 
     fn resolve_editor_scene(&self) -> Result<String, String> {

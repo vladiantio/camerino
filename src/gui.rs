@@ -159,7 +159,8 @@ pub struct Ui {
     preview_title: gtk4::Label,
     program_title: gtk4::Label,
     editor_overlay: gtk4::DrawingArea,
-    transition_box: gtk4::Box,
+    cut_button: gtk4::Button,
+    transition_button: gtk4::Button,
     transition_dropdown: gtk4::DropDown,
     duration_spin: gtk4::SpinButton,
     inspector_box: gtk4::Box,
@@ -598,11 +599,7 @@ fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             app.selected_source_id.clone(),
         )
     };
-    let editor_scene_id = if profile.studio_mode {
-        preview_id.clone()
-    } else {
-        program_id.clone()
-    };
+    let editor_scene_id = preview_id.clone();
     let selected_scene = editor_scene_id.clone();
 
     ui.syncing_lists.set(true);
@@ -1278,7 +1275,7 @@ fn apply_drag_at(
         (d.mode, id, d.start_canvas, d.orig)
     };
     let mut app = app_rc.borrow_mut();
-    if !app.global.preview.enabled {
+    if !app.global.preview.enabled || app.engine.transition_active() {
         return false;
     }
     let scene_id = app.editor_scene_id();
@@ -3788,6 +3785,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     let cut_button = gtk4::Button::with_label("Cut");
     let transition_button = gtk4::Button::with_label("Transition");
     transition_button.add_css_class("suggested-action");
+    cut_button.set_visible(initial_studio);
+    transition_button.set_visible(initial_studio);
     transition_box.append(&cut_button);
     transition_box.append(&transition_button);
     center.append(&transition_box);
@@ -4030,7 +4029,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         preview_title: preview_title.clone(),
         program_title: program_title.clone(),
         editor_overlay: editor_overlay.clone(),
-        transition_box: transition_box.clone(),
+        cut_button: cut_button.clone(),
+        transition_button: transition_button.clone(),
         transition_dropdown: transition_dropdown.clone(),
         duration_spin: duration_spin.clone(),
         inspector_box: inspector_box.clone(),
@@ -4127,6 +4127,12 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 return;
             }
             let mut app = app_rc.borrow_mut();
+            if app.engine.transition_active() {
+                syncing.set(true);
+                btn.set_active(app.profile.studio_mode);
+                syncing.set(false);
+                return;
+            }
             if app.profile.studio_mode != btn.is_active() {
                 app.profile.studio_mode = btn.is_active();
                 app.commit_profile_raw();
@@ -4219,6 +4225,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     // Scenes list
     {
         let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
         let ui_scene_ids = ui.scene_ids.clone();
         let syncing = ui.syncing_lists.clone();
         scenes_list.connect_row_selected(move |_, row| {
@@ -4229,10 +4236,15 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             let idx = row.index() as usize;
             let id = { ui_scene_ids.borrow().get(idx).cloned() };
             if let Some(id) = id {
-                let mut app = app_rc.borrow_mut();
-                app.history.break_coalesce();
-                if let Err(e) = app.engine.select_scene_preview(&id) {
-                    eprintln!("camerino: {e}");
+                let res = {
+                    let mut app = app_rc.borrow_mut();
+                    app.history.break_coalesce();
+                    app.engine.select_scene_preview(&id)
+                };
+                if let Err(e) = res {
+                    toast(&overlay, &e);
+                    let mut app = app_rc.borrow_mut();
+                    app.profile_rev = app.profile_rev.wrapping_add(1);
                 }
             }
         });
@@ -4343,11 +4355,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         remove_scene_btn.connect_clicked(move |_| {
             let res = {
                 let mut app = app_rc.borrow_mut();
-                let id = if app.profile.studio_mode {
-                    app.engine.preview_scene_id.clone()
-                } else {
-                    app.engine.program_scene_id.clone()
-                };
+                let id = app.editor_scene_id();
                 app.remove_scene(&id)
             };
             if let Err(e) = res {
@@ -4504,7 +4512,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let drag = ui.drag_state.clone();
         editor_overlay.set_draw_func(move |_, cr, w, h| {
             let guides = drag.borrow().guides;
-            let (placement, canvas_w, canvas_h, preview_enabled) = {
+            let (placement, canvas_w, canvas_h, preview_enabled, transition_active) = {
                 let app = app_rc.borrow();
                 let editor_scene = app.editor_scene_id();
                 let placement = app
@@ -4521,9 +4529,10 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     app.profile.canvas.width as f64,
                     app.profile.canvas.height as f64,
                     app.global.preview.enabled,
+                    app.engine.transition_active(),
                 )
             };
-            if !preview_enabled {
+            if !preview_enabled || transition_active {
                 return;
             }
             let Some(src) = placement else { return };
@@ -4575,16 +4584,15 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let drag_pressed = drag.clone();
         let area_pressed = area.clone();
         gesture.connect_pressed(move |_, _n, px, py| {
-            if !app_rc_pressed.borrow().global.preview.enabled {
-                return;
+            {
+                let app = app_rc_pressed.borrow();
+                if !app.global.preview.enabled || app.engine.transition_active() {
+                    return;
+                }
             }
             let (source_hit, selected_before) = {
                 let mut app = app_rc_pressed.borrow_mut();
-                let editor_scene = if app.profile.studio_mode {
-                    app.engine.preview_scene_id.clone()
-                } else {
-                    app.engine.program_scene_id.clone()
-                };
+                let editor_scene = app.editor_scene_id();
                 let cw = app.profile.canvas.width as f64;
                 let ch = app.profile.canvas.height as f64;
                 let aw = area_pressed.width() as f64;
@@ -4664,8 +4672,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let area = editor_overlay.clone();
         let motion = gtk4::EventControllerMotion::new();
         motion.connect_motion(move |_, px, py| {
-            if !app_rc.borrow().global.preview.enabled {
-                return;
+            {
+                let app = app_rc.borrow();
+                if !app.global.preview.enabled || app.engine.transition_active() {
+                    return;
+                }
             }
             let (active, dragging, start_widget) = {
                 let d = drag.borrow();
@@ -5070,6 +5081,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         preview_id,
         program_id,
         studio,
+        transition_active,
         selected_source,
         selected_channel,
         preview_enabled,
@@ -5081,17 +5093,14 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             app.engine.preview_scene_id.clone(),
             app.engine.program_scene_id.clone(),
             app.profile.studio_mode,
+            app.engine.transition_active(),
             app.selected_source_id.clone(),
             app.selected_audio_channel.clone(),
             app.global.preview.enabled,
             app.profile.clone(),
         )
     };
-    let editor_scene_id = if studio {
-        preview_id.clone()
-    } else {
-        program_id.clone()
-    };
+    let editor_scene_id = preview_id.clone();
     let editor_sources: Vec<String> = profile_snapshot
         .scene(&editor_scene_id)
         .map(|s| s.placements.iter().map(|p| p.source_id.clone()).collect())
@@ -5142,7 +5151,27 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         ui.syncing_toggle.set(false);
     }
     ui.program_pane.set_visible(studio);
-    ui.transition_box.set_visible(studio);
+    ui.cut_button.set_visible(studio);
+    ui.transition_button.set_visible(studio);
+    ui.studio_toggle.set_sensitive(!transition_active);
+    let studio_tip = if transition_active {
+        "Studio Mode is locked during a transition"
+    } else {
+        "Toggle Preview/Program studio mode"
+    };
+    if ui.studio_toggle.tooltip_text().as_deref() != Some(studio_tip) {
+        ui.studio_toggle.set_tooltip_text(Some(studio_tip));
+    }
+    if transition_active {
+        let mut d = ui.drag_state.borrow_mut();
+        if d.active || d.dragging || d.mode != DragMode::None {
+            d.active = false;
+            d.dragging = false;
+            d.mode = DragMode::None;
+            d.source_id = None;
+            d.guides = crate::snapping::SnapGuides::default();
+        }
+    }
     if preview_enabled != ui.last_preview_enabled {
         ui.last_preview_enabled = preview_enabled;
         apply_preview_enabled_ui(&ui, preview_enabled);
