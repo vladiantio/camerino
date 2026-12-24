@@ -36,6 +36,8 @@ struct CamerinoGL {
     PFNEGLCREATEIMAGEKHRPROC create_image;
     PFNEGLDESTROYIMAGEKHRPROC destroy_image;
     PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_dmabuf_modifiers;
+    PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC export_dmabuf_query;
+    PFNEGLEXPORTDMABUFIMAGEMESAPROC export_dmabuf_image;
 };
 
 struct CamerinoTarget {
@@ -251,6 +253,10 @@ CamerinoGL *camerino_gl_create(const char *render_node)
     gl->destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
     gl->query_dmabuf_modifiers =
         (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
+    gl->export_dmabuf_query =
+        (PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC)eglGetProcAddress("eglExportDMABUFImageQueryMESA");
+    gl->export_dmabuf_image =
+        (PFNEGLEXPORTDMABUFIMAGEMESAPROC)eglGetProcAddress("eglExportDMABUFImageMESA");
     if (!init_shader(gl)) {
         camerino_gl_destroy(gl);
         return NULL;
@@ -614,6 +620,76 @@ int camerino_gl_query_dmabuf_modifiers(CamerinoGL *gl, uint32_t fourcc,
                                     (EGLuint64KHR *)modifiers, external_only, &count))
         return 0;
     return count > 0 ? (int)count : 0;
+}
+
+int camerino_gl_has_dmabuf_export(CamerinoGL *gl)
+{
+    return gl && gl->export_dmabuf_query && gl->export_dmabuf_image &&
+           gl->create_image && gl->destroy_image;
+}
+
+int camerino_gl_target_export_dmabuf(CamerinoGL *gl, CamerinoTarget *target,
+                                     uint32_t *out_fourcc, uint64_t *out_modifier,
+                                     int *out_fd, int *out_stride, int *out_offset)
+{
+    if (!gl || !target || !out_fourcc || !out_modifier || !out_fd || !out_stride || !out_offset)
+        return 0;
+    *out_fourcc = 0;
+    *out_modifier = 0;
+    *out_fd = -1;
+    *out_stride = 0;
+    *out_offset = 0;
+    if (!camerino_gl_has_dmabuf_export(gl)) {
+        set_error("EGL_MESA_image_dma_buf_export is not available");
+        return 0;
+    }
+    if (!eglMakeCurrent(gl->egl, EGL_NO_SURFACE, EGL_NO_SURFACE, gl->ctx)) {
+        set_error("eglMakeCurrent failed before dmabuf export: 0x%x", eglGetError());
+        return 0;
+    }
+    // Make sure all pending draws into the target have completed before
+    // sharing its backing buffer with another GPU context.
+    glFinish();
+    EGLint image_attrs[] = {
+        EGL_GL_TEXTURE_LEVEL_KHR, 0,
+        EGL_NONE
+    };
+    EGLImageKHR image = gl->create_image(gl->egl, gl->ctx, EGL_GL_TEXTURE_2D_KHR,
+                                         (EGLClientBuffer)(uintptr_t)target->tex,
+                                         image_attrs);
+    if (image == EGL_NO_IMAGE_KHR) {
+        set_error("eglCreateImageKHR failed for export: 0x%x", eglGetError());
+        return 0;
+    }
+    EGLint fourcc = 0;
+    EGLint num_planes = 0;
+    EGLuint64KHR modifiers[4] = {0, 0, 0, 0};
+    if (!gl->export_dmabuf_query(gl->egl, image, &fourcc, &num_planes, modifiers)) {
+        set_error("eglExportDMABUFImageQueryMESA failed: 0x%x", eglGetError());
+        gl->destroy_image(gl->egl, image);
+        return 0;
+    }
+    if (num_planes != 1) {
+        set_error("dmabuf export returned %d planes; only single-plane is supported",
+                  (int)num_planes);
+        gl->destroy_image(gl->egl, image);
+        return 0;
+    }
+    int fds[4] = {-1, -1, -1, -1};
+    EGLint strides[4] = {0, 0, 0, 0};
+    EGLint offsets[4] = {0, 0, 0, 0};
+    if (!gl->export_dmabuf_image(gl->egl, image, fds, strides, offsets)) {
+        set_error("eglExportDMABUFImageMESA failed: 0x%x", eglGetError());
+        gl->destroy_image(gl->egl, image);
+        return 0;
+    }
+    gl->destroy_image(gl->egl, image);
+    *out_fourcc = (uint32_t)fourcc;
+    *out_modifier = (uint64_t)modifiers[0];
+    *out_fd = fds[0];
+    *out_stride = (int)strides[0];
+    *out_offset = (int)offsets[0];
+    return 1;
 }
 
 int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst)

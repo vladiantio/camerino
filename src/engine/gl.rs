@@ -106,6 +106,16 @@ extern "C" {
         modifiers: *mut u64,
         max_modifiers: c_int,
     ) -> c_int;
+    fn camerino_gl_has_dmabuf_export(gl: *mut CamerinoGL) -> c_int;
+    fn camerino_gl_target_export_dmabuf(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        out_fourcc: *mut u32,
+        out_modifier: *mut u64,
+        out_fd: *mut c_int,
+        out_stride: *mut c_int,
+        out_offset: *mut c_int,
+    ) -> c_int;
     fn camerino_gl_read_target(
         gl: *mut CamerinoGL,
         target: *mut CamerinoTarget,
@@ -339,6 +349,39 @@ impl GlEngine {
         buf[..n].to_vec()
     }
 
+    pub fn has_dmabuf_export(&self) -> bool {
+        unsafe { camerino_gl_has_dmabuf_export(self.ptr) != 0 }
+    }
+
+    pub fn export_target_dmabuf(&self, target: &GlTarget) -> Option<DmabufExport> {
+        let mut fourcc = 0u32;
+        let mut modifier = 0u64;
+        let mut fd: c_int = -1;
+        let mut stride: c_int = 0;
+        let mut offset: c_int = 0;
+        let ok = unsafe {
+            camerino_gl_target_export_dmabuf(
+                self.ptr,
+                target.ptr,
+                &mut fourcc,
+                &mut modifier,
+                &mut fd,
+                &mut stride,
+                &mut offset,
+            )
+        };
+        if ok == 0 || fd < 0 {
+            return None;
+        }
+        Some(DmabufExport {
+            fourcc,
+            modifier,
+            fd,
+            stride: stride.max(0) as u32,
+            offset: offset.max(0) as u32,
+        })
+    }
+
     pub fn read_target(&self, target: &GlTarget, dst: &mut [u8]) -> bool {
         let need = target.width as usize * target.height as usize * 4;
         if dst.len() < need {
@@ -355,6 +398,14 @@ impl Drop for GlEngine {
             self.ptr = ptr::null_mut();
         }
     }
+}
+
+pub struct DmabufExport {
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub fd: i32,
+    pub stride: u32,
+    pub offset: u32,
 }
 
 pub struct GlTarget {

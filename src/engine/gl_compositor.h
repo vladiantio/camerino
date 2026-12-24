@@ -54,6 +54,10 @@ int camerino_gl_texture_update_dmabuf(CamerinoGL *gl, uint32_t texture, int w, i
                                       int offset, int stride);
 int camerino_gl_query_dmabuf_modifiers(CamerinoGL *gl, uint32_t fourcc,
                                        uint64_t *modifiers, int max_modifiers);
+int camerino_gl_has_dmabuf_export(CamerinoGL *gl);
+int camerino_gl_target_export_dmabuf(CamerinoGL *gl, CamerinoTarget *target,
+                                     uint32_t *out_fourcc, uint64_t *out_modifier,
+                                     int *out_fd, int *out_stride, int *out_offset);
 int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
 
 #ifdef __cplusplus

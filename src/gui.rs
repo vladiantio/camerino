@@ -9,6 +9,7 @@ use crate::config::{
     WindowClose,
 };
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
+use crate::engine::{ExportedPreview, PreviewExportError};
 use crate::secrets;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -17,6 +18,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,7 +181,9 @@ pub struct Ui {
     last_selected_channel: Option<String>,
     last_studio: bool,
     last_preview_enabled: bool,
-    last_preview_tick: Instant,
+    monitor_refresh_mhz: i32,
+    dmabuf_disabled: bool,
+    dmabuf_warned: bool,
     last_meter_tick: Instant,
     last_slow_tick: Instant,
     last_metrics_tick: Instant,
@@ -2994,14 +2999,18 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     );
     preview_h.set_value(preview.max_height as f64);
     attach_row(&preview_grid, 2, "Max height (px)", &preview_h);
+    let preview_max_fps = max_configurable_preview_fps(monitor_refresh_rate_mhz(&parent));
+    let preview_fps = spin_new(1.0, preview_max_fps as f64, 1.0, 0);
+    preview_fps.set_value(preview.fps.min(preview_max_fps) as f64);
+    attach_row(&preview_grid, 3, "Max FPS", &preview_fps);
     let preview_note = gtk4::Label::new(Some(
-        "Fits the Canvas preview into this box while preserving its aspect ratio (never larger than the Canvas). Applies to the Preview and Program panes; Outputs are not affected. When disabled, the panes show a placeholder and editing remains available.",
+        "Fits the Canvas preview into this box while preserving its aspect ratio (never larger than the Canvas). Max FPS caps the preview refresh rate and is limited by the monitor refresh rate. Applies to the Preview and Program panes; Outputs are not affected. When disabled, the panes show a placeholder and editing remains available.",
     ));
     preview_note.set_xalign(0.0);
     preview_note.set_hexpand(true);
     preview_note.set_wrap(true);
     preview_note.add_css_class("dim-label");
-    preview_grid.attach(&preview_note, 0, 3, 2, 1);
+    preview_grid.attach(&preview_note, 0, 4, 2, 1);
     content.append(&preview_grid);
 
     // Snapping (global)
@@ -3357,6 +3366,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                 enabled: preview_enabled.is_active(),
                 max_width: preview_w.value() as u32,
                 max_height: preview_h.value() as u32,
+                fps: preview_fps.value().round() as u32,
             }
             .clamped();
             app.global.preview = preview_cfg.clone();
@@ -3988,7 +3998,13 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         last_selected_channel: None,
         last_studio: !initial_studio,
         last_preview_enabled: initial_preview_enabled,
-        last_preview_tick: Instant::now() - Duration::from_secs(1),
+        monitor_refresh_mhz: 0,
+        dmabuf_disabled: std::env::var("GSK_RENDERER")
+            .map(|r| r.eq_ignore_ascii_case("cairo"))
+            .unwrap_or(false),
+        dmabuf_warned: std::env::var("GSK_RENDERER")
+            .map(|r| r.eq_ignore_ascii_case("cairo"))
+            .unwrap_or(false),
         last_meter_tick: Instant::now() - Duration::from_secs(1),
         last_slow_tick: Instant::now() - Duration::from_secs(1),
         last_metrics_tick: Instant::now() - Duration::from_secs(1),
@@ -4785,6 +4801,210 @@ fn add_source_by_index(app_rc: &Rc<RefCell<App>>, idx: usize) -> Result<(), Stri
     Ok(())
 }
 
+fn monitor_refresh_rate_mhz(window: &impl IsA<gtk4::Window>) -> i32 {
+    let window = window.upcast_ref::<gtk4::Window>();
+    let display = gtk4::prelude::WidgetExt::display(window);
+    window
+        .native()
+        .and_then(|native| native.surface())
+        .and_then(|surface| display.monitor_at_surface(&surface))
+        .map(|monitor| monitor.refresh_rate())
+        .unwrap_or(0)
+}
+
+fn max_configurable_preview_fps(monitor_refresh_mhz: i32) -> u32 {
+    if monitor_refresh_mhz > 0 {
+        ((monitor_refresh_mhz as f64) / 1000.0).ceil().max(1.0) as u32
+    } else {
+        60
+    }
+}
+
+pub fn preview_period(configured_fps: u32, monitor_refresh_mhz: i32) -> Duration {
+    let configured = configured_fps.max(1) as f64;
+    let refresh_hz = if monitor_refresh_mhz > 0 {
+        monitor_refresh_mhz as f64 / 1000.0
+    } else {
+        60.0
+    };
+    let effective = configured.min(refresh_hz).max(1.0);
+    Duration::from_secs_f64(1.0 / effective)
+}
+
+pub fn preview_frame_interval(app_rc: &Rc<RefCell<App>>) -> Duration {
+    let app = app_rc.borrow();
+    let fps = app.global.preview.clamped().fps;
+    let refresh_mhz = app
+        .ui
+        .as_ref()
+        .map(|ui| ui.monitor_refresh_mhz)
+        .unwrap_or(0);
+    preview_period(fps, refresh_mhz)
+}
+
+struct DmabufRelease {
+    fd: i32,
+    released: Arc<AtomicBool>,
+    closed: AtomicBool,
+}
+
+impl DmabufRelease {
+    fn release(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) && self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+        self.released.store(true, Ordering::Release);
+    }
+}
+
+fn present_dmabuf_picture(
+    display: &gtk4::gdk::Display,
+    formats: &gtk4::gdk::DmabufFormats,
+    picture: &gtk4::Picture,
+    export: ExportedPreview,
+) -> Result<(), ()> {
+    if !formats.contains(export.fourcc(), export.modifier()) {
+        return Err(());
+    }
+    let parts = export.into_parts();
+    let release = Arc::new(DmabufRelease {
+        fd: parts.fd,
+        released: parts.released,
+        closed: AtomicBool::new(false),
+    });
+    let builder = gtk4::gdk::DmabufTextureBuilder::new()
+        .set_display(display)
+        .set_width(parts.info.width)
+        .set_height(parts.info.height)
+        .set_fourcc(parts.info.fourcc)
+        .set_modifier(parts.info.modifier)
+        .set_n_planes(1)
+        .set_offset(0, parts.info.offset)
+        .set_stride(0, parts.info.stride)
+        .set_premultiplied(true);
+    // SAFETY: the builder does not own the fd; `release` closes it and frees
+    // the ring slot when GTK drops the texture, and is idempotent on failure.
+    let builder = unsafe { builder.set_fd(0, parts.fd) };
+    let release_for_texture = release.clone();
+    let texture = unsafe { builder.build_with_release_func(move || release_for_texture.release()) };
+    match texture {
+        Ok(texture) => {
+            picture.set_paintable(Some(&texture));
+            Ok(())
+        }
+        Err(_) => {
+            release.release();
+            Err(())
+        }
+    }
+}
+
+fn set_memory_picture(picture: &gtk4::Picture, data: Vec<u8>, w: u32, h: u32) {
+    let bytes = glib::Bytes::from_owned(data);
+    let tex = gtk4::gdk::MemoryTexture::new(
+        w as i32,
+        h as i32,
+        gtk4::gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        (w * 4) as usize,
+    );
+    picture.set_paintable(Some(&tex));
+}
+
+pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
+    let ui_opt = { app_rc.borrow_mut().ui.take() };
+    let Some(mut ui) = ui_opt else {
+        return;
+    };
+    let (visible, enabled, studio) = {
+        let app = app_rc.borrow();
+        (
+            app.window_visible,
+            app.global.preview.enabled,
+            app.profile.studio_mode,
+        )
+    };
+    if !visible || !enabled {
+        app_rc.borrow_mut().ui = Some(ui);
+        return;
+    }
+    let changed = {
+        let mut app = app_rc.borrow_mut();
+        app.engine.render_previews(studio)
+    };
+    if !changed {
+        app_rc.borrow_mut().ui = Some(ui);
+        return;
+    }
+
+    let display = gtk4::prelude::WidgetExt::display(&ui.window);
+    let formats = display.dmabuf_formats();
+    let mut dmabuf_failed = false;
+    let mut fallback_preview = ui.dmabuf_disabled;
+    let mut fallback_program = ui.dmabuf_disabled && studio;
+
+    if !ui.dmabuf_disabled {
+        let mut app = app_rc.borrow_mut();
+        match app.engine.export_preview_dmabuf() {
+            Ok(export) => {
+                if present_dmabuf_picture(&display, &formats, &ui.preview_picture, export).is_err()
+                {
+                    dmabuf_failed = true;
+                    fallback_preview = true;
+                }
+            }
+            Err(PreviewExportError::Busy) => fallback_preview = true,
+            Err(PreviewExportError::Unavailable) => {
+                dmabuf_failed = true;
+                fallback_preview = true;
+            }
+        }
+        if studio {
+            match app.engine.export_program_preview_dmabuf() {
+                Ok(export) => {
+                    if present_dmabuf_picture(&display, &formats, &ui.program_picture, export)
+                        .is_err()
+                    {
+                        dmabuf_failed = true;
+                        fallback_program = true;
+                    }
+                }
+                Err(PreviewExportError::Busy) => fallback_program = true,
+                Err(PreviewExportError::Unavailable) => {
+                    dmabuf_failed = true;
+                    fallback_program = true;
+                }
+            }
+        }
+    }
+    if dmabuf_failed {
+        ui.dmabuf_disabled = true;
+        if !ui.dmabuf_warned {
+            ui.dmabuf_warned = true;
+            eprintln!(
+                "camerino: DMA-BUF preview presentation unavailable; falling back to CPU readback"
+            );
+        }
+    }
+    if fallback_preview || fallback_program {
+        let mut app = app_rc.borrow_mut();
+        if fallback_preview {
+            if let Some((data, w, h)) = app.engine.read_preview() {
+                set_memory_picture(&ui.preview_picture, data, w, h);
+            }
+        }
+        if fallback_program {
+            if let Some((data, w, h)) = app.engine.read_program_preview() {
+                set_memory_picture(&ui.program_picture, data, w, h);
+            }
+        }
+    }
+    ui.editor_overlay.queue_draw();
+    app_rc.borrow_mut().ui = Some(ui);
+}
+
 pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     let ui_opt = { app_rc.borrow_mut().ui.take() };
     let Some(mut ui) = ui_opt else {
@@ -5104,54 +5324,6 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         }
     }
 
-    // Preview textures (~30 fps), only while the window is visible and Canvas preview is enabled.
-    if visible_now
-        && preview_enabled
-        && now.duration_since(ui.last_preview_tick) >= Duration::from_millis(33)
-    {
-        ui.last_preview_tick = now;
-        let (changed, pv, prog) = {
-            let mut app = app_rc.borrow_mut();
-            let changed = app.engine.render_previews(studio);
-            if changed {
-                let pv = app.engine.read_preview();
-                let prog = if studio {
-                    app.engine.read_program_preview()
-                } else {
-                    None
-                };
-                (true, pv, prog)
-            } else {
-                (false, None, None)
-            }
-        };
-        if changed {
-            if let Some((data, w, h)) = pv {
-                let bytes = glib::Bytes::from_owned(data);
-                let tex = gtk4::gdk::MemoryTexture::new(
-                    w as i32,
-                    h as i32,
-                    gtk4::gdk::MemoryFormat::R8g8b8a8,
-                    &bytes,
-                    (w * 4) as usize,
-                );
-                ui.preview_picture.set_paintable(Some(&tex));
-            }
-            if let Some((data, w, h)) = prog {
-                let bytes = glib::Bytes::from_owned(data);
-                let tex = gtk4::gdk::MemoryTexture::new(
-                    w as i32,
-                    h as i32,
-                    gtk4::gdk::MemoryFormat::R8g8b8a8,
-                    &bytes,
-                    (w * 4) as usize,
-                );
-                ui.program_picture.set_paintable(Some(&tex));
-            }
-            ui.editor_overlay.queue_draw();
-        }
-    }
-
     // VU meters (~10 fps)
     if visible_now && now.duration_since(ui.last_meter_tick) >= Duration::from_millis(50) {
         ui.last_meter_tick = now;
@@ -5177,6 +5349,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     // Slow tick: window title etc.
     if now.duration_since(ui.last_slow_tick) >= Duration::from_millis(500) {
         ui.last_slow_tick = now;
+        ui.monitor_refresh_mhz = monitor_refresh_rate_mhz(&ui.window);
     }
 
     {
@@ -5199,5 +5372,39 @@ fn redraw_mixer_vus(ui: &Ui) {
             }
         }
         child = widget.next_sibling();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_ms(d: Duration, expected: f64) {
+        assert!((d.as_secs_f64() * 1000.0 - expected).abs() < 0.01);
+    }
+
+    #[test]
+    fn preview_period_respects_configured_rate_and_monitor_refresh() {
+        approx_ms(preview_period(30, 60_000), 1000.0 / 30.0);
+        approx_ms(preview_period(60, 60_000), 1000.0 / 60.0);
+        approx_ms(preview_period(60, 59_940), 1000.0 / 59.94);
+        approx_ms(preview_period(120, 144_000), 1000.0 / 120.0);
+        approx_ms(preview_period(144, 144_000), 1000.0 / 144.0);
+    }
+
+    #[test]
+    fn preview_period_falls_back_to_60hz_when_refresh_is_unknown() {
+        approx_ms(preview_period(30, 0), 1000.0 / 30.0);
+        approx_ms(preview_period(120, 0), 1000.0 / 60.0);
+        approx_ms(preview_period(1, 0), 1000.0);
+    }
+
+    #[test]
+    fn preview_fps_upper_bound_follows_monitor_refresh() {
+        assert_eq!(max_configurable_preview_fps(60_000), 60);
+        assert_eq!(max_configurable_preview_fps(59_940), 60);
+        assert_eq!(max_configurable_preview_fps(143_981), 144);
+        assert_eq!(max_configurable_preview_fps(0), 60);
+        assert_eq!(max_configurable_preview_fps(500), 1);
     }
 }

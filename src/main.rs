@@ -69,9 +69,9 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
         }
     };
     if std::env::var_os("GSK_RENDERER").is_none() {
-        // The cairo renderer avoids pulling GTK's GL/Vulkan stacks on top of our compositor,
-        // keeping idle memory substantially lower.
-        std::env::set_var("GSK_RENDERER", "cairo");
+        // The GL renderer lets GTK present the engine's DMA-BUF preview textures
+        // without a GPU->CPU->GPU round trip.
+        std::env::set_var("GSK_RENDERER", "gl");
     }
     let application = adw::Application::builder()
         .application_id("io.github.camerino.Camerino")
@@ -96,6 +96,7 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
     let app_rc_timer = app_rc.clone();
     let main_loop_timer = main_loop.clone();
     let next_tick = Rc::new(Cell::new(Instant::now()));
+    let next_preview = Rc::new(Cell::new(Instant::now()));
     let mut last_ui = Instant::now() - Duration::from_secs(1);
     let mut last_tray = Instant::now() - Duration::from_secs(1);
     glib::timeout_add_local(Duration::from_millis(4), move || {
@@ -121,6 +122,15 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
         if now.duration_since(last_ui) >= Duration::from_millis(30) {
             last_ui = now;
             crate::gui::tick_ui(&app_rc_timer, now);
+        }
+        if now >= next_preview.get() {
+            let period = crate::gui::preview_frame_interval(&app_rc_timer);
+            let mut next = next_preview.get() + period;
+            if next + period < now {
+                next = now + period;
+            }
+            next_preview.set(next);
+            crate::gui::tick_preview(&app_rc_timer);
         }
         let quitting = app_rc_timer.borrow().quitting;
         if quitting {

@@ -35,6 +35,8 @@ pub const MIN_PREVIEW_WIDTH: u32 = 160;
 pub const MIN_PREVIEW_HEIGHT: u32 = 90;
 pub const MAX_PREVIEW_WIDTH: u32 = 1920;
 pub const MAX_PREVIEW_HEIGHT: u32 = 1080;
+pub const MIN_PREVIEW_FPS: u32 = 1;
+pub const MAX_PREVIEW_FPS: u32 = 240;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PreviewConfig {
@@ -44,6 +46,8 @@ pub struct PreviewConfig {
     pub max_width: u32,
     #[serde(default = "default_preview_max_height")]
     pub max_height: u32,
+    #[serde(default = "default_preview_fps")]
+    pub fps: u32,
 }
 
 impl Default for PreviewConfig {
@@ -52,6 +56,7 @@ impl Default for PreviewConfig {
             enabled: true,
             max_width: default_preview_max_width(),
             max_height: default_preview_max_height(),
+            fps: default_preview_fps(),
         }
     }
 }
@@ -64,6 +69,7 @@ impl PreviewConfig {
             max_height: self
                 .max_height
                 .clamp(MIN_PREVIEW_HEIGHT, MAX_PREVIEW_HEIGHT),
+            fps: self.fps.clamp(MIN_PREVIEW_FPS, MAX_PREVIEW_FPS),
         }
     }
 }
@@ -74,6 +80,10 @@ fn default_preview_max_width() -> u32 {
 
 fn default_preview_max_height() -> u32 {
     300
+}
+
+fn default_preview_fps() -> u32 {
+    30
 }
 
 pub const MIN_SNAP_DISTANCE: u32 = 1;
@@ -2096,6 +2106,7 @@ mod tests {
         assert!(text.contains("enabled = true"));
         assert!(text.contains("max_width = 480"));
         assert!(text.contains("max_height = 300"));
+        assert!(text.contains("fps = 30"));
         let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
         assert_eq!(roundtrip, GlobalConfig::default());
     }
@@ -2176,26 +2187,31 @@ mod tests {
         assert!(!partial.preview.enabled);
         assert_eq!(partial.preview.max_width, 960);
         assert_eq!(partial.preview.max_height, 300);
+        assert_eq!(partial.preview.fps, 30);
 
         let low = PreviewConfig {
             enabled: false,
             max_width: 1,
             max_height: 1,
+            fps: 0,
         }
         .clamped();
         assert!(!low.enabled);
         assert_eq!(low.max_width, MIN_PREVIEW_WIDTH);
         assert_eq!(low.max_height, MIN_PREVIEW_HEIGHT);
+        assert_eq!(low.fps, MIN_PREVIEW_FPS);
 
         let high = PreviewConfig {
             enabled: true,
             max_width: 9999,
             max_height: 9999,
+            fps: 9999,
         }
         .clamped();
         assert!(high.enabled);
         assert_eq!(high.max_width, MAX_PREVIEW_WIDTH);
         assert_eq!(high.max_height, MAX_PREVIEW_HEIGHT);
+        assert_eq!(high.fps, MAX_PREVIEW_FPS);
     }
 
     #[test]

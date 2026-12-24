@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -355,12 +356,161 @@ impl StreamHandle {
     }
 }
 
+const PREVIEW_RING_SLOTS: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExportedPreviewInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub stride: u32,
+    pub offset: u32,
+}
+
+pub struct ExportedPreviewParts {
+    pub info: ExportedPreviewInfo,
+    pub fd: i32,
+    pub released: Arc<AtomicBool>,
+}
+
+pub struct ExportedPreview {
+    info: ExportedPreviewInfo,
+    fd: i32,
+    released: Arc<AtomicBool>,
+}
+
+impl ExportedPreview {
+    pub fn fourcc(&self) -> u32 {
+        self.info.fourcc
+    }
+
+    pub fn modifier(&self) -> u64 {
+        self.info.modifier
+    }
+
+    pub fn into_parts(self) -> ExportedPreviewParts {
+        let this = std::mem::ManuallyDrop::new(self);
+        ExportedPreviewParts {
+            info: this.info,
+            fd: this.fd,
+            released: this.released.clone(),
+        }
+    }
+}
+
+impl Drop for ExportedPreview {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+        self.released.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewExportError {
+    Busy,
+    Unavailable,
+}
+
+struct PreviewDmabufRing {
+    targets: Vec<GlTarget>,
+    leases: Vec<Option<Arc<AtomicBool>>>,
+    next: usize,
+    gl: Rc<GlEngine>,
+}
+
+impl PreviewDmabufRing {
+    fn new(gl: Rc<GlEngine>, w: u32, h: u32) -> Self {
+        let targets = (0..PREVIEW_RING_SLOTS)
+            .map(|_| gl.target_new(w, h))
+            .collect();
+        Self {
+            targets,
+            leases: vec![None; PREVIEW_RING_SLOTS],
+            next: 0,
+            gl,
+        }
+    }
+
+    fn resize(&mut self, w: u32, h: u32) {
+        for target in &mut self.targets {
+            target.resize(w, h);
+        }
+    }
+
+    fn export(&mut self, source: &GlTarget) -> Result<ExportedPreview, PreviewExportError> {
+        if !self.gl.has_dmabuf_export() {
+            return Err(PreviewExportError::Unavailable);
+        }
+        let mut chosen = None;
+        for offset in 0..PREVIEW_RING_SLOTS {
+            let idx = (self.next + offset) % PREVIEW_RING_SLOTS;
+            let free = match &self.leases[idx] {
+                None => true,
+                Some(flag) => flag.load(Ordering::Acquire),
+            };
+            if free {
+                chosen = Some(idx);
+                break;
+            }
+        }
+        let Some(idx) = chosen else {
+            return Err(PreviewExportError::Busy);
+        };
+        self.next = (idx + 1) % PREVIEW_RING_SLOTS;
+        let target = &self.targets[idx];
+        // Copy the preview target into the export slot without sampling the
+        // source flipped: exported DMA-BUF rows are top-down, while the
+        // render target's GL texture stores the scene bottom-up.
+        self.gl.bind_target(Some(target));
+        self.gl.draw_target_ex(
+            target,
+            source,
+            0.0,
+            0.0,
+            source.width as f32,
+            source.height as f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_COPY | FLAG_OPAQUE,
+            1.0,
+        );
+        let Some(raw) = self.gl.export_target_dmabuf(target) else {
+            self.leases[idx] = None;
+            return Err(PreviewExportError::Unavailable);
+        };
+        let released = Arc::new(AtomicBool::new(false));
+        self.leases[idx] = Some(released.clone());
+        Ok(ExportedPreview {
+            info: ExportedPreviewInfo {
+                width: target.width,
+                height: target.height,
+                fourcc: raw.fourcc,
+                modifier: raw.modifier,
+                stride: raw.stride,
+                offset: raw.offset,
+            },
+            fd: raw.fd,
+            released,
+        })
+    }
+}
+
 pub struct Engine {
     pub profile: Profile,
     preview_config: PreviewConfig,
     preview_target: GlTarget,
     program_target: GlTarget,
     program_preview_target: GlTarget,
+    preview_ring: PreviewDmabufRing,
+    program_preview_ring: PreviewDmabufRing,
     scene_a: GlTarget,
     scene_b: GlTarget,
     sources: HashMap<String, SourceRuntime>,
@@ -576,6 +726,8 @@ impl Engine {
         let preview_target = gl.target_new(pw, ph);
         let program_target = gl.target_new(cw, ch);
         let program_preview_target = gl.target_new(pw, ph);
+        let preview_ring = PreviewDmabufRing::new(gl.clone(), pw, ph);
+        let program_preview_ring = PreviewDmabufRing::new(gl.clone(), pw, ph);
         let scene_a = gl.target_new(cw, ch);
         let scene_b = gl.target_new(cw, ch);
         let (portal_tx, portal_rx) = mpsc::channel();
@@ -591,6 +743,8 @@ impl Engine {
             preview_target,
             program_target,
             program_preview_target,
+            preview_ring,
+            program_preview_ring,
             scene_a,
             scene_b,
             sources: HashMap::new(),
@@ -673,6 +827,8 @@ impl Engine {
         self.scene_b.resize(cw, ch);
         self.preview_target.resize(pw, ph);
         self.program_preview_target.resize(pw, ph);
+        self.preview_ring.resize(pw, ph);
+        self.program_preview_ring.resize(pw, ph);
 
         if profile.scenes.is_empty() {
             // Keep at least one scene reference valid; UI prevents deleting the last scene.
@@ -722,6 +878,8 @@ impl Engine {
         let (pw, ph) = preview_dims(cw, ch, &self.preview_config);
         self.preview_target.resize(pw, ph);
         self.program_preview_target.resize(pw, ph);
+        self.preview_ring.resize(pw, ph);
+        self.program_preview_ring.resize(pw, ph);
         self.preview_dirty = true;
     }
 
@@ -2254,6 +2412,17 @@ impl Engine {
         }
     }
 
+    pub fn export_preview_dmabuf(&mut self) -> Result<ExportedPreview, PreviewExportError> {
+        self.gl.make_current();
+        self.preview_ring.export(&self.preview_target)
+    }
+
+    pub fn export_program_preview_dmabuf(&mut self) -> Result<ExportedPreview, PreviewExportError> {
+        self.gl.make_current();
+        self.program_preview_ring
+            .export(&self.program_preview_target)
+    }
+
     pub fn read_program_preview(&mut self) -> Option<(Vec<u8>, u32, u32)> {
         self.gl.make_current();
         let w = self.program_preview_target.width;
@@ -3178,6 +3347,7 @@ mod tests {
             enabled: true,
             max_width: 1920,
             max_height: 1080,
+            fps: 30,
         };
         assert_eq!(preview_dims(1920, 1080, &high), (1920, 1080));
         assert_eq!(preview_dims(3840, 2160, &high), (1920, 1080));
@@ -3187,8 +3357,135 @@ mod tests {
             enabled: true,
             max_width: 0,
             max_height: 99999,
+            fps: 0,
         };
         assert_eq!(preview_dims(1920, 1080, &clamped), (160, 90));
+    }
+
+    #[test]
+    fn dmabuf_export_roundtrip_preserves_orientation() {
+        let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+            "/dev/dri/renderD129"
+        } else {
+            "/dev/dri/renderD128"
+        };
+        let Ok(gl) = GlEngine::new(render_node) else {
+            return;
+        };
+        if !gl.has_dmabuf_export() {
+            return;
+        }
+        gl.make_current();
+        let src = gl.target_new(4, 4);
+        let export_target = gl.target_new(4, 4);
+        let dst = gl.target_new(4, 4);
+        let red = [255u8, 0, 0, 255];
+        let blue = [0u8, 0, 255, 255];
+        let red_tex = gl.texture_create(1, 1, &red);
+        let blue_tex = gl.texture_create(1, 1, &blue);
+        gl.bind_target(Some(&src));
+        gl.clear(0.0, 0.0, 0.0, 1.0);
+        gl.draw_texture(
+            &src,
+            red_tex,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            4.0,
+            2.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_OPAQUE,
+            1.0,
+        );
+        gl.draw_texture(
+            &src,
+            blue_tex,
+            1.0,
+            1.0,
+            0.0,
+            2.0,
+            4.0,
+            2.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_OPAQUE,
+            1.0,
+        );
+        gl.bind_target(Some(&export_target));
+        gl.draw_target_ex(
+            &export_target,
+            &src,
+            0.0,
+            0.0,
+            4.0,
+            4.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_COPY | FLAG_OPAQUE,
+            1.0,
+        );
+        let Some(export) = gl.export_target_dmabuf(&export_target) else {
+            panic!(
+                "dmabuf export failed: {}",
+                crate::engine::gl::last_gl_error()
+            );
+        };
+        let imported = gl.texture_create(4, 4, &[0u8; 64]);
+        assert!(gl.texture_update_dmabuf(
+            imported,
+            4,
+            4,
+            export.fourcc,
+            export.modifier,
+            export.fd,
+            export.offset,
+            export.stride,
+        ));
+        unsafe {
+            libc::close(export.fd);
+        }
+        gl.bind_target(Some(&dst));
+        gl.clear(0.0, 0.0, 0.0, 1.0);
+        gl.draw_texture(
+            &dst,
+            imported,
+            4.0,
+            4.0,
+            0.0,
+            0.0,
+            4.0,
+            4.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_OPAQUE,
+            1.0,
+        );
+        let mut buf = vec![0u8; 4 * 4 * 4];
+        assert!(gl.read_target(&dst, &mut buf));
+        let top = &buf[0..4];
+        let bottom = &buf[3 * 4 * 4..3 * 4 * 4 + 4];
+        assert!(top[0] > 200 && top[2] < 50, "top row was {top:?}");
+        assert!(
+            bottom[2] > 200 && bottom[0] < 50,
+            "bottom row was {bottom:?}"
+        );
+        gl.texture_destroy(red_tex);
+        gl.texture_destroy(blue_tex);
+        gl.texture_destroy(imported);
     }
 
     #[test]
