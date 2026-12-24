@@ -114,6 +114,7 @@ impl StingerRuntime {
                             width,
                             height,
                             generation: shared.generation,
+                            bgra: false,
                         });
                     }
                     let taken = slot.lock().unwrap().take();
@@ -209,6 +210,7 @@ impl StingerRuntime {
             width: f.width,
             height: f.height,
             generation: f.generation,
+            bgra: f.bgra,
         })
     }
 

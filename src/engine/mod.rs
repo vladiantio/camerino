@@ -11,8 +11,8 @@ use crate::bounds;
 use crate::capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
 use crate::capture::pw::PwCapture;
 use crate::config::{
-    AudioChannelKind, PreviewConfig, Profile, RecordingConfig, SceneConfig, SourceConfig,
-    SourceKind,
+    AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
+    SourceConfig, SourceKind,
 };
 use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{
@@ -889,11 +889,18 @@ impl Engine {
         self.preview_dirty = true;
     }
 
-    fn kind_fingerprint(kind: &SourceKind) -> String {
+    fn kind_fingerprint(kind: &SourceKind, canvas: &CanvasConfig) -> String {
         match kind {
             // Restore token updates must not recreate a live portal capture.
             SourceKind::Monitor { .. } => "monitor".to_string(),
             SourceKind::Window { .. } => "window".to_string(),
+            // Decode size is capped to the canvas, so recreate on canvas changes.
+            SourceKind::Media { .. } => format!(
+                "{}@{}x{}",
+                serde_json::to_string(kind).unwrap_or_default(),
+                canvas.width.max(2),
+                canvas.height.max(2)
+            ),
             // Muting a browser source is handled live without recreating its web view.
             SourceKind::Browser {
                 url,
@@ -954,7 +961,7 @@ impl Engine {
         }
 
         for src in all_sources {
-            let fp = Self::kind_fingerprint(&src.kind);
+            let fp = Self::kind_fingerprint(&src.kind, &profile.canvas);
             let needs_create = match self.sources.get(&src.id) {
                 Some(rt) => rt.fingerprint != fp,
                 None => true,
@@ -1087,7 +1094,14 @@ impl Engine {
                     .map(|c| c.id.clone());
                 let ring = channel_id.and_then(|cid| self.audio.ring_for_channel(&cid));
                 if !path.is_empty() {
-                    match MediaRuntime::new(src.id.clone(), path.clone(), *loop_playback, ring) {
+                    match MediaRuntime::new(
+                        src.id.clone(),
+                        path.clone(),
+                        *loop_playback,
+                        ring,
+                        profile.canvas.width.max(2),
+                        profile.canvas.height.max(2),
+                    ) {
                         Ok(media) => rt.media = Some(media),
                         Err(e) => self.emit(EngineEvent::Error(format!(
                             "Media source '{}': {e}",
@@ -2843,6 +2857,11 @@ impl Engine {
                 m.latest_frame().filter(|f| f.generation != uploaded)
             });
             if let Some(frame) = media_frame {
+                let tex_flags = if frame.bgra {
+                    FLAG_SWIZZLE | FLAG_OPAQUE
+                } else {
+                    0
+                };
                 match &mut rt.texture {
                     SourceTexture::Texture {
                         texture,
@@ -2852,7 +2871,7 @@ impl Engine {
                     } => {
                         if *texture != 0 && *width == frame.width && *height == frame.height {
                             gl.texture_update(*texture, frame.width, frame.height, &frame.data);
-                            *flags = 0;
+                            *flags = tex_flags;
                         } else {
                             if *texture != 0 {
                                 gl.texture_destroy(*texture);
@@ -2860,7 +2879,7 @@ impl Engine {
                             *texture = gl.texture_create(frame.width, frame.height, &frame.data);
                             *width = frame.width;
                             *height = frame.height;
-                            *flags = 0;
+                            *flags = tex_flags;
                         }
                     }
                     other => {
@@ -2874,7 +2893,7 @@ impl Engine {
                             texture: tex,
                             width: frame.width,
                             height: frame.height,
-                            flags: 0,
+                            flags: tex_flags,
                         };
                     }
                 }
@@ -2975,12 +2994,7 @@ impl Engine {
     fn has_pending_frames(&self) -> bool {
         for rt in self.sources.values() {
             if let Some(media) = rt.media.as_ref() {
-                let uploaded = media.uploaded_generation;
-                if media
-                    .latest_frame()
-                    .map(|f| f.generation != uploaded)
-                    .unwrap_or(false)
-                {
+                if media.latest_generation() != media.uploaded_generation {
                     return true;
                 }
             }

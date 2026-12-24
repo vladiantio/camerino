@@ -812,7 +812,7 @@ void camerino_gl_texture_update(CamerinoGL *gl, uint32_t texture, int w, int h, 
 {
     (void)gl;
     glBindTexture(GL_TEXTURE_2D, texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 }
 
 void camerino_gl_texture_destroy(CamerinoGL *gl, uint32_t texture)

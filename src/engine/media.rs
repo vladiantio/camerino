@@ -11,6 +11,52 @@ pub struct MediaFrame {
     pub width: u32,
     pub height: u32,
     pub generation: u64,
+    /// True when pixels are BGRA (hardware decoder output), false for RGBA.
+    pub bgra: bool,
+}
+
+fn fit_decode_size(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    if width == 0
+        || height == 0
+        || max_width == 0
+        || max_height == 0
+        || (width <= max_width && height <= max_height)
+    {
+        return (width, height);
+    }
+    let scale = (max_width as f64 / width as f64).min(max_height as f64 / height as f64);
+    let w = ((width as f64 * scale).round() as u32).max(2) & !1;
+    let h = ((height as f64 * scale).round() as u32).max(2) & !1;
+    (w, h)
+}
+
+fn spawn_video_decoder(
+    path: &str,
+    hardware: bool,
+    decoder_size: (u32, u32),
+    native_size: (u32, u32),
+) -> std::io::Result<Child> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if hardware {
+        cmd.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+    }
+    cmd.args(["-re", "-i", path, "-an"]);
+    if hardware {
+        let (w, h) = decoder_size;
+        let filter = if (w, h) != native_size {
+            format!("scale_cuda=w={w}:h={h}:format=bgra:interp_algo=bicubic,hwdownload,format=bgra")
+        } else {
+            "scale_cuda=format=bgra,hwdownload,format=bgra".to_string()
+        };
+        cmd.args(["-vf", &filter, "-f", "rawvideo", "-pix_fmt", "bgra", "-"]);
+    } else {
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 struct SharedFrame {
@@ -73,6 +119,26 @@ pub fn probe_duration_ms(path: &str) -> Option<u64> {
     }
 }
 
+fn probe_has_audio(path: &str) -> bool {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            path,
+        ])
+        .output();
+    match output {
+        Ok(o) if o.status.success() => !o.stdout.is_empty(),
+        _ => true,
+    }
+}
+
 fn signal_child(slot: &Arc<Mutex<Option<Child>>>, sig: i32) {
     let guard = slot.lock().unwrap();
     if let Some(child) = guard.as_ref() {
@@ -108,6 +174,8 @@ impl MediaRuntime {
         path: String,
         loop_playback: bool,
         audio_ring: Option<Arc<AudioRing>>,
+        max_width: u32,
+        max_height: u32,
     ) -> Result<Self, String> {
         if path.is_empty() {
             return Err("No media file selected".to_string());
@@ -116,6 +184,7 @@ impl MediaRuntime {
             return Err(format!("Media file not found: {path}"));
         }
         let (width, height) = probe_video_size(&path).unwrap_or((1280, 720));
+        let decode_size = fit_decode_size(width, height, max_width, max_height);
         let latest = Arc::new(Mutex::new(SharedFrame {
             frame: None,
             generation: 0,
@@ -138,7 +207,110 @@ impl MediaRuntime {
                 thread::Builder::new()
                     .name(format!("camerino-media-video-{source_id}"))
                     .spawn(move || {
-                        let frame_size = width as usize * height as usize * 4;
+                        let mut buf = Vec::new();
+                        let mut hardware = std::path::Path::new("/dev/nvidia0").exists();
+                        while !stop.load(Ordering::SeqCst) {
+                            let mut child = match spawn_video_decoder(
+                                &path,
+                                hardware,
+                                decode_size,
+                                (width, height),
+                            ) {
+                                Ok(c) => c,
+                                Err(_) => {
+                                    if hardware {
+                                        hardware = false;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            };
+                            let mut stdout = match child.stdout.take() {
+                                Some(s) => s,
+                                None => break,
+                            };
+                            *child_slot.lock().unwrap() = Some(child);
+                            if paused_v.load(Ordering::SeqCst) {
+                                signal_child(&child_slot, libc::SIGSTOP);
+                            }
+                            let (frame_w, frame_h) = if hardware {
+                                decode_size
+                            } else {
+                                (width, height)
+                            };
+                            let frame_size = frame_w as usize * frame_h as usize * 4;
+                            if buf.len() != frame_size {
+                                buf = vec![0u8; frame_size];
+                            }
+                            let mut frames_read = 0u64;
+                            loop {
+                                if stdout.read_exact(&mut buf).is_err() {
+                                    break;
+                                }
+                                if stop.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                frames_read += 1;
+                                let generation;
+                                let old_frame;
+                                {
+                                    let mut shared = latest.lock().unwrap();
+                                    shared.generation += 1;
+                                    generation = shared.generation;
+                                    old_frame = shared.frame.replace(MediaFrame {
+                                        data: Arc::new(buf),
+                                        width: frame_w,
+                                        height: frame_h,
+                                        generation,
+                                        bgra: hardware,
+                                    });
+                                }
+                                buf = match old_frame {
+                                    Some(old) => match Arc::try_unwrap(old.data) {
+                                        Ok(recycled) => recycled,
+                                        Err(_) => vec![0u8; frame_size],
+                                    },
+                                    None => vec![0u8; frame_size],
+                                };
+                            }
+                            let taken = child_slot.lock().unwrap().take();
+                            let status = match taken {
+                                Some(mut c) => c.wait().ok(),
+                                None => None,
+                            };
+                            let was_restart = restart.swap(false, Ordering::SeqCst);
+                            if stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if hardware
+                                && frames_read == 0
+                                && !was_restart
+                                && !status.map(|s| s.success()).unwrap_or(false)
+                            {
+                                // Hardware decode is unavailable for this file; fall back
+                                // to the software decoder for the rest of the runtime.
+                                hardware = false;
+                                continue;
+                            }
+                            if !loop_playback && !was_restart {
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+
+        let audio_thread = if probe_has_audio(&path) {
+            audio_ring.and_then(|ring| {
+                let path = path.clone();
+                let stop = stop.clone();
+                let paused_a = paused.clone();
+                let restart = restart_audio.clone();
+                let child_slot = audio_child.clone();
+                thread::Builder::new()
+                    .name(format!("camerino-media-audio-{source_id}"))
+                    .spawn(move || {
                         while !stop.load(Ordering::SeqCst) {
                             let mut child = match Command::new("ffmpeg")
                                 .args([
@@ -148,11 +320,13 @@ impl MediaRuntime {
                                     "-re",
                                     "-i",
                                     &path,
-                                    "-an",
+                                    "-vn",
                                     "-f",
-                                    "rawvideo",
-                                    "-pix_fmt",
-                                    "rgba",
+                                    "f32le",
+                                    "-ar",
+                                    "48000",
+                                    "-ac",
+                                    "2",
                                     "-",
                                 ])
                                 .stdin(Stdio::null())
@@ -168,25 +342,24 @@ impl MediaRuntime {
                                 None => break,
                             };
                             *child_slot.lock().unwrap() = Some(child);
-                            if paused_v.load(Ordering::SeqCst) {
+                            if paused_a.load(Ordering::SeqCst) {
                                 signal_child(&child_slot, libc::SIGSTOP);
                             }
-                            let mut buf = vec![0u8; frame_size];
+                            let mut block = [0.0f32; BLOCK_SAMPLES];
                             loop {
-                                if stdout.read_exact(&mut buf).is_err() {
+                                let bytes = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        block.as_mut_ptr() as *mut u8,
+                                        BLOCK_SAMPLES * 4,
+                                    )
+                                };
+                                if stdout.read_exact(bytes).is_err() {
                                     break;
                                 }
                                 if stop.load(Ordering::SeqCst) {
                                     break;
                                 }
-                                let mut shared = latest.lock().unwrap();
-                                shared.generation += 1;
-                                shared.frame = Some(MediaFrame {
-                                    data: Arc::new(buf.clone()),
-                                    width,
-                                    height,
-                                    generation: shared.generation,
-                                });
+                                ring.push(&block);
                             }
                             let taken = child_slot.lock().unwrap().take();
                             if let Some(mut c) = taken {
@@ -201,84 +374,11 @@ impl MediaRuntime {
                             }
                         }
                     })
-                    .map_err(|e| e.to_string())?,
-            )
+                    .ok()
+            })
+        } else {
+            None
         };
-
-        let audio_thread = audio_ring.and_then(|ring| {
-            let path = path.clone();
-            let stop = stop.clone();
-            let paused_a = paused.clone();
-            let restart = restart_audio.clone();
-            let child_slot = audio_child.clone();
-            thread::Builder::new()
-                .name(format!("camerino-media-audio-{source_id}"))
-                .spawn(move || {
-                    while !stop.load(Ordering::SeqCst) {
-                        let mut child = match Command::new("ffmpeg")
-                            .args([
-                                "-hide_banner",
-                                "-loglevel",
-                                "error",
-                                "-re",
-                                "-i",
-                                &path,
-                                "-vn",
-                                "-f",
-                                "f32le",
-                                "-ar",
-                                "48000",
-                                "-ac",
-                                "2",
-                                "-",
-                            ])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
-                            Ok(c) => c,
-                            Err(_) => break,
-                        };
-                        let mut stdout = match child.stdout.take() {
-                            Some(s) => s,
-                            None => break,
-                        };
-                        *child_slot.lock().unwrap() = Some(child);
-                        if paused_a.load(Ordering::SeqCst) {
-                            signal_child(&child_slot, libc::SIGSTOP);
-                        }
-                        let mut block = [0.0f32; BLOCK_SAMPLES];
-                        loop {
-                            let bytes = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    block.as_mut_ptr() as *mut u8,
-                                    BLOCK_SAMPLES * 4,
-                                )
-                            };
-                            if stdout.read_exact(bytes).is_err() {
-                                break;
-                            }
-                            if stop.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            ring.push(&block);
-                        }
-                        let taken = child_slot.lock().unwrap().take();
-                        if let Some(mut c) = taken {
-                            let _ = c.wait();
-                        }
-                        let was_restart = restart.swap(false, Ordering::SeqCst);
-                        if stop.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        if !loop_playback && !was_restart {
-                            break;
-                        }
-                    }
-                })
-                .ok()
-        });
 
         Ok(Self {
             latest,
@@ -301,7 +401,13 @@ impl MediaRuntime {
             width: f.width,
             height: f.height,
             generation: f.generation,
+            bgra: f.bgra,
         })
+    }
+
+    pub fn latest_generation(&self) -> u64 {
+        let shared = self.latest.lock().unwrap();
+        shared.generation
     }
 
     pub fn is_playing(&self) -> bool {
@@ -350,5 +456,19 @@ impl MediaRuntime {
 impl Drop for MediaRuntime {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_decode_size;
+
+    #[test]
+    fn decode_size_caps_to_canvas_and_preserves_aspect() {
+        assert_eq!(fit_decode_size(2560, 1440, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_decode_size(3840, 2160, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_decode_size(1080, 1920, 1920, 1080), (608, 1080));
+        assert_eq!(fit_decode_size(1280, 720, 1920, 1080), (1280, 720));
+        assert_eq!(fit_decode_size(4096, 2160, 1920, 1080), (1920, 1012));
     }
 }
