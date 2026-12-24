@@ -1,8 +1,11 @@
 use crate::audio::filter::BLOCK_SAMPLES;
 use crate::audio::mixer::AudioRing;
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{BufWriter, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -30,8 +33,82 @@ fn fit_decode_size(width: u32, height: u32, max_width: u32, max_height: u32) -> 
     (w, h)
 }
 
+struct LoopList {
+    path: PathBuf,
+}
+
+impl Drop for LoopList {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn loop_repeat_count(duration_ms: u64) -> u64 {
+    const TARGET_MS: u64 = 24 * 60 * 60 * 1000;
+    const MIN_ENTRIES: u64 = 256;
+    const MAX_ENTRIES: u64 = 100_000;
+    let duration_ms = duration_ms.max(1);
+    TARGET_MS
+        .div_ceil(duration_ms)
+        .clamp(MIN_ENTRIES, MAX_ENTRIES)
+}
+
+fn escape_concat_path(path: &str) -> String {
+    path.replace('\'', "'\\''")
+}
+
+fn create_loop_list(path: &str, duration_ms: u64) -> std::io::Result<LoopList> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let escaped = escape_concat_path(path);
+    let repeats = loop_repeat_count(duration_ms);
+    for _ in 0..8 {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let list_path = dir.join(format!(
+            "camerino-media-loop-{}-{id}.txt",
+            std::process::id()
+        ));
+        let file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&list_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let mut writer = BufWriter::new(file);
+        writeln!(writer, "ffconcat version 1.0")?;
+        for _ in 0..repeats {
+            writeln!(writer, "file '{escaped}'")?;
+        }
+        writer.flush()?;
+        return Ok(LoopList { path: list_path });
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create media loop list",
+    ))
+}
+
+fn add_realtime_input(cmd: &mut Command, path: &str, loop_list: Option<&Path>) {
+    if let Some(list) = loop_list {
+        // The concat demuxer keeps timestamps continuous across repeated entries,
+        // so ffmpeg's readrate pacing has no stall at loop boundaries (unlike
+        // restarting the process or using -stream_loop with -re).
+        cmd.args(["-f", "concat", "-safe", "0", "-re", "-i"]);
+        cmd.arg(list);
+    } else {
+        cmd.args(["-re", "-i", path]);
+    }
+}
+
 fn spawn_video_decoder(
     path: &str,
+    loop_list: Option<&Path>,
     hardware: bool,
     decoder_size: (u32, u32),
     native_size: (u32, u32),
@@ -41,7 +118,8 @@ fn spawn_video_decoder(
     if hardware {
         cmd.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
     }
-    cmd.args(["-re", "-i", path, "-an"]);
+    add_realtime_input(&mut cmd, path, loop_list);
+    cmd.arg("-an");
     if hardware {
         let (w, h) = decoder_size;
         let filter = if (w, h) != native_size {
@@ -165,6 +243,7 @@ pub struct MediaRuntime {
     audio_child: Arc<Mutex<Option<Child>>>,
     video_thread: Option<JoinHandle<()>>,
     audio_thread: Option<JoinHandle<()>>,
+    _loop_list: Option<LoopList>,
     pub uploaded_generation: u64,
 }
 
@@ -185,6 +264,13 @@ impl MediaRuntime {
         }
         let (width, height) = probe_video_size(&path).unwrap_or((1280, 720));
         let decode_size = fit_decode_size(width, height, max_width, max_height);
+        let loop_list = if loop_playback {
+            let duration_ms = probe_duration_ms(&path).unwrap_or(10_000);
+            create_loop_list(&path, duration_ms).ok()
+        } else {
+            None
+        };
+        let loop_file = loop_list.as_ref().map(|list| list.path.clone());
         let latest = Arc::new(Mutex::new(SharedFrame {
             frame: None,
             generation: 0,
@@ -198,6 +284,7 @@ impl MediaRuntime {
 
         let video_thread = {
             let path = path.clone();
+            let loop_file = loop_file.clone();
             let latest = latest.clone();
             let stop = stop.clone();
             let paused_v = paused.clone();
@@ -212,6 +299,7 @@ impl MediaRuntime {
                         while !stop.load(Ordering::SeqCst) {
                             let mut child = match spawn_video_decoder(
                                 &path,
+                                loop_file.as_deref(),
                                 hardware,
                                 decode_size,
                                 (width, height),
@@ -304,6 +392,7 @@ impl MediaRuntime {
         let audio_thread = if probe_has_audio(&path) {
             audio_ring.and_then(|ring| {
                 let path = path.clone();
+                let loop_file = loop_file.clone();
                 let stop = stop.clone();
                 let paused_a = paused.clone();
                 let restart = restart_audio.clone();
@@ -312,23 +401,11 @@ impl MediaRuntime {
                     .name(format!("camerino-media-audio-{source_id}"))
                     .spawn(move || {
                         while !stop.load(Ordering::SeqCst) {
-                            let mut child = match Command::new("ffmpeg")
-                                .args([
-                                    "-hide_banner",
-                                    "-loglevel",
-                                    "error",
-                                    "-re",
-                                    "-i",
-                                    &path,
-                                    "-vn",
-                                    "-f",
-                                    "f32le",
-                                    "-ar",
-                                    "48000",
-                                    "-ac",
-                                    "2",
-                                    "-",
-                                ])
+                            let mut cmd = Command::new("ffmpeg");
+                            cmd.args(["-hide_banner", "-loglevel", "error"]);
+                            add_realtime_input(&mut cmd, &path, loop_file.as_deref());
+                            cmd.args(["-vn", "-f", "f32le", "-ar", "48000", "-ac", "2", "-"]);
+                            let mut child = match cmd
                                 .stdin(Stdio::null())
                                 .stdout(Stdio::piped())
                                 .stderr(Stdio::null())
@@ -390,6 +467,7 @@ impl MediaRuntime {
             audio_child,
             video_thread,
             audio_thread,
+            _loop_list: loop_list,
             uploaded_generation: 0,
         })
     }
@@ -461,7 +539,7 @@ impl Drop for MediaRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_decode_size;
+    use super::{escape_concat_path, fit_decode_size, loop_repeat_count};
 
     #[test]
     fn decode_size_caps_to_canvas_and_preserves_aspect() {
@@ -470,5 +548,16 @@ mod tests {
         assert_eq!(fit_decode_size(1080, 1920, 1920, 1080), (608, 1080));
         assert_eq!(fit_decode_size(1280, 720, 1920, 1080), (1280, 720));
         assert_eq!(fit_decode_size(4096, 2160, 1920, 1080), (1920, 1012));
+    }
+
+    #[test]
+    fn loop_list_covers_a_day_and_escapes_quotes() {
+        assert_eq!(loop_repeat_count(10_000), 8640);
+        assert_eq!(loop_repeat_count(1), 100_000);
+        assert_eq!(loop_repeat_count(10_000_000), 256);
+        assert_eq!(
+            escape_concat_path("/tmp/it's a clip.mp4"),
+            "/tmp/it'\\''s a clip.mp4"
+        );
     }
 }
