@@ -1,6 +1,10 @@
 use crate::config::{ColorRange, ColorSpace, ScaleFilter};
+use crate::engine::frame::{FramePool, VideoFrame};
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const FLAG_PREMULT: c_int = 1;
 pub const FLAG_SWIZZLE: c_int = 2;
@@ -147,6 +151,20 @@ extern "C" {
         target: *mut CamerinoTarget,
         dst: *mut u8,
     ) -> c_int;
+    fn camerino_gl_async_readback_supported(gl: *mut CamerinoGL) -> c_int;
+    fn camerino_gl_pbo_create(gl: *mut CamerinoGL, size: c_int) -> u32;
+    fn camerino_gl_pbo_destroy(gl: *mut CamerinoGL, pbo: u32);
+    fn camerino_gl_read_planes_to_pbo(
+        gl: *mut CamerinoGL,
+        y: *mut CamerinoTarget,
+        u: *mut CamerinoTarget,
+        v: *mut CamerinoTarget,
+        pbo: u32,
+        frame_len: c_int,
+    ) -> *mut c_void;
+    fn camerino_gl_sync_ready(gl: *mut CamerinoGL, sync: *mut c_void, timeout_ns: u64) -> c_int;
+    fn camerino_gl_pbo_copy(gl: *mut CamerinoGL, pbo: u32, size: c_int, dst: *mut u8) -> c_int;
+    fn camerino_gl_sync_destroy(gl: *mut CamerinoGL, sync: *mut c_void);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -165,20 +183,39 @@ pub struct YuvConversionSpec {
     pub scale_filter: ScaleFilter,
 }
 
+const PBO_RING_SLOTS: usize = 3;
+const FRAME_POOL_MAX_BUFFERS: usize = 6;
+
+struct PendingReadback {
+    pbo: u32,
+    sync: *mut c_void,
+}
+
 pub struct YuvFrameConverter {
+    spec: YuvConversionSpec,
     width: u32,
     height: u32,
     format: YuvFormat,
+    frame_len: usize,
+    gl: *mut CamerinoGL,
     y: GlTarget,
     u: GlTarget,
     v: Option<GlTarget>,
+    pool: Arc<FramePool>,
+    async_enabled: bool,
+    free_pbos: Vec<u32>,
+    pending: VecDeque<PendingReadback>,
 }
 
 impl YuvFrameConverter {
-    pub fn new(gl: &GlEngine, width: u32, height: u32, format: YuvFormat) -> Option<Self> {
+    pub fn new(gl: &GlEngine, spec: YuvConversionSpec) -> Option<Self> {
+        let width = spec.width;
+        let height = spec.height;
+        let format = spec.format;
         if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return None;
         }
+        gl.make_current();
         let y = gl.target_new_format(width, height, 1)?;
         let (u, v) = match format {
             YuvFormat::Nv12 => (gl.target_new_format(width / 2, height / 2, 2)?, None),
@@ -187,46 +224,64 @@ impl YuvFrameConverter {
                 Some(gl.target_new_format(width / 2, height / 2, 1)?),
             ),
         };
+        let frame_len = (width as usize) * (height as usize) * 3 / 2;
+        let pool = FramePool::new(frame_len, FRAME_POOL_MAX_BUFFERS);
+        let mut free_pbos = Vec::new();
+        let mut async_enabled = unsafe { camerino_gl_async_readback_supported(gl.ptr) != 0 };
+        if async_enabled {
+            for _ in 0..PBO_RING_SLOTS {
+                let pbo = unsafe { camerino_gl_pbo_create(gl.ptr, frame_len as c_int) };
+                if pbo == 0 {
+                    async_enabled = false;
+                    break;
+                }
+                free_pbos.push(pbo);
+            }
+            if !async_enabled {
+                for pbo in free_pbos.drain(..) {
+                    unsafe { camerino_gl_pbo_destroy(gl.ptr, pbo) };
+                }
+            }
+        }
         Some(Self {
+            spec,
             width,
             height,
             format,
+            frame_len,
+            gl: gl.ptr,
             y,
             u,
             v,
+            pool,
+            async_enabled,
+            free_pbos,
+            pending: VecDeque::new(),
         })
     }
 
-    pub fn convert(
-        &self,
-        gl: &GlEngine,
-        source: &GlTarget,
-        spec: &YuvConversionSpec,
-    ) -> Option<Vec<u8>> {
-        if spec.width != self.width || spec.height != self.height || spec.format != self.format {
-            return None;
-        }
+    fn render_planes(&self, gl: &GlEngine, source: &GlTarget) -> bool {
         gl.make_current();
         let format = match self.format {
             YuvFormat::Nv12 => 0,
             YuvFormat::I420 => 1,
         };
-        let color_space = match spec.color_space {
+        let color_space = match self.spec.color_space {
             ColorSpace::Bt709 => 0,
             ColorSpace::Bt601 => 1,
         };
-        let color_range = match spec.color_range {
+        let color_range = match self.spec.color_range {
             ColorRange::Limited => 0,
             ColorRange::Full => 1,
         };
-        let scale_filter = match spec.scale_filter {
+        let scale_filter = match self.spec.scale_filter {
             ScaleFilter::Nearest => 0,
             ScaleFilter::Area => 1,
             ScaleFilter::Bilinear => 2,
             ScaleFilter::Bicubic => 3,
         };
         let v_ptr = self.v.as_ref().map(|t| t.ptr).unwrap_or(ptr::null_mut());
-        let ok = unsafe {
+        unsafe {
             camerino_gl_convert_yuv(
                 gl.ptr,
                 source.ptr,
@@ -239,32 +294,143 @@ impl YuvFrameConverter {
                 scale_filter,
                 self.width as c_int,
                 self.height as c_int,
-            )
-        };
-        if ok == 0 {
+            ) != 0
+        }
+    }
+
+    pub fn convert_sync(&self, gl: &GlEngine, source: &GlTarget) -> Option<Arc<VideoFrame>> {
+        let mut buf = self.pool.take_buffer()?;
+        if !self.render_planes(gl, source) {
+            drop(self.pool.wrap(buf));
             return None;
         }
         let y_len = (self.width as usize) * (self.height as usize);
         let chroma_len = y_len / 4;
-        let mut out = vec![0u8; y_len + chroma_len * 2];
-        let out_ptr = out.as_mut_ptr();
+        let out_ptr = buf.as_mut_ptr();
         let read_y = unsafe { camerino_gl_read_plane(gl.ptr, self.y.ptr, out_ptr) != 0 };
-        if !read_y {
+        let read_u = read_y
+            && unsafe { camerino_gl_read_plane(gl.ptr, self.u.ptr, out_ptr.add(y_len)) != 0 };
+        let read_v = match self.v.as_ref() {
+            Some(v) => {
+                read_u
+                    && unsafe {
+                        camerino_gl_read_plane(gl.ptr, v.ptr, out_ptr.add(y_len + chroma_len)) != 0
+                    }
+            }
+            None => true,
+        };
+        if !read_y || !read_u || !read_v {
+            drop(self.pool.wrap(buf));
             return None;
         }
-        let read_u = unsafe { camerino_gl_read_plane(gl.ptr, self.u.ptr, out_ptr.add(y_len)) != 0 };
-        if !read_u {
+        Some(self.pool.wrap(buf))
+    }
+
+    pub fn queue(&mut self, gl: &GlEngine, source: &GlTarget) -> Option<Arc<VideoFrame>> {
+        if !self.async_enabled {
+            return self.convert_sync(gl, source);
+        }
+        let pbo = self.free_pbos.pop()?;
+        if !self.render_planes(gl, source) {
+            self.free_pbos.push(pbo);
             return None;
         }
-        if let Some(v) = self.v.as_ref() {
-            let read_v = unsafe {
-                camerino_gl_read_plane(gl.ptr, v.ptr, out_ptr.add(y_len + chroma_len)) != 0
-            };
-            if !read_v {
-                return None;
+        let v_ptr = self.v.as_ref().map(|t| t.ptr).unwrap_or(ptr::null_mut());
+        let sync = unsafe {
+            camerino_gl_read_planes_to_pbo(
+                gl.ptr,
+                self.y.ptr,
+                self.u.ptr,
+                v_ptr,
+                pbo,
+                self.frame_len as c_int,
+            )
+        };
+        if sync.is_null() {
+            self.free_pbos.push(pbo);
+            return None;
+        }
+        self.pending.push_back(PendingReadback { pbo, sync });
+        None
+    }
+
+    fn finish_pending(
+        &mut self,
+        gl: &GlEngine,
+        entry: PendingReadback,
+        ready: bool,
+        out: &mut Vec<Arc<VideoFrame>>,
+    ) {
+        if ready {
+            if let Some(mut buf) = self.pool.take_buffer() {
+                let copy_ok = unsafe {
+                    camerino_gl_pbo_copy(
+                        gl.ptr,
+                        entry.pbo,
+                        self.frame_len as c_int,
+                        buf.as_mut_ptr(),
+                    ) != 0
+                };
+                if copy_ok {
+                    out.push(self.pool.wrap(buf));
+                } else {
+                    drop(self.pool.wrap(buf));
+                }
             }
         }
-        Some(out)
+        unsafe {
+            camerino_gl_sync_destroy(gl.ptr, entry.sync);
+        }
+        self.free_pbos.push(entry.pbo);
+    }
+
+    pub fn poll_ready(&mut self, gl: &GlEngine) -> Vec<Arc<VideoFrame>> {
+        gl.make_current();
+        let mut out = Vec::new();
+        while let Some(front) = self.pending.front() {
+            let ready = unsafe { camerino_gl_sync_ready(gl.ptr, front.sync, 0) };
+            if ready == 0 {
+                break;
+            }
+            let entry = self.pending.pop_front().unwrap();
+            self.finish_pending(gl, entry, ready > 0, &mut out);
+        }
+        out
+    }
+
+    pub fn flush(&mut self, gl: &GlEngine, timeout: Duration) -> Vec<Arc<VideoFrame>> {
+        gl.make_current();
+        let mut out = Vec::new();
+        let deadline = Instant::now() + timeout;
+        while let Some(front) = self.pending.front() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout_ns = remaining.as_nanos().min(u64::MAX as u128) as u64;
+            let ready = unsafe { camerino_gl_sync_ready(gl.ptr, front.sync, timeout_ns) };
+            if ready == 0 {
+                break;
+            }
+            let entry = self.pending.pop_front().unwrap();
+            self.finish_pending(gl, entry, ready > 0, &mut out);
+        }
+        out
+    }
+}
+
+impl Drop for YuvFrameConverter {
+    fn drop(&mut self) {
+        if self.gl.is_null() {
+            return;
+        }
+        unsafe {
+            camerino_gl_make_current(self.gl);
+            while let Some(entry) = self.pending.pop_front() {
+                camerino_gl_sync_destroy(self.gl, entry.sync);
+                camerino_gl_pbo_destroy(self.gl, entry.pbo);
+            }
+            for pbo in self.free_pbos.drain(..) {
+                camerino_gl_pbo_destroy(self.gl, pbo);
+            }
+        }
     }
 }
 

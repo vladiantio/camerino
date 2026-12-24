@@ -184,7 +184,7 @@ WPE WebKit 2.54 does not expose a per-view PCM callback. Page audio from all Bro
 - `src/config.rs`: global config and named profiles.
 - `src/history.rs`: per-Profile Undo/Redo history of the undoable Profile slice and change-focus diffing.
 - `src/bounds.rs`: Bounds geometry (scaling modes, alignment, Crop to Bounds and Auto transitions).
-- `src/engine/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), scenes/transitions/stinger, media and PipeWire capture (`pw_capture.c`), GPU output scaling and YUV conversion (NV12 for NVENC, I420 for `libx264`), ffmpeg output pipelines (a shared stream video encoder fanning out to Stream and Recording mux sinks when Stream Encoder Reuse applies), text/image helpers.
+- `src/engine/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), scenes/transitions/stinger, media and PipeWire capture (`pw_capture.c`), GPU output scaling and YUV conversion (NV12 for NVENC, I420 for `libx264`) with asynchronous PBO readback and a pooled frame buffer, ffmpeg output pipelines (a shared stream video encoder fanning out to Stream and Recording mux sinks when Stream Encoder Reuse applies), text/image helpers.
 - `src/audio/`: PipeWire/Pulse capture and monitoring (`pulse.c`), mixer thread, gate/compressor/RNNoise filters, device discovery through `pactl`.
 - `src/web/`: WPE WebKit 2.54 custom WPE Platform shim (`wpe_platform.c`).
 - `src/capture/portal.rs`: ScreenCast portal session via `ashpd`.

@@ -25,8 +25,40 @@
 #ifndef GL_RG8
 #define GL_RG8 0x822B
 #endif
+#ifndef GL_PIXEL_PACK_BUFFER
+#define GL_PIXEL_PACK_BUFFER 0x88EB
+#endif
+#ifndef GL_STREAM_READ
+#define GL_STREAM_READ 0x88E1
+#endif
+#ifndef GL_MAP_READ_BIT
+#define GL_MAP_READ_BIT 0x0001
+#endif
+#ifndef GL_SYNC_GPU_COMMANDS_COMPLETE
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#endif
+#ifndef GL_SYNC_FLUSH_COMMANDS_BIT
+#define GL_SYNC_FLUSH_COMMANDS_BIT 0x0001
+#endif
+#ifndef GL_ALREADY_SIGNALED
+#define GL_ALREADY_SIGNALED 0x911A
+#endif
+#ifndef GL_TIMEOUT_EXPIRED
+#define GL_TIMEOUT_EXPIRED 0x911B
+#endif
+#ifndef GL_CONDITION_SATISFIED
+#define GL_CONDITION_SATISFIED 0x911C
+#endif
+#ifndef GL_WAIT_FAILED
+#define GL_WAIT_FAILED 0x911D
+#endif
 
 typedef void (*PFNGLIMAGE2D)(GLenum, GLeglImageOES);
+typedef void *(*CAMPFNGLMAPBUFFERRANGE)(GLenum, intptr_t, ptrdiff_t, GLbitfield);
+typedef GLboolean (*CAMPFNGLUNMAPBUFFER)(GLenum);
+typedef void *(*CAMPFNGLFENCESYNC)(GLenum, GLbitfield);
+typedef GLenum (*CAMPFNGLCLIENTWAITSYNC)(void *, GLbitfield, uint64_t);
+typedef void (*CAMPFNGLDELETESYNC)(void *);
 
 struct CamerinoGL {
     int drm_fd;
@@ -62,6 +94,12 @@ struct CamerinoGL {
     PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_dmabuf_modifiers;
     PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC export_dmabuf_query;
     PFNEGLEXPORTDMABUFIMAGEMESAPROC export_dmabuf_image;
+    CAMPFNGLMAPBUFFERRANGE map_buffer_range;
+    CAMPFNGLUNMAPBUFFER unmap_buffer;
+    CAMPFNGLFENCESYNC fence_sync;
+    CAMPFNGLCLIENTWAITSYNC client_wait_sync;
+    CAMPFNGLDELETESYNC delete_sync;
+    int async_readback;
 };
 
 struct CamerinoTarget {
@@ -450,6 +488,15 @@ CamerinoGL *camerino_gl_create(const char *render_node)
         (PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC)eglGetProcAddress("eglExportDMABUFImageQueryMESA");
     gl->export_dmabuf_image =
         (PFNEGLEXPORTDMABUFIMAGEMESAPROC)eglGetProcAddress("eglExportDMABUFImageMESA");
+    gl->map_buffer_range =
+        (CAMPFNGLMAPBUFFERRANGE)eglGetProcAddress("glMapBufferRange");
+    gl->unmap_buffer = (CAMPFNGLUNMAPBUFFER)eglGetProcAddress("glUnmapBuffer");
+    gl->fence_sync = (CAMPFNGLFENCESYNC)eglGetProcAddress("glFenceSync");
+    gl->client_wait_sync =
+        (CAMPFNGLCLIENTWAITSYNC)eglGetProcAddress("glClientWaitSync");
+    gl->delete_sync = (CAMPFNGLDELETESYNC)eglGetProcAddress("glDeleteSync");
+    gl->async_readback = gl->map_buffer_range && gl->unmap_buffer && gl->fence_sync &&
+                         gl->client_wait_sync && gl->delete_sync;
     if (!init_shader(gl) || !init_yuv_shader(gl)) {
         camerino_gl_destroy(gl);
         return NULL;
@@ -1027,7 +1074,6 @@ int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
         if (!draw_yuv_plane(gl, v, src, 3, scale_filter, identity, kr, kb, full_range, out_w, out_h))
             return 0;
     }
-    glFinish();
     return 1;
 }
 
@@ -1044,4 +1090,119 @@ int camerino_gl_read_plane(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst)
         return 0;
     }
     return 1;
+}
+
+int camerino_gl_async_readback_supported(CamerinoGL *gl)
+{
+    return gl && gl->async_readback;
+}
+
+uint32_t camerino_gl_pbo_create(CamerinoGL *gl, int size)
+{
+    if (!gl || size <= 0)
+        return 0;
+    GLuint pbo = 0;
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)size, NULL, GL_STREAM_READ);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR || pbo == 0) {
+        set_error("pbo create failed: 0x%x", err);
+        if (pbo != 0)
+            glDeleteBuffers(1, &pbo);
+        return 0;
+    }
+    return (uint32_t)pbo;
+}
+
+void camerino_gl_pbo_destroy(CamerinoGL *gl, uint32_t pbo)
+{
+    (void)gl;
+    if (pbo == 0)
+        return;
+    GLuint id = (GLuint)pbo;
+    glDeleteBuffers(1, &id);
+}
+
+void *camerino_gl_read_planes_to_pbo(CamerinoGL *gl, CamerinoTarget *y,
+                                      CamerinoTarget *u, CamerinoTarget *v,
+                                      uint32_t pbo, int frame_len)
+{
+    if (!gl || !y || !u || !gl->async_readback || pbo == 0 || frame_len <= 0)
+        return NULL;
+    while (glGetError() != GL_NO_ERROR) {
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    CamerinoTarget *planes[3] = {y, u, v};
+    int count = v ? 3 : 2;
+    int offset = 0;
+    for (int i = 0; i < count; i++) {
+        CamerinoTarget *t = planes[i];
+        int bytes = t->w * t->h * t->channels;
+        if (offset + bytes > frame_len) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            set_error("pbo frame too small for planes");
+            return NULL;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+        glReadPixels(0, 0, t->w, t->h, t->format, GL_UNSIGNED_BYTE,
+                     (void *)(uintptr_t)offset);
+        offset += bytes;
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        set_error("pbo plane read failed: 0x%x", err);
+        return NULL;
+    }
+    void *sync = gl->fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!sync) {
+        set_error("pbo fence failed");
+        return NULL;
+    }
+    glFlush();
+    return sync;
+}
+
+int camerino_gl_sync_ready(CamerinoGL *gl, void *sync, uint64_t timeout_ns)
+{
+    if (!gl || !sync || !gl->async_readback)
+        return -1;
+    GLenum status = gl->client_wait_sync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, timeout_ns);
+    if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED)
+        return 1;
+    if (status == GL_TIMEOUT_EXPIRED)
+        return 0;
+    set_error("pbo sync wait failed: 0x%x", status);
+    return -1;
+}
+
+int camerino_gl_pbo_copy(CamerinoGL *gl, uint32_t pbo, int size, uint8_t *dst)
+{
+    if (!gl || !gl->async_readback || pbo == 0 || size <= 0 || !dst)
+        return 0;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    void *ptr = gl->map_buffer_range(GL_PIXEL_PACK_BUFFER, 0, (ptrdiff_t)size, GL_MAP_READ_BIT);
+    if (!ptr) {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        set_error("pbo map failed: 0x%x", glGetError());
+        return 0;
+    }
+    memcpy(dst, ptr, (size_t)size);
+    GLboolean ok = gl->unmap_buffer(GL_PIXEL_PACK_BUFFER);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    GLenum err = glGetError();
+    if (!ok || err != GL_NO_ERROR) {
+        set_error("pbo unmap failed: 0x%x", err);
+        return 0;
+    }
+    return 1;
+}
+
+void camerino_gl_sync_destroy(CamerinoGL *gl, void *sync)
+{
+    if (gl && gl->delete_sync && sync)
+        gl->delete_sync(sync);
 }

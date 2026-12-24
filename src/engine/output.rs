@@ -2,6 +2,7 @@ use crate::config::{
     recording_directory, ColorRange, ColorSpace, EncoderCodec, EncoderConfig, EncoderOutput,
     Profile, RecordingConfig,
 };
+use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{YuvConversionSpec, YuvFormat};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -17,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type SpawnOutput = (Child, Option<ChildStdin>, Vec<File>, Vec<JoinHandle<()>>);
-type VideoChannel = (SyncSender<Arc<Vec<u8>>>, Receiver<Arc<Vec<u8>>>);
+type VideoChannel = (SyncSender<Arc<VideoFrame>>, Receiver<Arc<VideoFrame>>);
 
 #[derive(Clone, Debug)]
 pub enum OutputKind {
@@ -30,7 +31,7 @@ pub struct OutputHandle {
     pub started_at: Instant,
     pub paused_total: Duration,
     pub paused_since: Option<Instant>,
-    pub video_tx: Option<SyncSender<Arc<Vec<u8>>>>,
+    pub video_tx: Option<SyncSender<Arc<VideoFrame>>>,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     pub paused_flag: Arc<AtomicBool>,
     pub fps: u32,
@@ -90,7 +91,7 @@ impl OutputHandle {
         }
     }
 
-    pub fn send_video(&self, frame: Arc<Vec<u8>>) {
+    pub fn send_video(&self, frame: Arc<VideoFrame>) {
         if let Some(tx) = &self.video_tx {
             let _ = tx.try_send(frame);
         }
@@ -941,7 +942,7 @@ fn encoder_args(spec: &VideoSpec) -> Vec<String> {
 
 pub struct SharedVideoEncoder {
     spec: VideoSpec,
-    video_tx: Option<SyncSender<Arc<Vec<u8>>>>,
+    video_tx: Option<SyncSender<Arc<VideoFrame>>>,
     frame_accumulator: f64,
     sinks: Arc<Mutex<HashMap<u64, SinkEntry>>>,
     writer_thread: Option<JoinHandle<()>>,
@@ -970,12 +971,12 @@ impl SharedVideoEncoder {
             .stdout
             .take()
             .ok_or_else(|| "Encoder stdout missing".to_string())?;
-        let (video_tx, video_rx) = sync_channel::<Arc<Vec<u8>>>(2);
+        let (video_tx, video_rx) = sync_channel::<Arc<VideoFrame>>(2);
         let writer_thread = thread::Builder::new()
             .name("camerino-encoder-video".into())
             .spawn(move || {
                 while let Ok(frame) = video_rx.recv() {
-                    if stdin.write_all(frame.as_slice()).is_err() {
+                    if stdin.write_all(frame.data()).is_err() {
                         break;
                     }
                 }
@@ -1018,7 +1019,7 @@ impl SharedVideoEncoder {
         }
     }
 
-    pub fn send_video(&self, frame: Arc<Vec<u8>>) {
+    pub fn send_video(&self, frame: Arc<VideoFrame>) {
         if let Some(tx) = &self.video_tx {
             let _ = tx.try_send(frame);
         }
@@ -1576,7 +1577,7 @@ pub fn start_recording(
                 .name("camerino-rec-video".into())
                 .spawn(move || {
                     while let Ok(frame) = video_rx.recv() {
-                        if stdin.write_all(frame.as_slice()).is_err() {
+                        if stdin.write_all(frame.data()).is_err() {
                             break;
                         }
                     }
@@ -1891,7 +1892,7 @@ mod tests {
         let handle = start_recording(&profile, Vec::new()).unwrap();
         let OutputKind::Recording { path } = &handle.kind;
         let path = path.clone();
-        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for i in 0..15 {
             handle.send_video(frame.clone());
@@ -1962,7 +1963,7 @@ mod tests {
         let encoder = SharedVideoEncoder::new(shared_test_spec()).unwrap();
         let sink = start_shared_recording_sink(&rec, Vec::new(), &encoder, 1).unwrap();
         let path = sink.path.clone();
-        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for _ in 0..45 {
             encoder.send_video(frame.clone());
@@ -1998,7 +1999,7 @@ mod tests {
         let spec = VideoSpec::for_stream(&profile);
         let encoder = SharedVideoEncoder::new(spec).unwrap();
         let sink = spawn_stream_sink(&profile, "", &encoder, 3).unwrap();
-        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for _ in 0..45 {
             encoder.send_video(frame.clone());
@@ -2035,7 +2036,7 @@ mod tests {
         let sink = start_shared_recording_sink(&rec, tracks, &encoder, 4).unwrap();
         let path = sink.path.clone();
         assert_eq!(sink.audio_txs.len(), 3);
-        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for _ in 0..45 {
             encoder.send_video(frame.clone());
@@ -2075,7 +2076,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let rec = shared_test_config(&dir);
         let encoder = SharedVideoEncoder::new(shared_test_spec()).unwrap();
-        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         for _ in 0..25 {
             encoder.send_video(frame.clone());
             thread::sleep(Duration::from_millis(8));
@@ -2118,7 +2119,7 @@ mod tests {
         profile.stream.keyframe_seconds = 1;
         let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
         let first = spawn_stream_sink(&profile, "", &encoder, 11).unwrap();
-        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         for _ in 0..25 {
             encoder.send_video(frame.clone());
@@ -2160,7 +2161,7 @@ mod tests {
         let ladder = bitrate_ladder_kbps(profile.stream.bitrate_kbps);
         assert_eq!(ladder, vec![500, 400, 300]);
 
-        let frame = Arc::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
         let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
         let first = spawn_stream_sink(&profile, "", &encoder, 21).unwrap();

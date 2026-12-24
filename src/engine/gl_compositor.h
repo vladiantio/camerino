@@ -84,6 +84,16 @@ int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
                             int out_w, int out_h);
 int camerino_gl_read_plane(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
 
+int camerino_gl_async_readback_supported(CamerinoGL *gl);
+uint32_t camerino_gl_pbo_create(CamerinoGL *gl, int size);
+void camerino_gl_pbo_destroy(CamerinoGL *gl, uint32_t pbo);
+void *camerino_gl_read_planes_to_pbo(CamerinoGL *gl, CamerinoTarget *y,
+                                      CamerinoTarget *u, CamerinoTarget *v,
+                                      uint32_t pbo, int frame_len);
+int camerino_gl_sync_ready(CamerinoGL *gl, void *sync, uint64_t timeout_ns);
+int camerino_gl_pbo_copy(CamerinoGL *gl, uint32_t pbo, int size, uint8_t *dst);
+void camerino_gl_sync_destroy(CamerinoGL *gl, void *sync);
+
 #ifdef __cplusplus
 }
 #endif

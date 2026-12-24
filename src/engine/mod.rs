@@ -1,3 +1,4 @@
+pub mod frame;
 pub mod gl;
 pub mod media;
 pub mod output;
@@ -13,9 +14,10 @@ use crate::config::{
     AudioChannelKind, PreviewConfig, Profile, RecordingConfig, SceneConfig, SourceConfig,
     SourceKind,
 };
+use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{
-    GlEngine, GlTarget, YuvConversionSpec, YuvFormat, YuvFrameConverter, FLAG_COPY, FLAG_FLIP,
-    FLAG_OPAQUE, FLAG_PREMULT, FLAG_SWIZZLE,
+    GlEngine, GlTarget, YuvConversionSpec, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE,
+    FLAG_PREMULT, FLAG_SWIZZLE,
 };
 use crate::engine::media::MediaRuntime;
 use crate::engine::output::{
@@ -250,6 +252,7 @@ const STREAM_RECONNECT_MAX_BACKOFF_SECS: u64 = 30;
 const ADAPTIVE_PRESSURE_HOLD: Duration = Duration::from_secs(2);
 const ADAPTIVE_STABLE_BEFORE_UP: Duration = Duration::from_secs(30);
 const ADAPTIVE_RETRY_DELAY: Duration = Duration::from_secs(2);
+const OUTPUT_READBACK_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn reconnect_delay(attempt: u32) -> Duration {
     let secs = STREAM_RECONNECT_BACKOFF_SECS
@@ -537,7 +540,7 @@ pub struct Engine {
     preview_dirty: bool,
     browser_seen: HashMap<String, u64>,
     output_fps: crate::metrics::OutputFps,
-    yuv_converters: HashMap<(u32, u32, YuvFormat), YuvFrameConverter>,
+    yuv_converters: HashMap<YuvConversionSpec, YuvFrameConverter>,
     gl: Rc<GlEngine>,
 }
 
@@ -1653,6 +1656,76 @@ impl Engine {
         self.output_fps.measured(now)
     }
 
+    fn shared_output_active(&self) -> bool {
+        self.stream.is_some()
+            || matches!(
+                &self.recording,
+                Some(RecordingHandle {
+                    mode: RecordingMode::Shared(state),
+                    ..
+                }) if state.segment.is_some()
+            )
+    }
+
+    fn dispatch_output_frame(&self, spec: &YuvConversionSpec, frame: &Arc<VideoFrame>) -> bool {
+        let mut delivered = false;
+        if let Some(RecordingHandle {
+            mode: RecordingMode::Own(handle),
+            ..
+        }) = self.recording.as_ref()
+        {
+            if !handle.is_paused() && handle.conversion == *spec {
+                handle.send_video(frame.clone());
+                delivered = true;
+            }
+        }
+        if let Some(encoder) = self.shared_encoder.as_ref() {
+            if self.shared_output_active() && encoder.spec().conversion() == *spec {
+                encoder.send_video(frame.clone());
+                delivered = true;
+            }
+        }
+        delivered
+    }
+
+    fn poll_output_converters(&mut self) -> bool {
+        let gl = Rc::clone(&self.gl);
+        let mut ready: Vec<(YuvConversionSpec, Arc<VideoFrame>)> = Vec::new();
+        for (spec, converter) in self.yuv_converters.iter_mut() {
+            for frame in converter.poll_ready(&gl) {
+                ready.push((*spec, frame));
+            }
+        }
+        let mut delivered = false;
+        for (spec, frame) in ready {
+            delivered |= self.dispatch_output_frame(&spec, &frame);
+        }
+        delivered
+    }
+
+    fn flush_output_converters(&mut self, specs: &[YuvConversionSpec]) -> bool {
+        let gl = Rc::clone(&self.gl);
+        let mut ready: Vec<(YuvConversionSpec, Arc<VideoFrame>)> = Vec::new();
+        for (spec, converter) in self.yuv_converters.iter_mut() {
+            if specs.contains(spec) {
+                for frame in converter.flush(&gl, OUTPUT_READBACK_FLUSH_TIMEOUT) {
+                    ready.push((*spec, frame));
+                }
+            }
+        }
+        let mut delivered = false;
+        for (spec, frame) in ready {
+            delivered |= self.dispatch_output_frame(&spec, &frame);
+        }
+        delivered
+    }
+
+    fn clear_output_converters_if_idle(&mut self) {
+        if !self.has_active_outputs() {
+            self.yuv_converters.clear();
+        }
+    }
+
     fn recording_track_senders(
         track_channels: &[(String, String)],
         audio_txs: &[Sender<Vec<f32>>],
@@ -1813,10 +1886,20 @@ impl Engine {
     }
 
     pub fn stop_recording(&mut self) -> Result<Option<PathBuf>, String> {
+        let Some(rec_spec) = self.recording.as_ref().and_then(|rec| match &rec.mode {
+            RecordingMode::Own(handle) => Some(handle.conversion),
+            RecordingMode::Shared(_) => self
+                .shared_encoder
+                .as_ref()
+                .map(|encoder| encoder.spec().conversion()),
+        }) else {
+            return Err("Not recording".to_string());
+        };
+        self.flush_output_converters(&[rec_spec]);
         let Some(handle) = self.recording.take() else {
             return Err("Not recording".to_string());
         };
-        match handle.mode {
+        let result = match handle.mode {
             RecordingMode::Own(own) => {
                 if let Some(id) = self.recording_sink_id.take() {
                     self.audio.remove_output_sink(id);
@@ -1828,31 +1911,44 @@ impl Engine {
                 Ok(Some(path))
             }
             RecordingMode::Shared(mut state) => {
-                let Some(segment) = state.segment.take() else {
+                if let Some(segment) = state.segment.take() {
+                    if let Some(id) = self.recording_sink_id.take() {
+                        self.audio.remove_output_sink(id);
+                    }
+                    let path = segment.path.clone();
+                    if self.stream.is_none() {
+                        if let Some(mut encoder) = self.shared_encoder.take() {
+                            encoder.finish();
+                            segment.stop(&encoder);
+                        }
+                    } else if let Some(encoder) = self.shared_encoder.as_ref() {
+                        segment.stop(encoder);
+                    }
+                    self.emit(EngineEvent::RecordingSaved(path.clone()));
+                    Ok(Some(path))
+                } else {
                     if self.stream.is_none() {
                         self.stop_shared_encoder();
                     }
-                    return Ok(None);
-                };
-                if let Some(id) = self.recording_sink_id.take() {
-                    self.audio.remove_output_sink(id);
+                    Ok(None)
                 }
-                let path = segment.path.clone();
-                if self.stream.is_none() {
-                    if let Some(mut encoder) = self.shared_encoder.take() {
-                        encoder.finish();
-                        segment.stop(&encoder);
-                    }
-                } else if let Some(encoder) = self.shared_encoder.as_ref() {
-                    segment.stop(encoder);
-                }
-                self.emit(EngineEvent::RecordingSaved(path.clone()));
-                Ok(Some(path))
             }
-        }
+        };
+        self.clear_output_converters_if_idle();
+        result
     }
 
     pub fn pause_recording(&mut self) -> Result<(), String> {
+        let Some(rec_spec) = self.recording.as_ref().and_then(|rec| match &rec.mode {
+            RecordingMode::Own(handle) => Some(handle.conversion),
+            RecordingMode::Shared(_) => self
+                .shared_encoder
+                .as_ref()
+                .map(|encoder| encoder.spec().conversion()),
+        }) else {
+            return Err("Not recording".to_string());
+        };
+        self.flush_output_converters(&[rec_spec]);
         let Some(rec) = self.recording.as_mut() else {
             return Err("Not recording".to_string());
         };
@@ -1996,6 +2092,16 @@ impl Engine {
     }
 
     pub fn stop_stream(&mut self) -> Result<(), String> {
+        if self.stream.is_none() {
+            return Err("Not streaming".to_string());
+        }
+        if let Some(spec) = self
+            .shared_encoder
+            .as_ref()
+            .map(|encoder| encoder.spec().conversion())
+        {
+            self.flush_output_converters(&[spec]);
+        }
         let Some(handle) = self.stream.take() else {
             return Err("Not streaming".to_string());
         };
@@ -2028,6 +2134,7 @@ impl Engine {
                 }
             }
         }
+        self.clear_output_converters_if_idle();
         Ok(())
     }
 
@@ -2517,6 +2624,7 @@ impl Engine {
         if !outputs_active {
             return;
         }
+        let mut delivered_this_tick = self.poll_output_converters();
         let profile = self.profile.clone();
         let cw = profile.canvas.width.max(2);
         let ch = profile.canvas.height.max(2);
@@ -2554,14 +2662,7 @@ impl Engine {
 
         // Emit frames to active outputs.
         let canvas_fps = profile.canvas.fps.max(1);
-        let shared_consumer = self.stream.is_some()
-            || matches!(
-                &self.recording,
-                Some(RecordingHandle {
-                    mode: RecordingMode::Shared(state),
-                    ..
-                }) if state.segment.is_some()
-            );
+        let shared_consumer = self.shared_output_active();
         let mut own_spec: Option<YuvConversionSpec> = None;
         let mut shared_spec: Option<YuvConversionSpec> = None;
         if let Some(rec) = self.recording.as_mut() {
@@ -2580,50 +2681,32 @@ impl Engine {
         }
         if own_spec.is_some() || shared_spec.is_some() {
             let gl = Rc::clone(&self.gl);
-            let mut frames: HashMap<YuvConversionSpec, Arc<Vec<u8>>> = HashMap::new();
+            let mut queued_specs: Vec<YuvConversionSpec> = Vec::new();
+            let mut immediate: Vec<(YuvConversionSpec, Arc<VideoFrame>)> = Vec::new();
             for spec in [own_spec, shared_spec].into_iter().flatten() {
-                if frames.contains_key(&spec) {
+                if queued_specs.contains(&spec) {
                     continue;
                 }
-                let key = (spec.width, spec.height, spec.format);
+                queued_specs.push(spec);
                 if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.yuv_converters.entry(key)
+                    self.yuv_converters.entry(spec)
                 {
-                    if let Some(converter) =
-                        YuvFrameConverter::new(&gl, spec.width, spec.height, spec.format)
-                    {
+                    if let Some(converter) = YuvFrameConverter::new(&gl, spec) {
                         entry.insert(converter);
                     }
                 }
-                let converted = self
-                    .yuv_converters
-                    .get(&key)
-                    .and_then(|converter| converter.convert(&gl, &self.program_target, &spec));
-                if let Some(buf) = converted {
-                    frames.insert(spec, Arc::new(buf));
-                }
-            }
-            if !frames.is_empty() {
-                self.output_fps.record(now);
-            }
-            if let Some(spec) = own_spec {
-                if let Some(frame) = frames.get(&spec).cloned() {
-                    if let Some(RecordingHandle {
-                        mode: RecordingMode::Own(handle),
-                        ..
-                    }) = self.recording.as_ref()
-                    {
-                        handle.send_video(frame);
+                if let Some(converter) = self.yuv_converters.get_mut(&spec) {
+                    if let Some(frame) = converter.queue(&gl, &self.program_target) {
+                        immediate.push((spec, frame));
                     }
                 }
             }
-            if let Some(spec) = shared_spec {
-                if let Some(frame) = frames.get(&spec).cloned() {
-                    if let Some(encoder) = self.shared_encoder.as_ref() {
-                        encoder.send_video(frame);
-                    }
-                }
+            for (spec, frame) in immediate {
+                delivered_this_tick |= self.dispatch_output_frame(&spec, &frame);
             }
+        }
+        if delivered_this_tick {
+            self.output_fps.record(now);
         }
     }
 
@@ -3361,6 +3444,7 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use crate::config::{ColorRange, ColorSpace, ScaleFilter};
+    use crate::engine::gl::YuvFormat;
 
     #[test]
     fn preview_dims_fits_box_and_caps_to_canvas() {
@@ -3576,13 +3660,29 @@ mod tests {
             color_range: ColorRange::Limited,
             scale_filter: ScaleFilter::Bilinear,
         };
-        let converter = YuvFrameConverter::new(&gl, 4, 4, YuvFormat::Nv12).unwrap();
-        let frame = converter.convert(&gl, &src, &spec).unwrap();
-        assert_eq!(frame.len(), 4 * 4 * 3 / 2);
-        assert_eq!(frame[0], 63, "top red luma");
-        assert_eq!(frame[12], 32, "bottom blue luma");
-        assert_eq!(frame[16], 102, "red Cb");
-        assert_eq!(frame[17], 240, "red Cr");
+        let check_frame = |frame: &VideoFrame| {
+            let data = frame.data();
+            assert_eq!(data.len(), 4 * 4 * 3 / 2);
+            assert_eq!(data[0], 63, "top red luma");
+            assert_eq!(data[12], 32, "bottom blue luma");
+            assert_eq!(data[16], 102, "red Cb");
+            assert_eq!(data[17], 240, "red Cr");
+        };
+        let converter = YuvFrameConverter::new(&gl, spec).unwrap();
+        let sync_frame = converter.convert_sync(&gl, &src).unwrap();
+        check_frame(&sync_frame);
+
+        let mut async_converter = YuvFrameConverter::new(&gl, spec).unwrap();
+        let immediate = async_converter.queue(&gl, &src);
+        let async_frame = match immediate {
+            Some(frame) => frame,
+            None => async_converter
+                .flush(&gl, Duration::from_secs(1))
+                .into_iter()
+                .next()
+                .expect("queued PBO frame was not flushed"),
+        };
+        check_frame(&async_frame);
         gl.texture_destroy(red_tex);
         gl.texture_destroy(blue_tex);
     }
