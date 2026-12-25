@@ -870,15 +870,6 @@ impl EncoderProfile {
         Self::options(codec).contains(&self)
     }
 
-    pub fn arg(self) -> Option<&'static str> {
-        match self {
-            Self::Auto => None,
-            Self::Baseline => Some("baseline"),
-            Self::Main => Some("main"),
-            Self::High => Some("high"),
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
@@ -908,14 +899,6 @@ impl EncoderMultipass {
 
     pub fn applies_to(self, codec: EncoderCodec) -> bool {
         codec.is_nvenc()
-    }
-
-    pub fn arg(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Qres => "qres",
-            Self::Fullres => "fullres",
-        }
     }
 
     pub fn label(self) -> &'static str {
@@ -966,25 +949,6 @@ impl EncoderAq {
             Self::Fast => "Fast",
             Self::AutoVariance => "Auto-variance",
             Self::DarkBias => "Dark bias",
-        }
-    }
-
-    pub fn x264_mode(self) -> i32 {
-        match self {
-            Self::Off => 0,
-            Self::Fast => 1,
-            Self::AutoVariance => 2,
-            Self::DarkBias => 3,
-            _ => 1,
-        }
-    }
-
-    pub fn nvenc_flags(self) -> (bool, bool) {
-        match self {
-            Self::Spatial => (true, false),
-            Self::Temporal => (false, true),
-            Self::SpatialTemporal => (true, true),
-            _ => (false, false),
         }
     }
 }

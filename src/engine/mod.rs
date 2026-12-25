@@ -26,7 +26,7 @@ use crate::engine::gl::{
 };
 use crate::engine::media::MediaRuntime;
 use crate::engine::output::{
-    OutputHandle, OutputKind, SharedRecordingSink, SharedVideoEncoder, StreamSinkHandle,
+    OutputHandle, OutputKind, RecordingSink, SharedVideoEncoder, StreamSinkHandle,
 };
 use crate::engine::render_util::{color_to_rgb, load_image, render_text};
 use crate::engine::stinger::StingerRuntime;
@@ -229,7 +229,7 @@ enum RecordingMode {
 struct SharedRecordingState {
     rec: RecordingConfig,
     track_channels: Vec<(String, String)>,
-    segment: Option<SharedRecordingSink>,
+    segment: Option<RecordingSink>,
     started_at: Instant,
     frozen_elapsed: Duration,
 }
@@ -1946,7 +1946,7 @@ impl Engine {
         rec_cfg: &RecordingConfig,
         track_channels: &[(String, String)],
         encoder: &SharedVideoEncoder,
-    ) -> Result<SharedRecordingSink, String> {
+    ) -> Result<RecordingSink, String> {
         let sink_id = *next_sink_id;
         *next_sink_id += 1;
         let sink = output::start_shared_recording_sink(
@@ -2058,10 +2058,14 @@ impl Engine {
     fn poll_recording_error(&mut self) {
         let error = match &self.recording {
             Some(RecordingHandle {
+                mode: RecordingMode::Own(handle),
+                ..
+            }) => handle.error(),
+            Some(RecordingHandle {
                 mode: RecordingMode::Shared(state),
                 ..
             }) => state.segment.as_ref().and_then(|segment| segment.error()),
-            _ => None,
+            None => None,
         };
         let Some(error) = error else {
             return;
@@ -2069,19 +2073,26 @@ impl Engine {
         let Some(handle) = self.recording.take() else {
             return;
         };
-        let RecordingMode::Shared(mut state) = handle.mode else {
-            return;
-        };
-        if let Some(id) = self.recording_sink_id.take() {
-            self.audio.remove_output_sink(id);
-        }
-        if let Some(segment) = state.segment.take() {
-            if let Some(encoder) = self.shared_encoder.as_ref() {
-                segment.stop(encoder);
+        match handle.mode {
+            RecordingMode::Own(own) => {
+                if let Some(id) = self.recording_sink_id.take() {
+                    self.audio.remove_output_sink(id);
+                }
+                own.stop();
             }
-        }
-        if self.stream.is_none() {
-            self.stop_shared_encoder();
+            RecordingMode::Shared(mut state) => {
+                if let Some(id) = self.recording_sink_id.take() {
+                    self.audio.remove_output_sink(id);
+                }
+                if let Some(segment) = state.segment.take() {
+                    if let Some(encoder) = self.shared_encoder.as_ref() {
+                        segment.stop(encoder);
+                    }
+                }
+                if self.stream.is_none() {
+                    self.stop_shared_encoder();
+                }
+            }
         }
         self.clear_output_converters_if_idle();
         self.emit(EngineEvent::Error(format!("Recording failed: {error}")));

@@ -18,6 +18,7 @@ struct CamVideoConfig {
     height: c_int,
     fps: c_int,
     bitrate_kbps: c_int,
+    cq: c_int,
     keyframe_seconds: c_int,
     preset: c_int,
     tune: c_int,
@@ -81,6 +82,7 @@ pub struct EncoderParams {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    pub cq: Option<u32>,
     pub keyframe_seconds: u32,
     pub resolved: ResolvedEncoderConfig,
 }
@@ -521,6 +523,11 @@ fn round_index_to_ms(index: i64, fps: u32) -> i64 {
 
 impl VideoEncoder {
     pub fn new(params: &EncoderParams) -> Result<Self, String> {
+        if let Some(cq) = params.cq {
+            if cq > 51 {
+                return Err(format!("recording quality {cq} is out of range (0-51)"));
+            }
+        }
         let is_hevc = params.codec == EncoderCodec::HevcNvenc;
         let backend = if params.codec == EncoderCodec::LibX264 {
             CAM_VIDEO_BACKEND_X264
@@ -538,6 +545,7 @@ impl VideoEncoder {
             height: params.height as c_int,
             fps: params.fps.max(1) as c_int,
             bitrate_kbps: params.bitrate_kbps as c_int,
+            cq: params.cq.map(|value| value as c_int).unwrap_or(-1),
             keyframe_seconds: params.keyframe_seconds.max(1) as c_int,
             preset: preset_code(params.resolved.preset),
             tune: tune_code(params.resolved.tune),
@@ -797,6 +805,7 @@ mod tests {
             height: 180,
             fps: 20,
             bitrate_kbps: 500,
+            cq: None,
             keyframe_seconds: 1,
             resolved,
         };
@@ -854,5 +863,99 @@ mod tests {
         assert!(text.contains("codec_name=h264"), "{text}");
         assert!(text.contains("color_range=pc"), "{text}");
         assert!(text.contains("color_space=smpte170m"), "{text}");
+    }
+
+    #[test]
+    fn quality_mode_encodes_decodable_frames_for_all_codecs() {
+        use crate::config::{EncoderConfig, EncoderOutput};
+        use std::process::Command;
+
+        fn flv_tag(out: &mut Vec<u8>, timestamp: u32, payload: &[u8]) {
+            let size = payload.len() as u32;
+            out.push(9);
+            out.extend_from_slice(&size.to_be_bytes()[1..]);
+            out.extend_from_slice(&timestamp.to_be_bytes()[1..]);
+            out.push((timestamp >> 24) as u8);
+            out.extend_from_slice(&[0, 0, 0]);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&(11 + size).to_be_bytes());
+        }
+
+        for codec in [
+            EncoderCodec::LibX264,
+            EncoderCodec::H264Nvenc,
+            EncoderCodec::HevcNvenc,
+        ] {
+            let resolved = EncoderConfig::default().resolved(codec, EncoderOutput::Recording);
+            let params = EncoderParams {
+                codec,
+                width: 320,
+                height: 180,
+                fps: 20,
+                bitrate_kbps: 0,
+                cq: Some(25),
+                keyframe_seconds: 1,
+                resolved,
+            };
+            let mut encoder =
+                VideoEncoder::new(&params).unwrap_or_else(|e| panic!("{codec:?}: {e}"));
+            let frame = vec![128u8; 320 * 180 * 3 / 2];
+            let mut frames = Vec::new();
+            for index in 0..25u64 {
+                frames.extend(
+                    encoder
+                        .encode_frame(&frame, index)
+                        .unwrap_or_else(|e| panic!("{codec:?} frame {index}: {e}")),
+                );
+            }
+            frames.extend(encoder.flush().unwrap());
+            assert_eq!(frames.len(), 25, "{codec:?}: expected all frames");
+            assert!(frames[0].keyframe);
+            for pair in frames.windows(2) {
+                assert!(pair[1].timestamp_ms >= pair[0].timestamp_ms);
+            }
+
+            let mut flv = Vec::new();
+            flv.extend_from_slice(&[b'F', b'L', b'V', 1, 5, 0, 0, 0, 9, 0, 0, 0, 0]);
+            flv_tag(&mut flv, 0, encoder.sequence_header_payload());
+            for encoded in &frames {
+                flv_tag(&mut flv, encoded.timestamp_ms, &encoded.payload);
+            }
+            let path = std::env::temp_dir().join(format!(
+                "camerino-quality-test-{codec:?}-{}.flv",
+                std::process::id()
+            ));
+            std::fs::write(&path, &flv).unwrap();
+            let decode = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                decode.status.success(),
+                "{codec:?} quality decode failed: {}",
+                String::from_utf8_lossy(&decode.stderr)
+            );
+            assert!(
+                decode.stderr.is_empty(),
+                "{codec:?} quality decode warnings: {}",
+                String::from_utf8_lossy(&decode.stderr)
+            );
+        }
+
+        let out_of_range = VideoEncoder::new(&EncoderParams {
+            codec: EncoderCodec::LibX264,
+            width: 320,
+            height: 180,
+            fps: 20,
+            bitrate_kbps: 0,
+            cq: Some(52),
+            keyframe_seconds: 1,
+            resolved: EncoderConfig::default()
+                .resolved(EncoderCodec::LibX264, EncoderOutput::Recording),
+        });
+        assert!(out_of_range.is_err());
     }
 }

@@ -91,6 +91,7 @@ typedef struct {
     int height;
     int fps;
     int bitrate_kbps;
+    int cq;
     int keyframe_seconds;
     int preset;
     int tune;

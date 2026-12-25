@@ -181,10 +181,18 @@ static int x264_create(CamVideoEncoder *enc, const CamVideoConfig *cfg, char *er
     param.i_timebase_den = (uint32_t)cfg->fps;
     param.i_keyint_max = gop;
     param.i_bframe = cfg->b_frames;
-    param.rc.i_rc_method = X264_RC_ABR;
-    param.rc.i_bitrate = cfg->bitrate_kbps;
-    param.rc.i_vbv_max_bitrate = cfg->bitrate_kbps;
-    param.rc.i_vbv_buffer_size = cfg->bitrate_kbps * 2;
+    if (cfg->cq >= 0) {
+        param.rc.i_rc_method = X264_RC_CRF;
+        param.rc.f_rf_constant = (float)cfg->cq;
+        param.rc.i_bitrate = 0;
+        param.rc.i_vbv_max_bitrate = 0;
+        param.rc.i_vbv_buffer_size = 0;
+    } else {
+        param.rc.i_rc_method = X264_RC_ABR;
+        param.rc.i_bitrate = cfg->bitrate_kbps;
+        param.rc.i_vbv_max_bitrate = cfg->bitrate_kbps;
+        param.rc.i_vbv_buffer_size = cfg->bitrate_kbps * 2;
+    }
     switch (cfg->aq) {
         case CAM_AQ_OFF: param.rc.i_aq_mode = 0; break;
         case CAM_AQ_FAST: param.rc.i_aq_mode = 1; break;
@@ -308,7 +316,7 @@ static int x264_encode(CamVideoEncoder *enc, const uint8_t *frame, int64_t frame
 }
 
 static int x264_flush(CamVideoEncoder *enc, char *err, size_t err_len) {
-    for (;;) {
+    while (x264_encoder_delayed_frames(enc->x264) > 0) {
         x264_nal_t *nals = NULL;
         int nal_count = 0;
         x264_picture_t pic_out;
@@ -318,10 +326,7 @@ static int x264_flush(CamVideoEncoder *enc, char *err, size_t err_len) {
             set_error(err, err_len, "x264 flush failed: %d", frame_size);
             return -1;
         }
-        if (frame_size == 0) {
-            break;
-        }
-        if (x264_queue_output(enc, nals, nal_count, &pic_out) < 0) {
+        if (frame_size > 0 && x264_queue_output(enc, nals, nal_count, &pic_out) < 0) {
             set_error(err, err_len, "out of memory queueing x264 flush packet");
             return -1;
         }
@@ -623,14 +628,23 @@ static int nvenc_create(CamVideoEncoder *enc, const CamVideoConfig *cfg, char *e
             config.profileGUID = NV_ENC_CODEC_PROFILE_AUTOSELECT_GUID;
             break;
     }
-    uint32_t bitrate_bps = (uint32_t)cfg->bitrate_kbps * 1000u;
     config.gopLength = (uint32_t)gop;
     config.frameIntervalP = cfg->b_frames + 1;
     config.rcParams.version = NV_ENC_RC_PARAMS_VER;
-    config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-    config.rcParams.averageBitRate = bitrate_bps;
-    config.rcParams.maxBitRate = bitrate_bps;
-    config.rcParams.vbvBufferSize = bitrate_bps * 2u;
+    if (cfg->cq >= 0) {
+        config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        config.rcParams.averageBitRate = 0;
+        config.rcParams.maxBitRate = 0;
+        config.rcParams.vbvBufferSize = 0;
+        config.rcParams.targetQuality = (uint8_t)cfg->cq;
+        config.rcParams.targetQualityLSB = 0;
+    } else {
+        uint32_t bitrate_bps = (uint32_t)cfg->bitrate_kbps * 1000u;
+        config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        config.rcParams.averageBitRate = bitrate_bps;
+        config.rcParams.maxBitRate = bitrate_bps;
+        config.rcParams.vbvBufferSize = bitrate_bps * 2u;
+    }
     switch (cfg->multipass) {
         case CAM_MULTIPASS_QRES:
             config.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
@@ -858,8 +872,9 @@ static int nvenc_flush(CamVideoEncoder *enc, char *err, size_t err_len) {
 }
 
 CamVideoEncoder *cam_video_encoder_create(const CamVideoConfig *cfg, char *err, size_t err_len) {
-    if (!cfg || cfg->width <= 0 || cfg->height <= 0 || cfg->fps <= 0 || cfg->bitrate_kbps <= 0 ||
-        cfg->keyframe_seconds <= 0) {
+    if (!cfg || cfg->width <= 0 || cfg->height <= 0 || cfg->fps <= 0 ||
+        cfg->keyframe_seconds <= 0 || cfg->cq < -1 || cfg->cq > 51 ||
+        (cfg->cq < 0 && cfg->bitrate_kbps <= 0)) {
         set_error(err, err_len, "invalid video encoder configuration");
         return NULL;
     }

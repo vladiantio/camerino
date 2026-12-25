@@ -1,6 +1,5 @@
 use crate::config::{
-    recording_directory, ColorRange, ColorSpace, EncoderCodec, EncoderConfig, EncoderOutput,
-    Profile, RecordingConfig,
+    recording_directory, EncoderCodec, EncoderConfig, EncoderOutput, Profile, RecordingConfig,
 };
 use crate::engine::aac::AacEncoder;
 use crate::engine::frame::VideoFrame;
@@ -9,20 +8,13 @@ use crate::engine::mp4::{AudioTrackConfig, FragmentedMp4Writer};
 use crate::engine::rtmp::{self, RtmpMediaSink, RtmpShared, RtmpTarget, StreamMetadata};
 use crate::engine::video_encoder::{EncoderParams, VideoEncoder};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
-type SpawnOutput = (Child, Option<ChildStdin>, Vec<File>);
-type VideoChannel = (SyncSender<Arc<VideoFrame>>, Receiver<Arc<VideoFrame>>);
 
 #[derive(Clone, Debug)]
 pub enum OutputKind {
@@ -35,14 +27,13 @@ pub struct OutputHandle {
     pub started_at: Instant,
     pub paused_total: Duration,
     pub paused_since: Option<Instant>,
-    pub video_tx: Option<SyncSender<Arc<VideoFrame>>>,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     pub paused_flag: Arc<AtomicBool>,
     pub fps: u32,
     pub conversion: YuvConversionSpec,
     pub frame_accumulator: f64,
-    threads: Vec<JoinHandle<()>>,
-    child: Child,
+    encoder: Option<SharedVideoEncoder>,
+    sink: Option<RecordingSink>,
 }
 
 impl OutputHandle {
@@ -96,95 +87,28 @@ impl OutputHandle {
     }
 
     pub fn send_video(&self, frame: Arc<VideoFrame>) {
-        if let Some(tx) = &self.video_tx {
-            let _ = tx.try_send(frame);
+        if let Some(encoder) = &self.encoder {
+            encoder.send_video(frame);
         }
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.encoder
+            .as_ref()
+            .and_then(SharedVideoEncoder::error)
+            .or_else(|| self.sink.as_ref().and_then(RecordingSink::error))
     }
 
     pub fn stop(mut self) {
-        self.video_tx.take();
         self.audio_txs.clear();
-        for handle in self.threads.drain(..) {
-            let _ = handle.join();
-        }
-        // Give ffmpeg a moment to finalize the file.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => break,
-            }
+        let Some(mut encoder) = self.encoder.take() else {
+            return;
+        };
+        encoder.finish();
+        if let Some(sink) = self.sink.take() {
+            sink.stop(&encoder);
         }
     }
-}
-
-fn make_pipe() -> io::Result<(OwnedFd, File)> {
-    let mut fds = [0i32; 2];
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write = unsafe { File::from_raw_fd(fds[1]) };
-    Ok((read, write))
-}
-
-fn write_f32_block(file: &mut File, block: &[f32]) -> io::Result<()> {
-    let bytes = unsafe { std::slice::from_raw_parts(block.as_ptr() as *const u8, block.len() * 4) };
-    file.write_all(bytes)
-}
-
-fn spawn_ffmpeg(args: &[String], pipe_count: usize) -> Result<SpawnOutput, String> {
-    let mut read_ends: Vec<OwnedFd> = Vec::new();
-    let mut write_ends: Vec<File> = Vec::new();
-    for _ in 0..pipe_count {
-        let (r, w) = make_pipe().map_err(|e| format!("pipe failed: {e}"))?;
-        read_ends.push(r);
-        write_ends.push(w);
-    }
-    let raw_fds: Vec<RawFd> = read_ends.iter().map(|fd| fd.as_raw_fd()).collect();
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(args);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    unsafe {
-        cmd.pre_exec(move || {
-            let mut saved: Vec<RawFd> = Vec::with_capacity(raw_fds.len());
-            for (i, fd) in raw_fds.iter().enumerate() {
-                let high = libc::fcntl(*fd, libc::F_DUPFD, 100 + i as i32);
-                if high < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                saved.push(high);
-            }
-            for (i, fd) in saved.iter().enumerate() {
-                let target = 3 + i as i32;
-                if libc::dup2(*fd, target) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                libc::fcntl(target, libc::F_SETFD, 0);
-            }
-            for fd in saved {
-                libc::close(fd);
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
-    drop(read_ends);
-    let stdin = child.stdin.take();
-    Ok((child, stdin, write_ends))
 }
 
 fn normalize_codec(codec: &str) -> &'static str {
@@ -196,152 +120,6 @@ fn yuv_format_for(codec: EncoderCodec) -> YuvFormat {
         YuvFormat::I420
     } else {
         YuvFormat::Nv12
-    }
-}
-
-fn pixel_format_name(format: YuvFormat) -> &'static str {
-    match format {
-        YuvFormat::Nv12 => "nv12",
-        YuvFormat::I420 => "yuv420p",
-    }
-}
-
-fn append_color_metadata_args(
-    args: &mut Vec<String>,
-    color_space: ColorSpace,
-    color_range: ColorRange,
-) {
-    let (space, primaries, trc) = match color_space {
-        ColorSpace::Bt709 => ("bt709", "bt709", "bt709"),
-        ColorSpace::Bt601 => ("smpte170m", "smpte170m", "smpte170m"),
-    };
-    let range = match color_range {
-        ColorRange::Limited => "tv",
-        ColorRange::Full => "pc",
-    };
-    args.extend([
-        "-color_range".to_string(),
-        range.to_string(),
-        "-colorspace".to_string(),
-        space.to_string(),
-        "-color_primaries".to_string(),
-        primaries.to_string(),
-        "-color_trc".to_string(),
-        trc.to_string(),
-    ]);
-}
-
-struct CodecArgs<'a> {
-    codec: &'a str,
-    recording: bool,
-    fps: u32,
-    keyframe_seconds: u32,
-    bitrate_kbps: u32,
-    cq: u32,
-    encoder: &'a EncoderConfig,
-}
-
-fn append_video_codec_args(args: &mut Vec<String>, spec: CodecArgs<'_>) {
-    let gop = spec.fps.max(1) * spec.keyframe_seconds.max(1);
-    let encoder_codec = EncoderCodec::from_id(spec.codec);
-    let output = if spec.recording {
-        EncoderOutput::Recording
-    } else {
-        EncoderOutput::Streaming
-    };
-    let resolved = spec.encoder.resolved(encoder_codec, output);
-
-    args.extend([
-        "-c:v".to_string(),
-        encoder_codec.ffmpeg_name().to_string(),
-        "-preset".to_string(),
-        resolved.preset.arg().to_string(),
-    ]);
-    if let Some(tune) = resolved.tune.arg() {
-        args.extend(["-tune".to_string(), tune.to_string()]);
-    }
-    if let Some(profile) = resolved.encoder_profile.arg() {
-        args.extend(["-profile:v".to_string(), profile.to_string()]);
-    }
-    if spec.recording {
-        match encoder_codec {
-            EncoderCodec::LibX264 => {
-                args.extend(["-crf".to_string(), spec.cq.to_string()]);
-            }
-            _ => {
-                args.extend([
-                    "-rc".to_string(),
-                    "vbr".to_string(),
-                    "-cq".to_string(),
-                    spec.cq.to_string(),
-                    "-b:v".to_string(),
-                    "0".to_string(),
-                ]);
-            }
-        }
-    } else {
-        let bitrate = format!("{}k", spec.bitrate_kbps);
-        let maxrate = format!("{}k", spec.bitrate_kbps);
-        let bufsize = format!("{}k", spec.bitrate_kbps * 2);
-        match encoder_codec {
-            EncoderCodec::LibX264 => {
-                args.extend([
-                    "-b:v".to_string(),
-                    bitrate,
-                    "-maxrate".to_string(),
-                    maxrate,
-                    "-bufsize".to_string(),
-                    bufsize,
-                ]);
-            }
-            _ => {
-                args.extend([
-                    "-rc".to_string(),
-                    "cbr".to_string(),
-                    "-b:v".to_string(),
-                    bitrate,
-                    "-maxrate".to_string(),
-                    maxrate,
-                    "-bufsize".to_string(),
-                    bufsize,
-                ]);
-            }
-        }
-    }
-    args.extend([
-        "-g".to_string(),
-        gop.to_string(),
-        "-bf".to_string(),
-        resolved.b_frames.to_string(),
-    ]);
-    match encoder_codec {
-        EncoderCodec::LibX264 => {
-            args.extend([
-                "-rc-lookahead".to_string(),
-                resolved.lookahead.to_string(),
-                "-aq-mode".to_string(),
-                resolved.aq.x264_mode().to_string(),
-            ]);
-        }
-        _ => {
-            args.extend([
-                "-multipass".to_string(),
-                resolved.multipass.arg().to_string(),
-                "-rc-lookahead".to_string(),
-                resolved.lookahead.to_string(),
-            ]);
-            let (spatial, temporal) = resolved.aq.nvenc_flags();
-            if spatial {
-                args.extend(["-spatial-aq".to_string(), "1".to_string()]);
-            }
-            if temporal {
-                args.extend(["-temporal-aq".to_string(), "1".to_string()]);
-            }
-        }
-    }
-    append_color_metadata_args(args, resolved.color_space, resolved.color_range);
-    if spec.recording && encoder_codec == EncoderCodec::HevcNvenc {
-        args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
     }
 }
 
@@ -383,8 +161,10 @@ pub struct VideoSpec {
     pub fps: u32,
     pub codec: String,
     pub bitrate_kbps: u32,
+    pub cq: Option<u32>,
     pub keyframe_seconds: u32,
     pub encoder: EncoderConfig,
+    pub output: EncoderOutput,
 }
 
 impl VideoSpec {
@@ -399,8 +179,28 @@ impl VideoSpec {
             fps: resolve_fps(stream.fps, canvas.fps),
             codec: normalize_codec(&stream.codec).to_string(),
             bitrate_kbps: stream.bitrate_kbps,
+            cq: None,
             keyframe_seconds: stream.keyframe_seconds.max(1),
             encoder: stream.encoder.clone(),
+            output: EncoderOutput::Streaming,
+        }
+    }
+
+    pub fn for_recording(profile: &Profile) -> Self {
+        let rec = &profile.recording;
+        let canvas = &profile.canvas;
+        let in_w = canvas.width.max(2);
+        let in_h = canvas.height.max(2);
+        Self {
+            out_w: resolve_output_dimension(rec.width, in_w, MIN_OUTPUT_WIDTH),
+            out_h: resolve_output_dimension(rec.height, in_h, MIN_OUTPUT_HEIGHT),
+            fps: resolve_fps(rec.fps, canvas.fps),
+            codec: normalize_codec(&rec.codec).to_string(),
+            bitrate_kbps: 0,
+            cq: Some(rec.cq),
+            keyframe_seconds: 2,
+            encoder: rec.encoder.clone(),
+            output: EncoderOutput::Recording,
         }
     }
 
@@ -410,7 +210,7 @@ impl VideoSpec {
 
     pub fn conversion(&self) -> YuvConversionSpec {
         let codec = EncoderCodec::from_id(&self.codec);
-        let resolved = self.encoder.resolved(codec, EncoderOutput::Streaming);
+        let resolved = self.encoder.resolved(codec, self.output);
         YuvConversionSpec {
             width: self.out_w,
             height: self.out_h,
@@ -420,29 +220,6 @@ impl VideoSpec {
             scale_filter: resolved.scale_filter,
         }
     }
-}
-
-fn recording_video(profile: &Profile) -> (YuvConversionSpec, u32) {
-    let rec = &profile.recording;
-    let canvas = &profile.canvas;
-    let in_w = canvas.width.max(2);
-    let in_h = canvas.height.max(2);
-    let out_w = resolve_output_dimension(rec.width, in_w, MIN_OUTPUT_WIDTH);
-    let out_h = resolve_output_dimension(rec.height, in_h, MIN_OUTPUT_HEIGHT);
-    let fps = resolve_fps(rec.fps, canvas.fps);
-    let codec = EncoderCodec::from_id(&rec.codec);
-    let resolved = rec.encoder.resolved(codec, EncoderOutput::Recording);
-    (
-        YuvConversionSpec {
-            width: out_w,
-            height: out_h,
-            format: yuv_format_for(codec),
-            color_space: resolved.color_space,
-            color_range: resolved.color_range,
-            scale_filter: resolved.scale_filter,
-        },
-        fps,
-    )
 }
 
 pub fn validate_stream_url(profile: &Profile) -> Result<(), String> {
@@ -588,19 +365,21 @@ pub struct SharedVideoEncoder {
     video_tx: Option<SyncSender<Arc<VideoFrame>>>,
     frame_accumulator: f64,
     sinks: Arc<Mutex<Fanout>>,
+    error: Arc<Mutex<Option<String>>>,
     encoder_thread: Option<JoinHandle<()>>,
 }
 
 impl SharedVideoEncoder {
     pub fn new(spec: VideoSpec) -> Result<Self, String> {
         let codec = EncoderCodec::from_id(&spec.codec);
-        let resolved = spec.encoder.resolved(codec, EncoderOutput::Streaming);
+        let resolved = spec.encoder.resolved(codec, spec.output);
         let params = EncoderParams {
             codec,
             width: spec.out_w,
             height: spec.out_h,
             fps: spec.fps,
             bitrate_kbps: spec.bitrate_kbps,
+            cq: spec.cq,
             keyframe_seconds: spec.keyframe_seconds,
             resolved,
         };
@@ -608,9 +387,11 @@ impl SharedVideoEncoder {
             sinks: HashMap::new(),
             sequence_header: None,
         }));
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (video_tx, video_rx) = sync_channel::<Arc<VideoFrame>>(2);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let thread_sinks = sinks.clone();
+        let thread_error = error.clone();
         let encoder_thread = thread::Builder::new()
             .name("camerino-video-encoder".into())
             .spawn(move || {
@@ -634,6 +415,7 @@ impl SharedVideoEncoder {
                 }
                 let rx = video_rx;
                 let mut frame_index = 0u64;
+                let mut failed = false;
                 while let Ok(frame) = rx.recv() {
                     match encoder.encode_frame(frame.data(), frame_index) {
                         Ok(frames) => {
@@ -650,23 +432,30 @@ impl SharedVideoEncoder {
                         }
                         Err(reason) => {
                             eprintln!("camerino: video encoder error: {reason}");
+                            record_sink_error(&thread_error, reason);
+                            failed = true;
                             break;
                         }
                     }
                 }
-                match encoder.flush() {
-                    Ok(frames) => {
-                        for encoded in frames {
-                            let chunk = Arc::new(VideoChunk {
-                                payload: Arc::new(encoded.payload),
-                                timestamp: encoded.timestamp_ms,
-                                keyframe: encoded.keyframe,
-                                sequence_header: false,
-                            });
-                            send_chunk(&thread_sinks, &chunk);
+                if !failed {
+                    match encoder.flush() {
+                        Ok(frames) => {
+                            for encoded in frames {
+                                let chunk = Arc::new(VideoChunk {
+                                    payload: Arc::new(encoded.payload),
+                                    timestamp: encoded.timestamp_ms,
+                                    keyframe: encoded.keyframe,
+                                    sequence_header: false,
+                                });
+                                send_chunk(&thread_sinks, &chunk);
+                            }
+                        }
+                        Err(reason) => {
+                            eprintln!("camerino: video encoder flush error: {reason}");
+                            record_sink_error(&thread_error, reason);
                         }
                     }
-                    Err(reason) => eprintln!("camerino: video encoder flush error: {reason}"),
                 }
                 thread_sinks.lock().unwrap().sinks.clear();
             })
@@ -687,8 +476,13 @@ impl SharedVideoEncoder {
             video_tx: Some(video_tx),
             frame_accumulator: 0.0,
             sinks,
+            error,
             encoder_thread: Some(encoder_thread),
         })
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
     }
 
     pub fn spec(&self) -> &VideoSpec {
@@ -1037,7 +831,7 @@ fn record_sink_error(error: &Arc<Mutex<Option<String>>>, reason: String) {
     }
 }
 
-pub struct SharedRecordingSink {
+pub struct RecordingSink {
     pub path: PathBuf,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     sink_id: u64,
@@ -1046,7 +840,7 @@ pub struct SharedRecordingSink {
     error: Arc<Mutex<Option<String>>>,
 }
 
-impl SharedRecordingSink {
+impl RecordingSink {
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap().clone()
     }
@@ -1068,7 +862,18 @@ pub fn start_shared_recording_sink(
     track_channels: Vec<(String, String)>,
     encoder: &SharedVideoEncoder,
     sink_id: u64,
-) -> Result<SharedRecordingSink, String> {
+) -> Result<RecordingSink, String> {
+    start_recording_sink(rec, track_channels, encoder, sink_id, None, true)
+}
+
+fn start_recording_sink(
+    rec: &RecordingConfig,
+    track_channels: Vec<(String, String)>,
+    encoder: &SharedVideoEncoder,
+    sink_id: u64,
+    paused: Option<Arc<AtomicBool>>,
+    wait_for_keyframe: bool,
+) -> Result<RecordingSink, String> {
     let dir = recording_directory(rec);
     fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
     let path = unique_recording_path(&dir, rec);
@@ -1153,6 +958,7 @@ pub fn start_shared_recording_sink(
         let audio_ready = audio_ready.clone();
         let mux_tx = mux_tx.clone();
         let error = error.clone();
+        let paused = paused.clone();
         threads.push(
             thread::Builder::new()
                 .name(format!("camerino-shared-rec-audio-{track_index}"))
@@ -1160,7 +966,16 @@ pub fn start_shared_recording_sink(
                     let rx = rx;
                     let mut encoder = aac;
                     while let Ok(block) = rx.recv() {
-                        if !gate.load(Ordering::Relaxed) || !audio_ready.load(Ordering::Relaxed) {
+                        if paused
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        {
+                            continue;
+                        }
+                        if !audio_ready.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if wait_for_keyframe && !gate.load(Ordering::Relaxed) {
                             continue;
                         }
                         match encoder.encode(&block) {
@@ -1231,7 +1046,15 @@ pub fn start_shared_recording_sink(
         })
         .map_err(|e| format!("thread spawn failed: {e}"))?;
 
-    Ok(SharedRecordingSink {
+    // The sequence header is queued as soon as the sink attaches. Wait for the
+    // video thread to forward it so callers can start feeding audio immediately
+    // without dropping the first blocks while the muxer is initialized.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !audio_ready.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    Ok(RecordingSink {
         path,
         audio_txs,
         sink_id,
@@ -1245,167 +1068,40 @@ pub fn start_recording(
     profile: &Profile,
     track_channels: Vec<(String, String)>, // (id, name) for optional separate tracks
 ) -> Result<OutputHandle, String> {
-    let rec = &profile.recording;
-    let (conversion, fps) = recording_video(profile);
-    let out_w = conversion.width;
-    let out_h = conversion.height;
-
-    let dir = recording_directory(rec);
-    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    let path = unique_recording_path(&dir, rec);
-    if path.exists() {
-        let _ = fs::remove_file(&path);
-    }
-
-    let tracks: Vec<(String, String)> = if rec.separate_audio_tracks {
-        track_channels
-    } else {
-        Vec::new()
-    };
-    let audio_inputs = 1 + tracks.len();
-
-    let encoder_codec = EncoderCodec::from_id(&rec.codec);
-    let resolved = rec
-        .encoder
-        .resolved(encoder_codec, EncoderOutput::Recording);
-    let mut args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "warning".into(),
-        "-f".into(),
-        "rawvideo".into(),
-        "-pixel_format".into(),
-        pixel_format_name(conversion.format).into(),
-        "-video_size".into(),
-        format!("{out_w}x{out_h}"),
-        "-framerate".into(),
-        fps.to_string(),
-    ];
-    append_color_metadata_args(&mut args, resolved.color_space, resolved.color_range);
-    args.extend(["-i".into(), "pipe:0".into()]);
-    for i in 0..audio_inputs {
-        args.extend([
-            "-f".into(),
-            "f32le".into(),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "2".into(),
-            "-i".into(),
-            format!("pipe:{}", 3 + i),
-        ]);
-    }
-    args.extend(["-map".into(), "0:v:0".into()]);
-    append_video_codec_args(
-        &mut args,
-        CodecArgs {
-            codec: &rec.codec,
-            recording: true,
-            fps,
-            keyframe_seconds: 2,
-            bitrate_kbps: rec.audio_bitrate_kbps,
-            cq: rec.cq,
-            encoder: &rec.encoder,
-        },
-    );
-    // Map mixed audio and optional separate tracks.
-    args.extend([
-        "-map".into(),
-        "1:a:0".into(),
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        format!("{}k", rec.audio_bitrate_kbps),
-        "-ar".into(),
-        "48000".into(),
-        "-ac".into(),
-        "2".into(),
-    ]);
-    for (i, (_, name)) in tracks.iter().enumerate() {
-        let input_idx = 2 + i;
-        args.extend([
-            "-map".into(),
-            format!("{input_idx}:a:0"),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            format!("{}k", rec.audio_bitrate_kbps),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "2".into(),
-            format!("-metadata:s:a:{}", i + 1),
-            format!("title={name}"),
-        ]);
-    }
-    args.extend([
-        "-movflags".into(),
-        "+frag_keyframe+empty_moov+default_base_moof".into(),
-        "-flush_packets".into(),
-        "1".into(),
-        "-f".into(),
-        "mp4".into(),
-        "-y".into(),
-        path.to_string_lossy().into_owned(),
-    ]);
-
-    let (mut child, stdin, write_ends) = spawn_ffmpeg(&args, audio_inputs)?;
+    let spec = VideoSpec::for_recording(profile);
+    let conversion = spec.conversion();
+    let fps = spec.fps;
+    let encoder = SharedVideoEncoder::new(spec)?;
     let paused_flag = Arc::new(AtomicBool::new(false));
-    let (video_tx, video_rx): VideoChannel = sync_channel(2);
-    let mut threads = Vec::new();
-    if let Some(mut stdin) = stdin {
-        threads.push(
-            thread::Builder::new()
-                .name("camerino-rec-video".into())
-                .spawn(move || {
-                    while let Ok(frame) = video_rx.recv() {
-                        if stdin.write_all(frame.data()).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = stdin.flush();
-                })
-                .map_err(|e| format!("thread spawn failed: {e}"))?,
-        );
-    }
-    let mut audio_txs = Vec::new();
-    for (idx, mut file) in write_ends.into_iter().enumerate() {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
-        audio_txs.push(tx);
-        let paused = paused_flag.clone();
-        threads.push(
-            thread::Builder::new()
-                .name(format!("camerino-rec-audio-{idx}"))
-                .spawn(move || {
-                    while let Ok(block) = rx.recv() {
-                        if paused.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        if write_f32_block(&mut file, &block).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .map_err(|e| format!("thread spawn failed: {e}"))?,
-        );
-    }
-    if let Ok(Some(status)) = child.try_wait() {
-        return Err(format!("ffmpeg exited immediately with status {status}"));
-    }
+    let sink = match start_recording_sink(
+        &profile.recording,
+        track_channels,
+        &encoder,
+        0,
+        Some(paused_flag.clone()),
+        false,
+    ) {
+        Ok(sink) => sink,
+        Err(reason) => {
+            encoder.stop();
+            return Err(reason);
+        }
+    };
+    let path = sink.path.clone();
+    let audio_txs = sink.audio_txs.clone();
     Ok(OutputHandle {
         kind: OutputKind::Recording { path },
         paused: false,
         started_at: Instant::now(),
         paused_total: Duration::ZERO,
         paused_since: None,
-        video_tx: Some(video_tx),
         audio_txs,
         paused_flag,
         fps,
         conversion,
         frame_accumulator: 0.0,
-        threads,
-        child,
+        encoder: Some(encoder),
+        sink: Some(sink),
     })
 }
 
@@ -1445,10 +1141,12 @@ pub fn unique_recording_path(dir: &Path, rec: &RecordingConfig) -> PathBuf {
 mod tests {
     use super::*;
     use crate::config::{
-        EncoderAq, EncoderMultipass, EncoderPreset, EncoderProfile, EncoderTune, ScaleFilter,
+        ColorRange, ColorSpace, EncoderAq, EncoderMultipass, EncoderPreset, EncoderProfile,
+        EncoderTune, ScaleFilter,
     };
     use crate::engine::rtmp::test_server::{ca_cert_path, ConnRecord, FakeRtmpServer, ServerMode};
     use gio::prelude::*;
+    use std::process::Command;
 
     fn stream_test_profile(url: String) -> Profile {
         let mut profile = Profile::default();
@@ -1532,30 +1230,6 @@ mod tests {
         out
     }
 
-    fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-        args.iter()
-            .position(|arg| arg == flag)
-            .and_then(|index| args.get(index + 1))
-            .map(String::as_str)
-    }
-
-    fn encode_args(codec: &str, recording: bool, cq: u32, encoder: &EncoderConfig) -> Vec<String> {
-        let mut args = Vec::new();
-        append_video_codec_args(
-            &mut args,
-            CodecArgs {
-                codec,
-                recording,
-                fps: 30,
-                keyframe_seconds: 2,
-                bitrate_kbps: 6000,
-                cq,
-                encoder,
-            },
-        );
-        args
-    }
-
     #[test]
     fn bitrate_ladder_scales_from_configured_ceiling() {
         assert_eq!(
@@ -1565,42 +1239,6 @@ mod tests {
         assert_eq!(bitrate_ladder_kbps(500), vec![500, 400, 300]);
         assert_eq!(bitrate_ladder_kbps(300), vec![300]);
         assert_eq!(bitrate_ladder_kbps(200), vec![200]);
-    }
-
-    #[test]
-    fn encoder_args_preserve_codec_defaults() {
-        let default = EncoderConfig::default();
-        let h264_recording = encode_args("h264_nvenc", true, 20, &default);
-        assert_eq!(arg_value(&h264_recording, "-c:v"), Some("h264_nvenc"));
-        assert_eq!(arg_value(&h264_recording, "-preset"), Some("p4"));
-        assert_eq!(arg_value(&h264_recording, "-tune"), Some("hq"));
-        assert_eq!(arg_value(&h264_recording, "-rc"), Some("vbr"));
-        assert_eq!(arg_value(&h264_recording, "-cq"), Some("20"));
-        assert_eq!(arg_value(&h264_recording, "-bf"), Some("3"));
-        assert_eq!(arg_value(&h264_recording, "-multipass"), Some("disabled"));
-        assert_eq!(arg_value(&h264_recording, "-rc-lookahead"), Some("0"));
-        assert_eq!(arg_value(&h264_recording, "-profile:v"), None);
-        assert!(!h264_recording.iter().any(|a| a == "-spatial-aq"));
-        assert!(!h264_recording.iter().any(|a| a == "-temporal-aq"));
-
-        let hevc_recording = encode_args("hevc_nvenc", true, 20, &default);
-        assert_eq!(arg_value(&hevc_recording, "-c:v"), Some("hevc_nvenc"));
-        assert_eq!(arg_value(&hevc_recording, "-tune"), Some("hq"));
-        assert_eq!(arg_value(&hevc_recording, "-bf"), Some("0"));
-        assert_eq!(arg_value(&hevc_recording, "-tag:v"), Some("hvc1"));
-
-        let hevc_streaming = encode_args("hevc_nvenc", false, 0, &default);
-        assert_eq!(arg_value(&hevc_streaming, "-rc"), Some("cbr"));
-        assert_eq!(arg_value(&hevc_streaming, "-tag:v"), None);
-
-        let x264_streaming = encode_args("libx264", false, 0, &default);
-        assert_eq!(arg_value(&x264_streaming, "-c:v"), Some("libx264"));
-        assert_eq!(arg_value(&x264_streaming, "-preset"), Some("veryfast"));
-        assert_eq!(arg_value(&x264_streaming, "-tune"), Some("zerolatency"));
-        assert_eq!(arg_value(&x264_streaming, "-bf"), Some("3"));
-        assert_eq!(arg_value(&x264_streaming, "-rc-lookahead"), Some("-1"));
-        assert_eq!(arg_value(&x264_streaming, "-aq-mode"), Some("1"));
-        assert!(!x264_streaming.iter().any(|a| a == "-multipass"));
     }
 
     #[test]
@@ -1635,68 +1273,6 @@ mod tests {
             VideoSpec::for_stream(&profile).conversion().format,
             YuvFormat::Nv12
         );
-    }
-
-    #[test]
-    fn encoder_args_apply_configured_options_per_codec() {
-        let hevc_config = EncoderConfig {
-            preset: Some(EncoderPreset::P7),
-            tune: Some(EncoderTune::Uhq),
-            encoder_profile: Some(EncoderProfile::Main),
-            b_frames: Some(4),
-            multipass: Some(EncoderMultipass::Qres),
-            lookahead: Some(24),
-            aq: Some(EncoderAq::SpatialTemporal),
-            ..Default::default()
-        };
-        let hevc = encode_args("hevc_nvenc", true, 20, &hevc_config);
-        assert_eq!(arg_value(&hevc, "-preset"), Some("p7"));
-        assert_eq!(arg_value(&hevc, "-tune"), Some("uhq"));
-        assert_eq!(arg_value(&hevc, "-profile:v"), Some("main"));
-        assert_eq!(arg_value(&hevc, "-bf"), Some("0"));
-        assert_eq!(arg_value(&hevc, "-multipass"), Some("qres"));
-        assert_eq!(arg_value(&hevc, "-rc-lookahead"), Some("24"));
-        assert_eq!(arg_value(&hevc, "-spatial-aq"), Some("1"));
-        assert_eq!(arg_value(&hevc, "-temporal-aq"), Some("1"));
-
-        let h264_config = EncoderConfig {
-            preset: Some(EncoderPreset::P5),
-            tune: Some(EncoderTune::Hq),
-            encoder_profile: Some(EncoderProfile::High),
-            b_frames: Some(4),
-            multipass: Some(EncoderMultipass::Fullres),
-            lookahead: Some(16),
-            aq: Some(EncoderAq::Spatial),
-            ..Default::default()
-        };
-        let h264 = encode_args("h264_nvenc", false, 0, &h264_config);
-        assert_eq!(arg_value(&h264, "-preset"), Some("p5"));
-        assert_eq!(arg_value(&h264, "-profile:v"), Some("high"));
-        assert_eq!(arg_value(&h264, "-bf"), Some("4"));
-        assert_eq!(arg_value(&h264, "-multipass"), Some("fullres"));
-        assert_eq!(arg_value(&h264, "-rc-lookahead"), Some("16"));
-        assert_eq!(arg_value(&h264, "-spatial-aq"), Some("1"));
-        assert_eq!(arg_value(&h264, "-temporal-aq"), None);
-
-        let x264 = EncoderConfig {
-            preset: Some(EncoderPreset::Slow),
-            tune: Some(EncoderTune::Film),
-            encoder_profile: Some(EncoderProfile::High),
-            b_frames: Some(5),
-            multipass: Some(EncoderMultipass::Fullres),
-            lookahead: Some(40),
-            aq: Some(EncoderAq::DarkBias),
-            ..Default::default()
-        };
-        let recording = encode_args("libx264", true, 18, &x264);
-        assert_eq!(arg_value(&recording, "-preset"), Some("slow"));
-        assert_eq!(arg_value(&recording, "-tune"), Some("film"));
-        assert_eq!(arg_value(&recording, "-profile:v"), Some("high"));
-        assert_eq!(arg_value(&recording, "-crf"), Some("18"));
-        assert_eq!(arg_value(&recording, "-bf"), Some("5"));
-        assert_eq!(arg_value(&recording, "-rc-lookahead"), Some("40"));
-        assert_eq!(arg_value(&recording, "-aq-mode"), Some("3"));
-        assert!(!recording.iter().any(|a| a == "-multipass"));
     }
 
     #[test]
@@ -1751,8 +1327,247 @@ mod tests {
         }
         handle.stop();
         let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let frames = ffprobe_video_frames(&path);
         let _ = fs::remove_dir_all(&dir);
         assert!(len > 0, "recording is empty: {}", path.display());
+        assert!(frames > 0, "recording has no video frames");
+    }
+
+    #[test]
+    fn recording_spec_uses_recording_quality_and_resolution() {
+        let mut profile = Profile::default();
+        profile.canvas.width = 1920;
+        profile.canvas.height = 1080;
+        profile.canvas.fps = 60;
+        profile.recording.codec = "hevc_nvenc".to_string();
+        profile.recording.width = 1280;
+        profile.recording.height = 720;
+        profile.recording.fps = 30;
+        profile.recording.cq = 24;
+        profile.recording.encoder.color_space = Some(ColorSpace::Bt601);
+        profile.recording.encoder.color_range = Some(ColorRange::Full);
+
+        let spec = VideoSpec::for_recording(&profile);
+        assert_eq!(spec.output, EncoderOutput::Recording);
+        assert_eq!(spec.codec, "hevc_nvenc");
+        assert_eq!(spec.out_w, 1280);
+        assert_eq!(spec.out_h, 720);
+        assert_eq!(spec.fps, 30);
+        assert_eq!(spec.bitrate_kbps, 0);
+        assert_eq!(spec.cq, Some(24));
+        assert_eq!(spec.keyframe_seconds, 2);
+        let conversion = spec.conversion();
+        assert_eq!(conversion.width, 1280);
+        assert_eq!(conversion.height, 720);
+        assert_eq!(conversion.format, YuvFormat::Nv12);
+        assert_eq!(conversion.color_space, ColorSpace::Bt601);
+        assert_eq!(conversion.color_range, ColorRange::Full);
+
+        profile.recording.codec = "libx264".to_string();
+        let spec = VideoSpec::for_recording(&profile);
+        assert_eq!(spec.conversion().format, YuvFormat::I420);
+    }
+
+    #[test]
+    fn own_recording_keeps_single_file_across_pause() {
+        let dir =
+            std::env::temp_dir().join(format!("camerino-own-pause-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut profile = Profile::default();
+        profile.canvas.width = 320;
+        profile.canvas.height = 180;
+        profile.canvas.fps = 20;
+        profile.recording.directory = dir.to_string_lossy().into_owned();
+        profile.recording.filename_pattern = "own-pause.mp4".to_string();
+        profile.recording.codec = "libx264".to_string();
+        profile.recording.cq = 26;
+        profile.recording.fps = 20;
+
+        let mut handle = start_recording(&profile, Vec::new()).unwrap();
+        let OutputKind::Recording { path } = &handle.kind;
+        let path = path.clone();
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let audio = vec![0.0f32; 960 * 2];
+        for _ in 0..20 {
+            handle.send_video(frame.clone());
+            let _ = handle.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        handle.pause();
+        assert!(handle.is_paused());
+        for _ in 0..20 {
+            let _ = handle.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "pause must not create another file");
+        handle.resume();
+        assert!(!handle.is_paused());
+        for _ in 0..20 {
+            handle.send_video(frame.clone());
+            let _ = handle.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert_eq!(handle.error(), None);
+        handle.stop();
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "pause must keep a single recording file");
+        let frames = ffprobe_video_frames(&path);
+        assert!(
+            (35..=45).contains(&frames),
+            "unexpected frame count across pause: {frames}"
+        );
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            decode.status.success(),
+            "paused recording failed to decode: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+        assert!(
+            decode.stderr.is_empty(),
+            "paused recording decode warnings: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+    }
+
+    #[test]
+    fn own_recording_uses_nvenc_cq_and_separate_audio_tracks() {
+        let dir =
+            std::env::temp_dir().join(format!("camerino-own-nvenc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tracks = vec![
+            ("system".to_string(), "System".to_string()),
+            ("mic".to_string(), "Mic".to_string()),
+        ];
+        for codec in ["h264_nvenc", "hevc_nvenc"] {
+            let mut profile = Profile::default();
+            profile.canvas.width = 320;
+            profile.canvas.height = 180;
+            profile.canvas.fps = 20;
+            profile.recording.directory = dir.to_string_lossy().into_owned();
+            profile.recording.filename_pattern = format!("own-{codec}.mp4");
+            profile.recording.codec = codec.to_string();
+            profile.recording.cq = 28;
+            profile.recording.fps = 20;
+            profile.recording.separate_audio_tracks = true;
+
+            let handle = start_recording(&profile, tracks.clone()).unwrap();
+            let OutputKind::Recording { path } = &handle.kind;
+            let path = path.clone();
+            assert_eq!(handle.audio_txs.len(), 3);
+            let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
+            let audio = vec![0.0f32; 960 * 2];
+            for _ in 0..30 {
+                handle.send_video(frame.clone());
+                for tx in &handle.audio_txs {
+                    let _ = tx.send(audio.clone());
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+            assert_eq!(handle.error(), None, "{codec}: recording error");
+            handle.stop();
+
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&probe.stdout);
+            let audio_streams = text.lines().filter(|line| line.trim() == "audio").count();
+            let video_streams = text.lines().filter(|line| line.trim() == "video").count();
+            assert_eq!(video_streams, 1, "{codec}: streams: {text}");
+            assert_eq!(audio_streams, 3, "{codec}: streams: {text}");
+
+            let tags = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream_tags=name",
+                    "-of",
+                    "json",
+                ])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&tags.stdout).unwrap();
+            let names: Vec<&str> = json["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|stream| stream["tags"]["name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["System", "Mic"], "{codec}");
+
+            let decode = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decode.status.success(),
+                "{codec} recording failed to decode: {}",
+                String::from_utf8_lossy(&decode.stderr)
+            );
+            assert!(
+                decode.stderr.is_empty(),
+                "{codec} recording decode warnings: {}",
+                String::from_utf8_lossy(&decode.stderr)
+            );
+            assert!(ffprobe_video_frames(&path) > 0, "{codec}: no frames");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_recording_surfaces_encoder_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("camerino-own-error-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut profile = Profile::default();
+        profile.canvas.width = 320;
+        profile.canvas.height = 180;
+        profile.canvas.fps = 20;
+        profile.recording.directory = dir.to_string_lossy().into_owned();
+        profile.recording.filename_pattern = "own-error.mp4".to_string();
+        profile.recording.codec = "libx264".to_string();
+        profile.recording.fps = 20;
+        let handle = start_recording(&profile, Vec::new()).unwrap();
+        handle.send_video(VideoFrame::new(vec![0u8; 10]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.error().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let error = handle.error();
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|message| message.contains("expected")),
+            "unexpected encoder error: {error:?}"
+        );
     }
 
     fn shared_test_config(dir: &Path) -> RecordingConfig {
@@ -1770,8 +1585,10 @@ mod tests {
             fps: 20,
             codec: "libx264".to_string(),
             bitrate_kbps: 500,
+            cq: None,
             keyframe_seconds: 1,
             encoder: EncoderConfig::default(),
+            output: EncoderOutput::Streaming,
         }
     }
 
@@ -2617,6 +2434,7 @@ mod tests {
                 height: spec.out_h,
                 fps: spec.fps,
                 bitrate_kbps: spec.bitrate_kbps,
+                cq: spec.cq,
                 keyframe_seconds: spec.keyframe_seconds,
                 resolved,
             };
