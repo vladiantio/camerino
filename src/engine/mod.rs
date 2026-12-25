@@ -7,6 +7,7 @@ pub mod output;
 pub mod render_util;
 pub mod rtmp;
 pub mod stinger;
+pub mod video_encoder;
 
 use crate::audio::filter::SAMPLE_RATE;
 use crate::audio::mixer::{AudioEngine, AudioRing};

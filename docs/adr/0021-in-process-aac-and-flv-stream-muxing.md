@@ -9,3 +9,5 @@ Stream audio arrives as the existing f32 stereo 48 kHz mixer blocks on `audio_tx
 `StreamSinkHandle` no longer owns an `ffmpeg` child, stdin pipe or stderr handling. Health checks use the RTMP session error and the video progress watchdog. AAC encoder initialization is synchronous at sink creation and fails Stream start with a clear error; runtime AAC or RTMP failures mark the sink failed and feed the existing reconnection and adaptive bitrate logic. Stopping shuts the RTMP session down to wake waiting senders and joins the audio and video threads; buffered AAC tail frames are not flushed after shutdown starts.
 
 Considered alternatives were keeping `ffmpeg` for the Stream sink (no process reduction), parsing MPEG-TS/PES and building AVC/HEVC FLV video tags in Rust (much more bitstream code, duplicated codec-specific composition-time and enhanced RTMP handling), and using another AAC encoder (libfdk-aac is installed, is the established AAC-LC encoder available on the target machine, and already matches the system dependency model).
+
+Amended by ADR 0023: the shared video encoder that feeds these FLV tags now runs in-process through NVENC/x264 FFI.

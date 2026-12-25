@@ -7,13 +7,14 @@ use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{YuvConversionSpec, YuvFormat};
 use crate::engine::mp4::{AudioTrackConfig, FragmentedMp4Writer};
 use crate::engine::rtmp::{self, RtmpMediaSink, RtmpShared, RtmpTarget, StreamMetadata};
+use crate::engine::video_encoder::{EncoderParams, VideoEncoder};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -582,227 +583,111 @@ fn send_chunk(fanout: &Arc<Mutex<Fanout>>, chunk: &Arc<VideoChunk>) {
     }
 }
 
-struct FlvTag {
-    tag_type: u8,
-    timestamp: u32,
-    data: Vec<u8>,
-}
-
-struct FlvReader<R: Read> {
-    inner: R,
-}
-
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, String> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        match reader.read(&mut buf[offset..]) {
-            Ok(0) => {
-                if offset == 0 {
-                    return Ok(false);
-                }
-                return Err("unexpected end of FLV stream".to_string());
-            }
-            Ok(n) => offset += n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(format!("FLV read failed: {error}")),
-        }
-    }
-    Ok(true)
-}
-
-impl<R: Read> FlvReader<R> {
-    fn new(inner: R) -> Self {
-        Self { inner }
-    }
-
-    fn read_header(&mut self) -> Result<(), String> {
-        let mut header = [0u8; 9];
-        if !read_exact_or_eof(&mut self.inner, &mut header)? {
-            return Err("empty FLV stream".to_string());
-        }
-        if &header[0..3] != b"FLV" {
-            return Err("invalid FLV header".to_string());
-        }
-        let data_offset = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
-        if data_offset < 9 {
-            return Err("invalid FLV header offset".to_string());
-        }
-        if data_offset > 9 {
-            let mut skip = vec![0u8; data_offset - 9];
-            if !read_exact_or_eof(&mut self.inner, &mut skip)? {
-                return Err("truncated FLV header".to_string());
-            }
-        }
-        let mut prev_size = [0u8; 4];
-        if !read_exact_or_eof(&mut self.inner, &mut prev_size)? {
-            return Err("truncated FLV stream".to_string());
-        }
-        Ok(())
-    }
-
-    fn read_tag(&mut self) -> Result<Option<FlvTag>, String> {
-        let mut header = [0u8; 11];
-        if !read_exact_or_eof(&mut self.inner, &mut header)? {
-            return Ok(None);
-        }
-        let tag_type = header[0];
-        let data_size =
-            ((header[1] as usize) << 16) | ((header[2] as usize) << 8) | header[3] as usize;
-        let timestamp = ((header[7] as u32) << 24)
-            | ((header[4] as u32) << 16)
-            | ((header[5] as u32) << 8)
-            | header[6] as u32;
-        let mut data = vec![0u8; data_size];
-        if !read_exact_or_eof(&mut self.inner, &mut data)? {
-            return Err("truncated FLV tag".to_string());
-        }
-        let mut prev_size = [0u8; 4];
-        if !read_exact_or_eof(&mut self.inner, &mut prev_size)? {
-            return Err("truncated FLV tag".to_string());
-        }
-        Ok(Some(FlvTag {
-            tag_type,
-            timestamp,
-            data,
-        }))
-    }
-}
-
-fn parse_video_chunk(tag: FlvTag) -> Option<VideoChunk> {
-    if tag.tag_type != 9 || tag.data.is_empty() {
-        return None;
-    }
-    let first = tag.data[0];
-    let (frame_type, packet_type) = if first & 0x80 != 0 {
-        ((first >> 4) & 0x07, first & 0x0f)
-    } else {
-        let packet_type = if tag.data.len() >= 2 { tag.data[1] } else { 2 };
-        ((first >> 4) & 0x0f, packet_type)
-    };
-    let sequence_header = packet_type == 0;
-    Some(VideoChunk {
-        payload: Arc::new(tag.data),
-        timestamp: tag.timestamp,
-        keyframe: frame_type == 1 && !sequence_header && matches!(packet_type, 1 | 3),
-        sequence_header,
-    })
-}
-
-fn encoder_reader_loop(stdout: ChildStdout, fanout: Arc<Mutex<Fanout>>) {
-    let mut reader = FlvReader::new(stdout);
-    if reader.read_header().is_ok() {
-        while let Ok(Some(tag)) = reader.read_tag() {
-            if let Some(chunk) = parse_video_chunk(tag) {
-                send_chunk(&fanout, &Arc::new(chunk));
-            }
-        }
-    }
-    fanout.lock().unwrap().sinks.clear();
-}
-
-fn encoder_args(spec: &VideoSpec) -> Vec<String> {
-    let codec = EncoderCodec::from_id(&spec.codec);
-    let resolved = spec.encoder.resolved(codec, EncoderOutput::Streaming);
-    let mut args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "warning".into(),
-        "-f".into(),
-        "rawvideo".into(),
-        "-pixel_format".into(),
-        pixel_format_name(spec.conversion().format).into(),
-        "-video_size".into(),
-        format!("{}x{}", spec.out_w, spec.out_h),
-        "-framerate".into(),
-        spec.fps.to_string(),
-    ];
-    append_color_metadata_args(&mut args, resolved.color_space, resolved.color_range);
-    args.extend(["-i".into(), "pipe:0".into()]);
-    append_video_codec_args(
-        &mut args,
-        CodecArgs {
-            codec: &spec.codec,
-            recording: false,
-            fps: spec.fps,
-            keyframe_seconds: spec.keyframe_seconds,
-            bitrate_kbps: spec.bitrate_kbps,
-            cq: 0,
-            encoder: &spec.encoder,
-        },
-    );
-    args.extend([
-        "-an".into(),
-        "-flush_packets".into(),
-        "1".into(),
-        "-f".into(),
-        "flv".into(),
-        "-flvflags".into(),
-        "no_duration_filesize".into(),
-        "pipe:1".into(),
-    ]);
-    args
-}
-
 pub struct SharedVideoEncoder {
     spec: VideoSpec,
     video_tx: Option<SyncSender<Arc<VideoFrame>>>,
     frame_accumulator: f64,
     sinks: Arc<Mutex<Fanout>>,
-    writer_thread: Option<JoinHandle<()>>,
-    reader_thread: Option<JoinHandle<()>>,
-    child: Child,
+    encoder_thread: Option<JoinHandle<()>>,
 }
 
 impl SharedVideoEncoder {
     pub fn new(spec: VideoSpec) -> Result<Self, String> {
-        let args = encoder_args(&spec);
-        let mut child = Command::new("ffmpeg")
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("ffmpeg exited immediately with status {status}"));
-        }
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "Encoder stdin missing".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Encoder stdout missing".to_string())?;
-        let (video_tx, video_rx) = sync_channel::<Arc<VideoFrame>>(2);
-        let writer_thread = thread::Builder::new()
-            .name("camerino-encoder-video".into())
-            .spawn(move || {
-                while let Ok(frame) = video_rx.recv() {
-                    if stdin.write_all(frame.data()).is_err() {
-                        break;
-                    }
-                }
-                let _ = stdin.flush();
-            })
-            .map_err(|e| format!("thread spawn failed: {e}"))?;
+        let codec = EncoderCodec::from_id(&spec.codec);
+        let resolved = spec.encoder.resolved(codec, EncoderOutput::Streaming);
+        let params = EncoderParams {
+            codec,
+            width: spec.out_w,
+            height: spec.out_h,
+            fps: spec.fps,
+            bitrate_kbps: spec.bitrate_kbps,
+            keyframe_seconds: spec.keyframe_seconds,
+            resolved,
+        };
         let sinks = Arc::new(Mutex::new(Fanout {
             sinks: HashMap::new(),
             sequence_header: None,
         }));
-        let reader_sinks = sinks.clone();
-        let reader_thread = thread::Builder::new()
-            .name("camerino-encoder-fanout".into())
-            .spawn(move || encoder_reader_loop(stdout, reader_sinks))
+        let (video_tx, video_rx) = sync_channel::<Arc<VideoFrame>>(2);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let thread_sinks = sinks.clone();
+        let encoder_thread = thread::Builder::new()
+            .name("camerino-video-encoder".into())
+            .spawn(move || {
+                let mut encoder = match VideoEncoder::new(&params) {
+                    Ok(encoder) => encoder,
+                    Err(reason) => {
+                        let _ = init_tx.send(Err(reason));
+                        return;
+                    }
+                };
+                let sequence_header = Arc::new(VideoChunk {
+                    payload: Arc::new(encoder.sequence_header_payload().to_vec()),
+                    timestamp: 0,
+                    keyframe: false,
+                    sequence_header: true,
+                });
+                send_chunk(&thread_sinks, &sequence_header);
+                if init_tx.send(Ok(())).is_err() {
+                    thread_sinks.lock().unwrap().sinks.clear();
+                    return;
+                }
+                let rx = video_rx;
+                let mut frame_index = 0u64;
+                while let Ok(frame) = rx.recv() {
+                    match encoder.encode_frame(frame.data(), frame_index) {
+                        Ok(frames) => {
+                            frame_index += 1;
+                            for encoded in frames {
+                                let chunk = Arc::new(VideoChunk {
+                                    payload: Arc::new(encoded.payload),
+                                    timestamp: encoded.timestamp_ms,
+                                    keyframe: encoded.keyframe,
+                                    sequence_header: false,
+                                });
+                                send_chunk(&thread_sinks, &chunk);
+                            }
+                        }
+                        Err(reason) => {
+                            eprintln!("camerino: video encoder error: {reason}");
+                            break;
+                        }
+                    }
+                }
+                match encoder.flush() {
+                    Ok(frames) => {
+                        for encoded in frames {
+                            let chunk = Arc::new(VideoChunk {
+                                payload: Arc::new(encoded.payload),
+                                timestamp: encoded.timestamp_ms,
+                                keyframe: encoded.keyframe,
+                                sequence_header: false,
+                            });
+                            send_chunk(&thread_sinks, &chunk);
+                        }
+                    }
+                    Err(reason) => eprintln!("camerino: video encoder flush error: {reason}"),
+                }
+                thread_sinks.lock().unwrap().sinks.clear();
+            })
             .map_err(|e| format!("thread spawn failed: {e}"))?;
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => {
+                let _ = encoder_thread.join();
+                return Err(reason);
+            }
+            Err(_) => {
+                let _ = encoder_thread.join();
+                return Err("video encoder thread exited during initialization".to_string());
+            }
+        }
         Ok(Self {
             spec,
             video_tx: Some(video_tx),
             frame_accumulator: 0.0,
             sinks,
-            writer_thread: Some(writer_thread),
-            reader_thread: Some(reader_thread),
-            child,
+            encoder_thread: Some(encoder_thread),
         })
     }
 
@@ -863,11 +748,7 @@ impl SharedVideoEncoder {
 
     fn shutdown(&mut self) {
         self.video_tx.take();
-        if let Some(handle) = self.writer_thread.take() {
-            let _ = handle.join();
-        }
-        wait_child_exit(&mut self.child, Duration::from_secs(5));
-        if let Some(handle) = self.reader_thread.take() {
+        if let Some(handle) = self.encoder_thread.take() {
             let _ = handle.join();
         }
         self.sinks.lock().unwrap().sinks.clear();
@@ -877,24 +758,6 @@ impl SharedVideoEncoder {
 impl Drop for SharedVideoEncoder {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-fn wait_child_exit(child: &mut Child, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => break,
-        }
     }
 }
 
@@ -1741,7 +1604,7 @@ mod tests {
     }
 
     #[test]
-    fn encoder_args_feed_yuv_at_output_resolution_with_color_tags() {
+    fn video_spec_feeds_yuv_at_output_resolution_with_color_metadata() {
         let mut profile = Profile::default();
         profile.canvas.width = 1920;
         profile.canvas.height = 1080;
@@ -1753,16 +1616,8 @@ mod tests {
         assert_eq!(spec.conversion().format, YuvFormat::Nv12);
         assert_eq!(spec.conversion().width, 1280);
         assert_eq!(spec.conversion().height, 720);
-        let args = encoder_args(&spec);
-        assert_eq!(arg_value(&args, "-f"), Some("rawvideo"));
-        assert_eq!(arg_value(&args, "-pixel_format"), Some("nv12"));
-        assert_eq!(arg_value(&args, "-video_size"), Some("1280x720"));
-        assert!(!args.iter().any(|a| a == "-vf"));
-        assert!(!args.iter().any(|a| a == "-pix_fmt"));
-        assert_eq!(arg_value(&args, "-colorspace"), Some("bt709"));
-        assert_eq!(arg_value(&args, "-color_primaries"), Some("bt709"));
-        assert_eq!(arg_value(&args, "-color_trc"), Some("bt709"));
-        assert_eq!(arg_value(&args, "-color_range"), Some("tv"));
+        assert_eq!(spec.conversion().color_space, ColorSpace::Bt709);
+        assert_eq!(spec.conversion().color_range, ColorRange::Limited);
 
         profile.stream.codec = "libx264".to_string();
         profile.stream.encoder.color_space = Some(ColorSpace::Bt601);
@@ -1774,12 +1629,6 @@ mod tests {
         assert_eq!(spec_conversion.color_space, ColorSpace::Bt601);
         assert_eq!(spec_conversion.color_range, ColorRange::Full);
         assert_eq!(spec_conversion.scale_filter, ScaleFilter::Area);
-        let args = encoder_args(&spec);
-        assert_eq!(arg_value(&args, "-pixel_format"), Some("yuv420p"));
-        assert_eq!(arg_value(&args, "-colorspace"), Some("smpte170m"));
-        assert_eq!(arg_value(&args, "-color_primaries"), Some("smpte170m"));
-        assert_eq!(arg_value(&args, "-color_trc"), Some("smpte170m"));
-        assert_eq!(arg_value(&args, "-color_range"), Some("pc"));
 
         profile.stream.codec = "hevc_nvenc".to_string();
         assert_eq!(
@@ -1981,19 +1830,9 @@ mod tests {
         let sink = spawn_stream_sink(&profile, key, &encoder, 3).unwrap();
         let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
-        let pid = encoder.child.id();
-        for i in 0..60 {
+        for _ in 0..60 {
             encoder.send_video(frame.clone());
             let _ = sink.audio_txs[0].send(audio.clone());
-            if i == 5 {
-                let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-                let cmdline = String::from_utf8_lossy(&cmdline);
-                assert!(!cmdline.contains(key), "stream key leaked in ffmpeg argv");
-                assert!(
-                    !cmdline.contains("rtmp://"),
-                    "RTMP URL leaked in ffmpeg argv"
-                );
-            }
             thread::sleep(Duration::from_millis(8));
         }
         assert!(
@@ -2570,22 +2409,15 @@ mod tests {
     }
 
     #[test]
-    fn stream_sink_health_reports_encoder_exit() {
+    fn stream_sink_health_reports_video_stall() {
         let server = FakeRtmpServer::start(ServerMode::Normal);
         let profile = stream_test_profile(server.url("app"));
-        let mut encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
         let mut sink = spawn_stream_sink(&profile, "key", &encoder, 7).unwrap();
-        encoder.child.kill().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match sink.check_health(Instant::now(), Duration::from_secs(10)) {
-                Err(_) => break,
-                Ok(()) => {
-                    assert!(Instant::now() < deadline, "sink exit was not detected");
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(sink
+            .check_health(Instant::now(), Duration::from_millis(10))
+            .is_err());
         sink.abort(&encoder);
         encoder.stop();
     }
@@ -2745,68 +2577,240 @@ mod tests {
     }
 
     #[test]
-    fn parses_avc_and_enhanced_hevc_video_tags() {
-        let avc_sequence = parse_video_chunk(FlvTag {
-            tag_type: 9,
-            timestamp: 0,
-            data: vec![0x17, 0x00, 0, 0, 0, 1, 0x42],
-        })
-        .unwrap();
-        assert!(avc_sequence.sequence_header);
-        assert!(!avc_sequence.keyframe);
-        let avc_key = parse_video_chunk(FlvTag {
-            tag_type: 9,
-            timestamp: 100,
-            data: vec![0x17, 0x01, 0, 0, 0, 0, 0, 0, 1],
-        })
-        .unwrap();
-        assert!(!avc_key.sequence_header);
-        assert!(avc_key.keyframe);
-        assert_eq!(avc_key.timestamp, 100);
-        let avc_inter = parse_video_chunk(FlvTag {
-            tag_type: 9,
-            timestamp: 200,
-            data: vec![0x27, 0x01, 0, 0, 0, 0, 0, 0, 1],
-        })
-        .unwrap();
-        assert!(!avc_inter.keyframe);
-        let avc_end = parse_video_chunk(FlvTag {
-            tag_type: 9,
-            timestamp: 300,
-            data: vec![0x17, 0x02, 0, 0, 0],
-        })
-        .unwrap();
-        assert!(!avc_end.keyframe);
-        assert!(!avc_end.sequence_header);
+    fn nvenc_stream_and_recording_encode_h264_and_hevc() {
+        let dir = std::env::temp_dir().join(format!("camerino-nvenc-test-{}", std::process::id()));
 
-        let hevc_sequence = parse_video_chunk(FlvTag {
-            tag_type: 9,
-            timestamp: 0,
-            data: vec![0x90, b'h', b'v', b'c', b'1', 0, 0, 0, 1],
-        })
-        .unwrap();
-        assert!(hevc_sequence.sequence_header);
-        assert!(!hevc_sequence.keyframe);
-        let hevc_key = parse_video_chunk(FlvTag {
-            tag_type: 9,
-            timestamp: 0,
-            data: vec![0x91, b'h', b'v', b'c', b'1', 0, 0, 0, 1],
-        })
-        .unwrap();
-        assert!(!hevc_key.sequence_header);
-        assert!(hevc_key.keyframe);
-        let hevc_inter = parse_video_chunk(FlvTag {
-            tag_type: 9,
-            timestamp: 33,
-            data: vec![0xa1, b'h', b'v', b'c', b'1', 0, 0, 0, 1],
-        })
-        .unwrap();
-        assert!(!hevc_inter.keyframe);
-        assert!(parse_video_chunk(FlvTag {
-            tag_type: 18,
-            timestamp: 0,
-            data: vec![2, 0, 10],
-        })
-        .is_none());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let audio = vec![0.0f32; 960 * 2];
+        for (codec, options) in [
+            ("h264_nvenc", None),
+            ("hevc_nvenc", None),
+            (
+                "h264_nvenc",
+                Some(EncoderConfig {
+                    preset: Some(EncoderPreset::P5),
+                    tune: Some(EncoderTune::Hq),
+                    encoder_profile: Some(EncoderProfile::High),
+                    b_frames: Some(2),
+                    multipass: Some(EncoderMultipass::Fullres),
+                    lookahead: Some(4),
+                    aq: Some(EncoderAq::SpatialTemporal),
+                    ..Default::default()
+                }),
+            ),
+        ] {
+            let mut spec = shared_test_spec();
+            spec.codec = codec.to_string();
+            let check_color = options.is_some();
+            if let Some(mut options) = options {
+                options.color_space = Some(ColorSpace::Bt601);
+                options.color_range = Some(ColorRange::Full);
+                spec.encoder = options;
+            }
+            let codec_kind = EncoderCodec::from_id(&spec.codec);
+            let resolved = spec.encoder.resolved(codec_kind, EncoderOutput::Streaming);
+            let params = EncoderParams {
+                codec: codec_kind,
+                width: spec.out_w,
+                height: spec.out_h,
+                fps: spec.fps,
+                bitrate_kbps: spec.bitrate_kbps,
+                keyframe_seconds: spec.keyframe_seconds,
+                resolved,
+            };
+            let mut encoder = VideoEncoder::new(&params).unwrap();
+            assert!(encoder.sequence_header_payload().len() > 4);
+            let mut frames = Vec::new();
+            for index in 0..25u64 {
+                frames.extend(
+                    encoder
+                        .encode_frame(frame.data(), index)
+                        .unwrap_or_else(|e| panic!("{codec} frame {index}: {e}")),
+                );
+            }
+            frames.extend(encoder.flush().unwrap());
+            assert_eq!(frames.len(), 25, "{codec}: expected all frames");
+            let mut last_timestamp = 0;
+            for encoded in &frames {
+                assert!(encoded.timestamp_ms >= last_timestamp);
+                last_timestamp = encoded.timestamp_ms;
+            }
+            assert!(frames[0].keyframe);
+            assert_eq!(frames[0].timestamp_ms, 0);
+            assert!(frames
+                .iter()
+                .any(|encoded| encoded.timestamp_ms >= 1000 && encoded.keyframe));
+            let mut flv = Vec::new();
+            flv.extend_from_slice(&[b'F', b'L', b'V', 1, 5, 0, 0, 0, 9, 0, 0, 0, 0]);
+            append_flv_tag(&mut flv, 9, 0, encoder.sequence_header_payload());
+            for encoded in &frames {
+                append_flv_tag(&mut flv, 9, encoded.timestamp_ms, &encoded.payload);
+            }
+            let flv_path = dir.join(format!(
+                "{codec}-{}.flv",
+                if check_color { "opts" } else { "base" }
+            ));
+            fs::write(&flv_path, &flv).unwrap();
+            let count = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-count_frames",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=nb_read_frames",
+                    "-of",
+                    "default=nw=1:nk=1",
+                ])
+                .arg(&flv_path)
+                .output()
+                .unwrap();
+            let decoded_frames: usize = String::from_utf8_lossy(&count.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            assert_eq!(decoded_frames, 25, "{codec}: decoded frame count");
+            let decode = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&flv_path)
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decode.status.success(),
+                "{codec} direct decode failed: {}",
+                String::from_utf8_lossy(&decode.stderr)
+            );
+            assert!(
+                decode.stderr.is_empty(),
+                "{codec} direct decode warnings: {}",
+                String::from_utf8_lossy(&decode.stderr)
+            );
+            if check_color {
+                let probe = Command::new("ffprobe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=color_range,color_space",
+                        "-of",
+                        "default=nw=1",
+                    ])
+                    .arg(&flv_path)
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&probe.stdout);
+                assert!(text.contains("color_range=pc"), "{text}");
+                assert!(text.contains("color_space=smpte170m"), "{text}");
+            }
+        }
+
+        let server = FakeRtmpServer::start(ServerMode::Normal);
+        let mut profile = stream_test_profile(server.url("live"));
+        profile.stream.codec = "h264_nvenc".to_string();
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let sink = spawn_stream_sink(&profile, "nvenc-key", &encoder, 41).unwrap();
+        for _ in 0..50 {
+            encoder.send_video(frame.clone());
+            let _ = sink.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert!(wait_for(Duration::from_secs(5), || {
+            server
+                .connections()
+                .first()
+                .is_some_and(|record| !record.video.is_empty())
+        }));
+        let sink_error = sink.rtmp.error();
+        sink.stop(&encoder);
+        encoder.stop();
+        assert_eq!(sink_error, None);
+        let record = server.connections().remove(0);
+        let flv = build_flv_from_record(&record);
+        let flv_path = dir.join("stream.flv");
+        fs::write(&flv_path, &flv).unwrap();
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,codec_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&flv_path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&probe.stdout);
+        assert!(text.contains("h264"), "unexpected NVENC stream: {text}");
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&flv_path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decode.status.success(),
+            "NVENC stream decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+
+        for codec in ["h264_nvenc", "hevc_nvenc"] {
+            let rec = RecordingConfig {
+                directory: dir.to_string_lossy().into_owned(),
+                filename_pattern: format!("{codec}.mp4"),
+                ..Default::default()
+            };
+            let mut spec = shared_test_spec();
+            spec.codec = codec.to_string();
+            let encoder = SharedVideoEncoder::new(spec).unwrap();
+            let sink = start_shared_recording_sink(&rec, Vec::new(), &encoder, 42).unwrap();
+            let path = sink.path.clone();
+            for _ in 0..45 {
+                encoder.send_video(frame.clone());
+                let _ = sink.audio_txs[0].send(audio.clone());
+                thread::sleep(Duration::from_millis(8));
+            }
+            let sink_error = sink.error();
+            sink.stop(&encoder);
+            encoder.stop();
+            assert_eq!(sink_error, None, "{codec}: {sink_error:?}");
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_name,codec_tag_string",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&probe.stdout);
+            let expected = if codec == "hevc_nvenc" {
+                "hevc"
+            } else {
+                "h264"
+            };
+            assert!(text.contains(expected), "{codec}: {text}");
+            let frames = ffprobe_video_frames(&path);
+            assert!(frames > 0, "{codec}: no frames");
+            let decode = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decode.status.success(),
+                "{codec} recording decode failed: {}",
+                String::from_utf8_lossy(&decode.stderr)
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

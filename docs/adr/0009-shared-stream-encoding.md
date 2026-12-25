@@ -7,3 +7,5 @@ The Stream encoder is a standalone shared video stage that emits MPEG-TS video t
 Considered alternatives were keeping one independent encoder per Output (simpler, but doubles video encoding, pipe bandwidth and color conversion while streaming and recording) and letting one ffmpeg `tee` muxer own both outputs (cannot start, pause or stop a Recording independently without restarting the Stream, and couples output lifetimes).
 
 Amended by ADR 0021 (the shared encoder emits FLV tags and the Stream sink runs in-process) and ADR 0022 (the Recording sink encodes its audio and muxes fragmented MP4 in-process).
+
+Amended by ADR 0023: the shared video encoder runs in-process through NVENC/x264 FFI instead of an `ffmpeg` process.
