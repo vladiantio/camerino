@@ -2432,18 +2432,55 @@ fn camera_control_group(name: &str) -> &'static str {
     }
 }
 
-struct CameraIntegerWidgets {
-    scale: gtk4::Scale,
-    spin: gtk4::SpinButton,
-    unit: gtk4::Label,
+enum CameraControlWidget {
+    Integer {
+        scale: gtk4::Scale,
+        spin: gtk4::SpinButton,
+        unit: gtk4::Label,
+    },
+    Boolean(gtk4::Switch),
+    Menu {
+        dropdown: gtk4::DropDown,
+        choices: Vec<camera_v4l2::MenuChoice>,
+    },
 }
 
-impl CameraIntegerWidgets {
+impl CameraControlWidget {
     fn set_sensitive(&self, sensitive: bool) {
-        self.scale.set_sensitive(sensitive);
-        self.spin.set_sensitive(sensitive);
-        self.unit.set_sensitive(sensitive);
+        match self {
+            Self::Integer { scale, spin, unit } => {
+                scale.set_sensitive(sensitive);
+                spin.set_sensitive(sensitive);
+                unit.set_sensitive(sensitive);
+            }
+            Self::Boolean(sw) => sw.set_sensitive(sensitive),
+            Self::Menu { dropdown, .. } => dropdown.set_sensitive(sensitive),
+        }
     }
+
+    fn set_raw_value(&self, control: &camera_v4l2::CameraControl, raw: i64) {
+        match self {
+            Self::Integer { scale, spin, .. } => {
+                scale.set_value(raw as f64);
+                spin.set_value(control.raw_to_display(raw));
+                let tooltip = camera_integer_tooltip(control, raw);
+                scale.set_tooltip_text(Some(&tooltip));
+                spin.set_tooltip_text(Some(&tooltip));
+            }
+            Self::Boolean(sw) => sw.set_active(raw != 0),
+            Self::Menu { dropdown, choices } => {
+                let idx = choices.iter().position(|c| c.value == raw).unwrap_or(0);
+                dropdown.set_selected(idx as u32);
+            }
+        }
+    }
+}
+
+struct CameraControlUi {
+    control: camera_v4l2::CameraControl,
+    widget: CameraControlWidget,
+    updating_ui: Rc<Cell<bool>>,
+    reset_btn: gtk4::Button,
 }
 
 fn commit_camera_spin_edits(spins: &Rc<RefCell<Vec<gtk4::SpinButton>>>) {
@@ -2454,42 +2491,102 @@ fn commit_camera_spin_edits(spins: &Rc<RefCell<Vec<gtk4::SpinButton>>>) {
 }
 
 fn camera_integer_tooltip(control: &camera_v4l2::CameraControl, raw: i64) -> String {
-    format!(
-        "Raw V4L2 value: {raw} (range {}..{}, step {})",
-        control.min, control.max, control.step
-    )
+    if control.display_spec().unit.is_empty() {
+        format!(
+            "Range {}..{} · step {}",
+            control.min, control.max, control.step
+        )
+    } else {
+        format!(
+            "Raw V4L2 value: {raw} (range {}..{}, step {})",
+            control.min, control.max, control.step
+        )
+    }
 }
 
-fn update_camera_control_sensitivity(
+fn update_camera_controls_state(
     app_rc: &Rc<RefCell<App>>,
     source_id: &str,
-    defaults: &Rc<HashMap<String, i64>>,
-    widgets: &Rc<RefCell<HashMap<String, CameraIntegerWidgets>>>,
+    defaults: &Rc<RefCell<HashMap<String, i64>>>,
+    controls_ui: &Rc<RefCell<HashMap<String, CameraControlUi>>>,
 ) {
-    let controls = {
+    let stored_controls = {
         let app = app_rc.borrow();
         match app.profile.source(source_id).map(|s| &s.kind) {
             Some(SourceKind::Camera { controls, .. }) => controls.clone(),
             _ => return,
         }
     };
+    let defaults_map = defaults.borrow();
     let effective = |name: &str| -> i64 {
-        controls
+        stored_controls
             .get(name)
             .copied()
-            .or_else(|| defaults.get(name).copied())
+            .or_else(|| defaults_map.get(name).copied())
             .unwrap_or(0)
     };
-    let widgets = widgets.borrow();
-    if let Some(w) = widgets.get("white_balance_temperature") {
-        w.set_sensitive(effective("white_balance_automatic") == 0);
+    let inactive = |name: &str| -> bool {
+        match name {
+            "white_balance_temperature" => effective("white_balance_automatic") != 0,
+            "exposure_time_absolute" => effective("auto_exposure") != 1,
+            "focus_absolute" => effective("focus_automatic_continuous") != 0,
+            _ => false,
+        }
+    };
+    let ui = controls_ui.borrow();
+    for (name, row) in ui.iter() {
+        let is_inactive = inactive(name);
+        row.widget.set_sensitive(!is_inactive);
+        let has_override = stored_controls.contains_key(name);
+        let effective_value = effective(name);
+        row.reset_btn.set_sensitive(
+            !is_inactive && (has_override || effective_value != row.control.default_value),
+        );
     }
-    if let Some(w) = widgets.get("exposure_time_absolute") {
-        w.set_sensitive(effective("auto_exposure") == 1);
+}
+
+fn reset_camera_parameter(
+    app_rc: &Rc<RefCell<App>>,
+    source_id: &str,
+    device_path: &str,
+    name: &str,
+    control: &camera_v4l2::CameraControl,
+    defaults: &Rc<RefCell<HashMap<String, i64>>>,
+    controls_ui: &Rc<RefCell<HashMap<String, CameraControlUi>>>,
+) {
+    let default_value = control.default_value;
+    let mut map = BTreeMap::new();
+    map.insert(name.to_string(), default_value);
+    if let Err(e) = camera_v4l2::apply(device_path, &map) {
+        notify_error(app_rc, &e);
     }
-    if let Some(w) = widgets.get("focus_absolute") {
-        w.set_sensitive(effective("focus_automatic_continuous") == 0);
+    {
+        let mut app = app_rc.borrow_mut();
+        let had_override = if let Some(src) = app.profile.source_mut(source_id) {
+            if let SourceKind::Camera { controls, .. } = &mut src.kind {
+                controls.remove(name).is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if had_override {
+            app.apply_live("Reset Camera Setting", None);
+        }
     }
+    defaults
+        .borrow_mut()
+        .insert(name.to_string(), default_value);
+    {
+        let ui = controls_ui.borrow();
+        if let Some(row) = ui.get(name) {
+            row.updating_ui.set(true);
+            row.widget.set_raw_value(control, default_value);
+            row.updating_ui.set(false);
+        }
+    }
+    update_camera_controls_state(app_rc, source_id, defaults, controls_ui);
 }
 
 fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, device_path: &str) {
@@ -2536,14 +2633,14 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
         }
     }
 
-    let defaults: Rc<HashMap<String, i64>> = Rc::new(
+    let defaults: Rc<RefCell<HashMap<String, i64>>> = Rc::new(RefCell::new(
         capabilities
             .controls
             .iter()
             .map(|c| (c.name.clone(), c.current_value))
             .collect(),
-    );
-    let widgets: Rc<RefCell<HashMap<String, CameraIntegerWidgets>>> =
+    ));
+    let controls_ui: Rc<RefCell<HashMap<String, CameraControlUi>>> =
         Rc::new(RefCell::new(HashMap::new()));
     let camera_spins: Rc<RefCell<Vec<gtk4::SpinButton>>> = Rc::new(RefCell::new(Vec::new()));
     let reset_in_progress = Rc::new(Cell::new(false));
@@ -2602,6 +2699,7 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
     let scroller = gtk4::ScrolledWindow::new();
     scroller.set_vexpand(true);
     scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scroller.set_overlay_scrolling(false);
     let content = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     scroller.set_child(Some(&content));
 
@@ -2773,6 +2871,7 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
                 continue;
             }
             let name = control.name.clone();
+            let control_def = (*control).clone();
             let effective = stored_controls
                 .get(&name)
                 .copied()
@@ -2782,8 +2881,9 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
             label.set_xalign(0.0);
             label.set_width_chars(24);
             row.append(&label);
+            let updating_ui = Rc::new(Cell::new(false));
 
-            match kind {
+            let widget = match kind {
                 camera_v4l2::ControlKind::Boolean => {
                     let sw = gtk4::Switch::new();
                     sw.set_active(effective != 0);
@@ -2794,8 +2894,12 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
                         let source_id = source_id.to_string();
                         let name = name.clone();
                         let defaults = defaults.clone();
-                        let widgets = widgets.clone();
+                        let controls_ui = controls_ui.clone();
+                        let updating_ui = updating_ui.clone();
                         sw.connect_state_set(move |_, active| {
+                            if updating_ui.get() {
+                                return glib::Propagation::Proceed;
+                            }
                             {
                                 let mut app = app_rc.borrow_mut();
                                 if let Some(src) = app.profile.source_mut(&source_id) {
@@ -2806,13 +2910,17 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
                                 let key = format!("camera-setting:{source_id}:{name}");
                                 app.apply_live("Change Camera Setting", Some(&key));
                             }
-                            update_camera_control_sensitivity(
-                                &app_rc, &source_id, &defaults, &widgets,
+                            update_camera_controls_state(
+                                &app_rc,
+                                &source_id,
+                                &defaults,
+                                &controls_ui,
                             );
                             glib::Propagation::Proceed
                         });
                     }
                     row.append(&sw);
+                    CameraControlWidget::Boolean(sw)
                 }
                 camera_v4l2::ControlKind::Integer => {
                     let step = control.step.max(1);
@@ -2838,18 +2946,10 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
                     let unit_lbl = gtk4::Label::new(Some(spec.unit));
                     unit_lbl.set_xalign(0.0);
                     unit_lbl.set_width_chars(2);
-                    widgets.borrow_mut().insert(
-                        name.clone(),
-                        CameraIntegerWidgets {
-                            scale: scale.clone(),
-                            spin: spin.clone(),
-                            unit: unit_lbl.clone(),
-                        },
-                    );
+                    unit_lbl.set_visible(!spec.unit.is_empty());
                     camera_spins.borrow_mut().push(spin.clone());
                     break_coalesce_on_focus_leave(&scale, app_rc);
                     break_coalesce_on_focus_leave(&spin, app_rc);
-                    let updating_ui = Rc::new(Cell::new(false));
                     spin.connect_input(|s| {
                         let text = s.text();
                         let normalized = text.trim().replace(',', ".");
@@ -2860,9 +2960,11 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
                         let app_rc = app_rc.clone();
                         let source_id = source_id.to_string();
                         let name = name.clone();
-                        let control = (*control).clone();
+                        let control = control_def.clone();
                         let spin_sync = spin.clone();
                         let updating_ui = updating_ui.clone();
+                        let defaults = defaults.clone();
+                        let controls_ui = controls_ui.clone();
                         scale.connect_value_changed(move |s| {
                             if updating_ui.get() {
                                 return;
@@ -2897,15 +2999,23 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
                             spin_sync.set_value(control.raw_to_display(value));
                             updating_ui.set(false);
                             spin_sync.set_tooltip_text(Some(&tooltip));
+                            update_camera_controls_state(
+                                &app_rc,
+                                &source_id,
+                                &defaults,
+                                &controls_ui,
+                            );
                         });
                     }
                     {
                         let app_rc = app_rc.clone();
                         let source_id = source_id.to_string();
                         let name = name.clone();
-                        let control = (*control).clone();
+                        let control = control_def.clone();
                         let scale_sync = scale.clone();
                         let updating_ui = updating_ui.clone();
+                        let defaults = defaults.clone();
+                        let controls_ui = controls_ui.clone();
                         spin.connect_value_changed(move |s| {
                             if updating_ui.get() {
                                 return;
@@ -2938,11 +3048,22 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
                             updating_ui.set(false);
                             scale_sync.set_tooltip_text(Some(&tooltip));
                             s.set_tooltip_text(Some(&tooltip));
+                            update_camera_controls_state(
+                                &app_rc,
+                                &source_id,
+                                &defaults,
+                                &controls_ui,
+                            );
                         });
                     }
                     row.append(&scale);
                     row.append(&spin);
                     row.append(&unit_lbl);
+                    CameraControlWidget::Integer {
+                        scale,
+                        spin,
+                        unit: unit_lbl,
+                    }
                 }
                 camera_v4l2::ControlKind::Menu(choices) => {
                     let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
@@ -2958,8 +3079,13 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
                         let source_id = source_id.to_string();
                         let name = name.clone();
                         let defaults = defaults.clone();
-                        let widgets = widgets.clone();
+                        let controls_ui = controls_ui.clone();
+                        let updating_ui = updating_ui.clone();
+                        let choices = choices.clone();
                         dd.connect_selected_notify(move |dd| {
+                            if updating_ui.get() {
+                                return;
+                            }
                             let idx = dd.selected() as usize;
                             let Some(choice) = choices.get(idx).cloned() else {
                                 return;
@@ -2974,18 +3100,64 @@ fn open_camera_settings_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str, devic
                                 let key = format!("camera-setting:{source_id}:{name}");
                                 app.apply_live("Change Camera Setting", Some(&key));
                             }
-                            update_camera_control_sensitivity(
-                                &app_rc, &source_id, &defaults, &widgets,
+                            update_camera_controls_state(
+                                &app_rc,
+                                &source_id,
+                                &defaults,
+                                &controls_ui,
                             );
                         });
                     }
                     row.append(&dd);
+                    CameraControlWidget::Menu {
+                        dropdown: dd,
+                        choices,
+                    }
                 }
+            };
+
+            let reset_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
+            reset_btn.add_css_class("flat");
+            reset_btn.set_tooltip_text(Some(&format!(
+                "Reset {} to default",
+                camera_v4l2::control_label(&name)
+            )));
+            reset_btn.set_focus_on_click(false);
+            reset_btn.set_valign(gtk4::Align::Center);
+            row.append(&reset_btn);
+            controls_ui.borrow_mut().insert(
+                name.clone(),
+                CameraControlUi {
+                    control: control_def.clone(),
+                    widget,
+                    updating_ui,
+                    reset_btn: reset_btn.clone(),
+                },
+            );
+            {
+                let app_rc = app_rc.clone();
+                let source_id = source_id.to_string();
+                let device_path = device_path.to_string();
+                let name = name.clone();
+                let control = control_def.clone();
+                let defaults = defaults.clone();
+                let controls_ui = controls_ui.clone();
+                reset_btn.connect_clicked(move |_| {
+                    reset_camera_parameter(
+                        &app_rc,
+                        &source_id,
+                        &device_path,
+                        &name,
+                        &control,
+                        &defaults,
+                        &controls_ui,
+                    );
+                });
             }
             content.append(&row);
         }
     }
-    update_camera_control_sensitivity(app_rc, source_id, &defaults, &widgets);
+    update_camera_controls_state(app_rc, source_id, &defaults, &controls_ui);
     root.append(&scroller);
 
     let button_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);

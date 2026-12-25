@@ -163,23 +163,13 @@ impl CameraControl {
                 max: self.max as f64 / 100.0,
                 step: self.step.max(1) as f64 / 100.0,
             },
-            _ => {
-                let span = (self.max - self.min).max(1) as f64;
-                let step_pct = self.step.max(1) as f64 * 100.0 / span;
-                let mut digits = 0u32;
-                let mut resolution = 1.0f64;
-                while resolution > step_pct && digits < 3 {
-                    resolution /= 10.0;
-                    digits += 1;
-                }
-                ControlDisplay {
-                    unit: "%",
-                    digits,
-                    min: 0.0,
-                    max: 100.0,
-                    step: step_pct,
-                }
-            }
+            _ => ControlDisplay {
+                unit: "",
+                digits: 0,
+                min: self.min as f64,
+                max: self.max as f64,
+                step: self.step.max(1) as f64,
+            },
         }
     }
 
@@ -188,10 +178,7 @@ impl CameraControl {
             "white_balance_temperature" => raw as f64,
             "exposure_time_absolute" => raw as f64 / 10.0,
             "zoom_absolute" => raw as f64 / 100.0,
-            _ => {
-                let span = (self.max - self.min).max(1) as f64;
-                (raw - self.min) as f64 * 100.0 / span
-            }
+            _ => raw as f64,
         }
     }
 
@@ -200,10 +187,7 @@ impl CameraControl {
             "white_balance_temperature" => display,
             "exposure_time_absolute" => display * 10.0,
             "zoom_absolute" => display * 100.0,
-            _ => {
-                let span = (self.max - self.min).max(1) as f64;
-                self.min as f64 + display * span / 100.0
-            }
+            _ => display,
         };
         self.snap_raw(raw)
     }
@@ -416,17 +400,24 @@ mod tests {
     fn display_specs_match_device_units_and_steps() {
         let brightness = int_control("brightness", 0, 255, 1);
         let spec = brightness.display_spec();
-        assert_eq!(spec.unit, "%");
-        assert_eq!(spec.digits, 1);
-        assert!((spec.step - 100.0 / 255.0).abs() < 1e-9);
-        assert_eq!(brightness.display_to_raw(50.2), 128);
-        assert_eq!(brightness.display_to_raw(100.0), 255);
+        assert_eq!((spec.unit, spec.digits), ("", 0));
+        assert_eq!((spec.min, spec.max, spec.step), (0.0, 255.0, 1.0));
+        assert_eq!(brightness.raw_to_display(128), 128.0);
+        assert_eq!(brightness.display_to_raw(128.0), 128);
         assert_eq!(brightness.display_to_raw(999.0), 255);
         assert_eq!(brightness.display_to_raw(-10.0), 0);
 
+        let hp_brightness = int_control("brightness", -64, 64, 1);
+        let spec = hp_brightness.display_spec();
+        assert_eq!((spec.unit, spec.digits), ("", 0));
+        assert_eq!((spec.min, spec.max), (-64.0, 64.0));
+        assert_eq!(hp_brightness.raw_to_display(-12), -12.0);
+        assert_eq!(hp_brightness.display_to_raw(-12.0), -12);
+
         let focus = int_control("focus_absolute", 0, 1023, 1);
-        assert_eq!(focus.display_spec().digits, 2);
-        assert_eq!(focus.display_to_raw(50.05), 512);
+        let spec = focus.display_spec();
+        assert_eq!((spec.unit, spec.digits), ("", 0));
+        assert_eq!(focus.display_to_raw(512.0), 512);
 
         let contrast = int_control("contrast", 0, 100, 1);
         assert_eq!(contrast.display_spec().digits, 0);
