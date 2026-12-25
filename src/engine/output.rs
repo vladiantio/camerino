@@ -261,6 +261,7 @@ struct VideoChunk {
 struct SinkMetrics {
     queued: AtomicUsize,
     dropped: AtomicU64,
+    live: AtomicBool,
     blocked_since: Mutex<Option<Instant>>,
 }
 
@@ -269,6 +270,7 @@ impl SinkMetrics {
         Arc::new(Self {
             queued: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
+            live: AtomicBool::new(false),
             blocked_since: Mutex::new(None),
         })
     }
@@ -597,7 +599,6 @@ impl SinkProgress {
 pub struct StreamSinkHandle {
     sink_id: u64,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
-    started: Arc<AtomicBool>,
     progress: SinkProgress,
     metrics: Arc<SinkMetrics>,
     rtmp: RtmpMediaSink,
@@ -605,18 +606,23 @@ pub struct StreamSinkHandle {
 }
 
 impl StreamSinkHandle {
-    /// True once the sink has accepted its first video keyframe.
+    /// True once the sink has written its first video keyframe to the RTMP session.
     pub fn has_started(&self) -> bool {
-        self.started.load(Ordering::Relaxed)
+        self.metrics.live.load(Ordering::Acquire)
     }
 
-    /// True once at least one encoded chunk was dropped because the sink queue filled.
-    pub fn has_dropped_chunks(&self) -> bool {
-        self.metrics.dropped.load(Ordering::Relaxed) > 0
+    /// True once when at least one encoded chunk was dropped since the previous check.
+    pub fn take_dropped_chunks(&self) -> bool {
+        self.metrics.live.load(Ordering::Acquire)
+            && self.metrics.dropped.swap(0, Ordering::Relaxed) > 0
     }
 
-    /// Early upload congestion signal from the sink input queue or a blocked write.
+    /// Early upload congestion signal from the sink input queue or a blocked write,
+    /// measured only once the RTMP session is live.
     pub fn under_pressure(&self, now: Instant) -> bool {
+        if !self.metrics.live.load(Ordering::Acquire) {
+            return false;
+        }
         if self.metrics.queued.load(Ordering::Relaxed) >= ADAPTIVE_PRESSURE_QUEUE_DEPTH {
             return true;
         }
@@ -738,9 +744,19 @@ fn spawn_stream_sink_inner(
                         let base = *base_timestamp.get_or_insert(chunk.timestamp);
                         chunk.timestamp.saturating_sub(base)
                     };
-                    *video_metrics.blocked_since.lock().unwrap() = Some(Instant::now());
+                    let ready = video_sender.is_ready();
+                    if ready {
+                        *video_metrics.blocked_since.lock().unwrap() = Some(Instant::now());
+                    }
                     let result = video_sender.send_video(timestamp, &chunk.payload);
                     *video_metrics.blocked_since.lock().unwrap() = None;
+                    if result.is_ok()
+                        && chunk.keyframe
+                        && !video_metrics.live.load(Ordering::Acquire)
+                    {
+                        video_metrics.dropped.store(0, Ordering::Relaxed);
+                        video_metrics.live.store(true, Ordering::Release);
+                    }
                     if result.is_err() {
                         break;
                     }
@@ -811,7 +827,6 @@ fn spawn_stream_sink_inner(
     Ok(StreamSinkHandle {
         sink_id,
         audio_txs: vec![audio_tx],
-        started,
         progress,
         metrics,
         rtmp,

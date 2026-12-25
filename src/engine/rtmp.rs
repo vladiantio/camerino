@@ -180,6 +180,11 @@ impl RtmpShared {
         self.state.lock().unwrap().stopped
     }
 
+    fn is_ready(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.session.is_some() && !state.stopped
+    }
+
     fn set_fd(&self, fd: i32) {
         *self.fd.lock().unwrap() = Some(fd);
     }
@@ -300,6 +305,10 @@ impl RtmpSender {
 
     pub fn is_stopped(&self) -> bool {
         self.shared.is_stopped()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.shared.is_ready()
     }
 }
 

@@ -344,6 +344,10 @@ impl StreamHandle {
         let can_up = self.rung > 0;
         if dropped || pressure {
             self.stable_since = None;
+            if !started {
+                self.pressure_since = None;
+                return AdaptiveDecision::None;
+            }
             if !can_down {
                 self.pressure_since = None;
                 return AdaptiveDecision::None;
@@ -2606,7 +2610,7 @@ impl Engine {
                     Some(sink) => {
                         let timeout = handle.stall_timeout;
                         let health = sink.check_health(now, timeout);
-                        let dropped = sink.has_dropped_chunks();
+                        let dropped = sink.take_dropped_chunks();
                         let pressure = sink.under_pressure(now);
                         let started = sink.has_started();
                         match health {
@@ -4011,6 +4015,34 @@ mod tests {
         );
         handle.rung = 2;
         assert_eq!(handle.bitrate_kbps(), 3000);
+    }
+
+    #[test]
+    fn adaptive_controller_ignores_congestion_before_sink_starts() {
+        let t0 = Instant::now();
+        let mut handle = adaptive_test_handle(t0);
+        // Connection setup backlog and blocked waits before the first keyframe
+        // reaches the server must not count as upload congestion.
+        assert_eq!(
+            handle.update_adaptive(t0, true, false, false, true, true),
+            AdaptiveDecision::None
+        );
+        assert_eq!(
+            handle.update_adaptive(t0 + Duration::from_secs(3), true, false, false, true, true),
+            AdaptiveDecision::None
+        );
+        assert!(handle.pressure_since.is_none());
+        assert!(handle.stable_since.is_none());
+        assert_eq!(handle.rung, 0);
+        // Once the sink is live, sustained pressure still lowers the bitrate.
+        assert_eq!(
+            handle.update_adaptive(t0 + Duration::from_secs(4), true, false, true, false, true),
+            AdaptiveDecision::None
+        );
+        assert_eq!(
+            handle.update_adaptive(t0 + Duration::from_secs(6), true, false, true, false, true),
+            AdaptiveDecision::Down { immediate: false }
+        );
     }
 
     #[test]
