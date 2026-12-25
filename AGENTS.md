@@ -14,7 +14,7 @@ Camerino is a lightweight, OBS-like capture, composition, recording and streamin
 - Format: `cargo fmt --check`
 - Lint: `cargo clippy --all-targets -- -D warnings`
 
-System dependencies: Rust/Cargo, GTK4 + libadwaita, PipeWire, EGL/OpenGL ES, WPE WebKit 2.54 (`wpe-webkit-2.0` pkg-config), librnnoise, xkbcommon and the system `ffmpeg` binary (encoding, muxing, media and stinger decoding) plus GIO TLS for RTMPS. Spawn `ffmpeg` at runtime; never link libav or depend on OBS code.
+System dependencies: Rust/Cargo, GTK4 + libadwaita, PipeWire, EGL/OpenGL ES, WPE WebKit 2.54 (`wpe-webkit-2.0` pkg-config), librnnoise, xkbcommon, `libfdk-aac` (`fdk-aac` pkg-config), the system `ffmpeg` binary (encoding, muxing, media and stinger decoding) and GIO TLS for RTMPS. Spawn `ffmpeg` at runtime; never link libav or depend on OBS code.
 
 ## Invariants
 

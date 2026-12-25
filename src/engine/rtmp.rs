@@ -1,10 +1,9 @@
+use crate::engine::aac::SAMPLE_RATE;
 use gio::prelude::*;
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::AsRawFd;
-use std::process::ChildStdout;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 struct SendWrap<T>(T);
@@ -13,9 +12,6 @@ unsafe impl<T> Send for SendWrap<T> {}
 const CONNECT_TIMEOUT_SECS: u32 = 10;
 const OUT_CHUNK_SIZE: usize = 4096;
 const MAX_RTMP_MESSAGE: usize = 16 * 1024 * 1024;
-const FLV_TAG_AUDIO: u8 = 8;
-const FLV_TAG_VIDEO: u8 = 9;
-const FLV_TAG_SCRIPT: u8 = 18;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtmpTarget {
@@ -142,9 +138,20 @@ pub fn parse_target(url: &str, stream_key: &str) -> Result<RtmpTarget, String> {
     })
 }
 
+struct ReadySession {
+    writer: Arc<Mutex<RtmpWriter>>,
+    stream_id: u32,
+}
+
+struct RtmpState {
+    session: Option<ReadySession>,
+    error: Option<String>,
+    stopped: bool,
+}
+
 pub struct RtmpShared {
-    stop: AtomicBool,
-    error: Mutex<Option<String>>,
+    state: Mutex<RtmpState>,
+    cv: Condvar,
     secret: Mutex<String>,
     cancellable: gio::Cancellable,
     fd: Mutex<Option<i32>>,
@@ -153,8 +160,12 @@ pub struct RtmpShared {
 impl RtmpShared {
     pub fn new(secret: String) -> Self {
         Self {
-            stop: AtomicBool::new(false),
-            error: Mutex::new(None),
+            state: Mutex::new(RtmpState {
+                session: None,
+                error: None,
+                stopped: false,
+            }),
+            cv: Condvar::new(),
             secret: Mutex::new(secret),
             cancellable: gio::Cancellable::new(),
             fd: Mutex::new(None),
@@ -162,11 +173,11 @@ impl RtmpShared {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.error.lock().unwrap().clone()
+        self.state.lock().unwrap().error.clone()
     }
 
     fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+        self.state.lock().unwrap().stopped
     }
 
     fn set_fd(&self, fd: i32) {
@@ -187,20 +198,31 @@ impl RtmpShared {
     }
 
     fn fail(&self, reason: &str) {
-        if self.is_stopped() {
-            return;
-        }
         let reason = self.sanitize(reason);
-        let mut error = self.error.lock().unwrap();
-        if error.is_none() {
-            *error = Some(reason);
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.stopped {
+                return;
+            }
+            if state.error.is_none() {
+                state.error = Some(reason);
+            }
+            state.stopped = true;
+            self.cv.notify_all();
         }
-        drop(error);
-        self.shutdown();
+        self.cancel_and_shutdown_socket();
     }
 
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.stopped = true;
+            self.cv.notify_all();
+        }
+        self.cancel_and_shutdown_socket();
+    }
+
+    fn cancel_and_shutdown_socket(&self) {
         self.cancellable.cancel();
         let fd = *self.fd.lock().unwrap();
         if let Some(fd) = fd {
@@ -209,16 +231,92 @@ impl RtmpShared {
             }
         }
     }
+
+    fn set_session(&self, writer: Arc<Mutex<RtmpWriter>>, stream_id: u32) {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return;
+        }
+        state.session = Some(ReadySession { writer, stream_id });
+        self.cv.notify_all();
+    }
+
+    fn wait_ready(&self) -> Result<(Arc<Mutex<RtmpWriter>>, u32), String> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(error) = state.error.as_ref() {
+                return Err(error.clone());
+            }
+            if state.stopped {
+                return Err("RTMP session stopped".to_string());
+            }
+            if let Some(session) = state.session.as_ref() {
+                return Ok((session.writer.clone(), session.stream_id));
+            }
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    fn wait_stopped(&self) {
+        let mut state = self.state.lock().unwrap();
+        while !state.stopped {
+            state = self.cv.wait(state).unwrap();
+        }
+    }
 }
 
-pub struct RtmpPump {
+#[derive(Clone)]
+pub struct RtmpSender {
+    shared: Arc<RtmpShared>,
+}
+
+impl RtmpSender {
+    fn send(&self, csid: u8, type_id: u8, timestamp: u32, payload: &[u8]) -> Result<(), String> {
+        let (writer, stream_id) = self.shared.wait_ready()?;
+        let result = {
+            let mut writer = writer.lock().unwrap();
+            writer.send_message(csid, timestamp, type_id, stream_id, payload)
+        };
+        if let Err(reason) = result {
+            if !self.shared.is_stopped() {
+                self.shared.fail(&reason);
+            }
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    pub fn send_video(&self, timestamp: u32, payload: &[u8]) -> Result<(), String> {
+        self.send(5, 9, timestamp, payload)
+    }
+
+    pub fn send_audio(&self, timestamp: u32, payload: &[u8]) -> Result<(), String> {
+        self.send(4, 8, timestamp, payload)
+    }
+
+    pub fn fail(&self, reason: &str) {
+        self.shared.fail(reason);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.shared.is_stopped()
+    }
+}
+
+pub struct RtmpMediaSink {
     shared: Arc<RtmpShared>,
     handle: Option<JoinHandle<()>>,
 }
 
-impl RtmpPump {
+impl RtmpMediaSink {
     pub fn error(&self) -> Option<String> {
         self.shared.error()
+    }
+
+    pub fn sender(&self) -> RtmpSender {
+        RtmpSender {
+            shared: self.shared.clone(),
+        }
     }
 
     pub fn shutdown(&self) {
@@ -232,7 +330,7 @@ impl RtmpPump {
     }
 }
 
-impl Drop for RtmpPump {
+impl Drop for RtmpMediaSink {
     fn drop(&mut self) {
         self.shared.shutdown();
         if let Some(handle) = self.handle.take() {
@@ -241,20 +339,61 @@ impl Drop for RtmpPump {
     }
 }
 
-pub fn spawn_flv_rtmp_pump(
+pub struct StreamMetadata {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+    pub is_hevc: bool,
+}
+
+pub fn metadata_payload(metadata: &StreamMetadata) -> Result<Vec<u8>, String> {
+    let props = vec![
+        ("width".to_string(), Amf0::Number(metadata.width as f64)),
+        ("height".to_string(), Amf0::Number(metadata.height as f64)),
+        (
+            "videodatarate".to_string(),
+            Amf0::Number(metadata.video_bitrate_kbps as f64),
+        ),
+        ("framerate".to_string(), Amf0::Number(metadata.fps as f64)),
+        (
+            "videocodecid".to_string(),
+            Amf0::Number(if metadata.is_hevc {
+                f64::from(0x6876_6331u32) // "hvc1" (enhanced RTMP)
+            } else {
+                7.0
+            }),
+        ),
+        (
+            "audiodatarate".to_string(),
+            Amf0::Number(metadata.audio_bitrate_kbps as f64),
+        ),
+        (
+            "audiosamplerate".to_string(),
+            Amf0::Number(SAMPLE_RATE as f64),
+        ),
+        ("audiosamplesize".to_string(), Amf0::Number(16.0)),
+        ("stereo".to_string(), Amf0::Boolean(true)),
+        ("audiocodecid".to_string(), Amf0::Number(10.0)),
+    ];
+    encode_amf0(&[Amf0::String("onMetaData".into()), Amf0::EcmaArray(props)])
+}
+
+pub fn spawn_media_sink(
     target: RtmpTarget,
-    flv: ChildStdout,
+    metadata: Vec<u8>,
     shared: Arc<RtmpShared>,
     tls_database: Option<gio::TlsDatabase>,
-) -> io::Result<RtmpPump> {
+) -> io::Result<RtmpMediaSink> {
     let thread_shared = shared.clone();
     let tls_database = tls_database.map(SendWrap);
     let handle = thread::Builder::new()
         .name("camerino-rtmp".into())
         .spawn(move || {
-            if let Err(reason) = run_rtmp_pump(
+            if let Err(reason) = session_main(
                 target,
-                flv,
+                metadata,
                 &thread_shared,
                 tls_database.as_ref().map(|database| &database.0),
             ) {
@@ -264,7 +403,7 @@ pub fn spawn_flv_rtmp_pump(
                 thread_shared.shutdown();
             }
         })?;
-    Ok(RtmpPump {
+    Ok(RtmpMediaSink {
         shared,
         handle: Some(handle),
     })
@@ -1193,131 +1332,6 @@ fn spawn_reader_loop(
         })
 }
 
-struct FlvTag {
-    tag_type: u8,
-    timestamp: u32,
-    data: Vec<u8>,
-}
-
-struct FlvReader<R: Read> {
-    inner: R,
-}
-
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, String> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        match reader.read(&mut buf[offset..]) {
-            Ok(0) => {
-                if offset == 0 {
-                    return Ok(false);
-                }
-                return Err("unexpected end of FLV stream".to_string());
-            }
-            Ok(n) => offset += n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(format!("FLV read failed: {error}")),
-        }
-    }
-    Ok(true)
-}
-
-impl<R: Read> FlvReader<R> {
-    fn new(inner: R) -> Self {
-        Self { inner }
-    }
-
-    fn read_header(&mut self) -> Result<(), String> {
-        let mut header = [0u8; 9];
-        if !read_exact_or_eof(&mut self.inner, &mut header)? {
-            return Err("empty FLV stream".to_string());
-        }
-        if &header[0..3] != b"FLV" {
-            return Err("invalid FLV header".to_string());
-        }
-        let data_offset = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
-        if data_offset < 9 {
-            return Err("invalid FLV header offset".to_string());
-        }
-        if data_offset > 9 {
-            let mut skip = vec![0u8; data_offset - 9];
-            if !read_exact_or_eof(&mut self.inner, &mut skip)? {
-                return Err("truncated FLV header".to_string());
-            }
-        }
-        let mut prev_size = [0u8; 4];
-        if !read_exact_or_eof(&mut self.inner, &mut prev_size)? {
-            return Err("truncated FLV stream".to_string());
-        }
-        Ok(())
-    }
-
-    fn read_tag(&mut self) -> Result<Option<FlvTag>, String> {
-        let mut header = [0u8; 11];
-        if !read_exact_or_eof(&mut self.inner, &mut header)? {
-            return Ok(None);
-        }
-        let tag_type = header[0];
-        let data_size =
-            ((header[1] as usize) << 16) | ((header[2] as usize) << 8) | header[3] as usize;
-        let timestamp = ((header[7] as u32) << 24)
-            | ((header[4] as u32) << 16)
-            | ((header[5] as u32) << 8)
-            | header[6] as u32;
-        let mut data = vec![0u8; data_size];
-        if !read_exact_or_eof(&mut self.inner, &mut data)? {
-            return Err("truncated FLV tag".to_string());
-        }
-        let mut prev_size = [0u8; 4];
-        if !read_exact_or_eof(&mut self.inner, &mut prev_size)? {
-            return Err("truncated FLV tag".to_string());
-        }
-        Ok(Some(FlvTag {
-            tag_type,
-            timestamp,
-            data,
-        }))
-    }
-}
-
-fn pump_flv(
-    flv: ChildStdout,
-    writer: Arc<Mutex<RtmpWriter>>,
-    shared: &Arc<RtmpShared>,
-    stream_id: u32,
-) -> Result<(), String> {
-    let mut reader = FlvReader::new(flv);
-    reader.read_header()?;
-    let set_data_frame = Amf0::String("@setDataFrame".into());
-    let set_data_frame_prefix = encode_amf0(&[set_data_frame])?;
-    while let Some(tag) = reader.read_tag()? {
-        if shared.is_stopped() {
-            continue;
-        }
-        let (csid, type_id, payload): (u8, u8, Vec<u8>) = match tag.tag_type {
-            FLV_TAG_AUDIO => (4, 8, tag.data),
-            FLV_TAG_VIDEO => (5, 9, tag.data),
-            FLV_TAG_SCRIPT => {
-                let mut payload = Vec::with_capacity(set_data_frame_prefix.len() + tag.data.len());
-                payload.extend_from_slice(&set_data_frame_prefix);
-                payload.extend_from_slice(&tag.data);
-                (6, 18, payload)
-            }
-            _ => continue,
-        };
-        let result = {
-            let mut writer = writer.lock().unwrap();
-            writer.send_message(csid, tag.timestamp, type_id, stream_id, &payload)
-        };
-        if let Err(reason) = result {
-            if shared.is_stopped() {
-                continue;
-            }
-            return Err(reason);
-        }
-    }
-    Ok(())
-}
-
 fn build_c1() -> [u8; 1536] {
     let mut c1 = [0u8; 1536];
     let mut state: u32 = 0x9e37_79b9 ^ std::process::id();
@@ -1350,9 +1364,9 @@ fn rtmp_handshake(
     Ok(())
 }
 
-fn run_rtmp_pump(
+fn session_main(
     target: RtmpTarget,
-    flv: ChildStdout,
+    metadata: Vec<u8>,
     shared: &Arc<RtmpShared>,
     tls_database: Option<&gio::TlsDatabase>,
 ) -> Result<(), String> {
@@ -1368,14 +1382,16 @@ fn run_rtmp_pump(
     let stream_id = setup_session(&mut reader, &mut writer, &target)?;
     socket.set_timeout(0);
 
+    let mut script = encode_amf0(&[Amf0::String("@setDataFrame".into())])?;
+    script.extend_from_slice(&metadata);
+    writer.send_message(6, 0, 18, stream_id, &script)?;
+
     let writer = Arc::new(Mutex::new(writer));
     let reader_handle = spawn_reader_loop(reader, writer.clone(), shared.clone())
         .map_err(|e| format!("thread spawn failed: {e}"))?;
-    let pump_result = pump_flv(flv, writer.clone(), shared, stream_id);
-    match pump_result {
-        Ok(()) => shared.shutdown(),
-        Err(reason) => shared.fail(&reason),
-    }
+    shared.set_session(writer.clone(), stream_id);
+    shared.wait_stopped();
+    shared.shutdown();
     let _ = reader_handle.join();
     drop(writer);
     drop(guard);
@@ -1388,6 +1404,7 @@ pub(crate) mod test_server {
     use std::net::{TcpListener, TcpStream};
     use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     const CA_PEM: &str = include_str!("testdata/rtmp_ca.pem");

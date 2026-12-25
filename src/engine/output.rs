@@ -2,9 +2,10 @@ use crate::config::{
     recording_directory, ColorRange, ColorSpace, EncoderCodec, EncoderConfig, EncoderOutput,
     Profile, RecordingConfig,
 };
+use crate::engine::aac::AacEncoder;
 use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{YuvConversionSpec, YuvFormat};
-use crate::engine::rtmp::{self, RtmpPump, RtmpShared, RtmpTarget};
+use crate::engine::rtmp::{self, RtmpMediaSink, RtmpShared, RtmpTarget, StreamMetadata};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-type SpawnOutput = (Child, Option<ChildStdin>, Option<ChildStdout>, Vec<File>);
+type SpawnOutput = (Child, Option<ChildStdin>, Vec<File>);
 type VideoChannel = (SyncSender<Arc<VideoFrame>>, Receiver<Arc<VideoFrame>>);
 
 #[derive(Clone, Debug)]
@@ -139,11 +140,7 @@ fn write_f32_block(file: &mut File, block: &[f32]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
-fn spawn_ffmpeg(
-    args: &[String],
-    pipe_count: usize,
-    capture_stdout: bool,
-) -> Result<SpawnOutput, String> {
+fn spawn_ffmpeg(args: &[String], pipe_count: usize) -> Result<SpawnOutput, String> {
     let mut read_ends: Vec<OwnedFd> = Vec::new();
     let mut write_ends: Vec<File> = Vec::new();
     for _ in 0..pipe_count {
@@ -154,13 +151,9 @@ fn spawn_ffmpeg(
     let raw_fds: Vec<RawFd> = read_ends.iter().map(|fd| fd.as_raw_fd()).collect();
     let mut cmd = Command::new("ffmpeg");
     cmd.args(args);
-    cmd.stdin(Stdio::piped());
-    if capture_stdout {
-        cmd.stdout(Stdio::piped());
-    } else {
-        cmd.stdout(Stdio::null());
-    }
-    cmd.stderr(Stdio::inherit());
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
     unsafe {
         cmd.pre_exec(move || {
             let mut saved: Vec<RawFd> = Vec::with_capacity(raw_fds.len());
@@ -189,12 +182,7 @@ fn spawn_ffmpeg(
         .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
     drop(read_ends);
     let stdin = child.stdin.take();
-    let stdout = if capture_stdout {
-        child.stdout.take()
-    } else {
-        None
-    };
-    Ok((child, stdin, stdout, write_ends))
+    Ok((child, stdin, write_ends))
 }
 
 fn normalize_codec(codec: &str) -> &'static str {
@@ -460,7 +448,6 @@ pub fn validate_stream_url(profile: &Profile) -> Result<(), String> {
 }
 
 const TS_CHUNK_QUEUE: usize = 64;
-const TS_SCAN_BYTES: usize = 16384;
 /// Lowest video bitrate the adaptive controller will use.
 pub const ADAPTIVE_MIN_BITRATE_KBPS: u32 = 300;
 /// Queue occupancy (half of the sink queue) that counts as upload pressure.
@@ -485,9 +472,11 @@ pub fn bitrate_ladder_kbps(configured: u32) -> Vec<u32> {
     ladder
 }
 
-struct TsChunk {
-    data: Vec<u8>,
-    keyframe_start: bool,
+struct VideoChunk {
+    payload: Arc<Vec<u8>>,
+    timestamp: u32,
+    keyframe: bool,
+    sequence_header: bool,
 }
 
 struct SinkMetrics {
@@ -507,7 +496,7 @@ impl SinkMetrics {
 }
 
 struct SinkEntry {
-    tx: SyncSender<Arc<TsChunk>>,
+    tx: SyncSender<Arc<VideoChunk>>,
     resync: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
@@ -515,47 +504,96 @@ struct SinkEntry {
     awaiting_keyframe: bool,
 }
 
-struct TsSinkClient {
-    tx: SyncSender<Arc<TsChunk>>,
+struct VideoSinkClient {
+    tx: SyncSender<Arc<VideoChunk>>,
     resync: Arc<AtomicBool>,
     started: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
     metrics: Arc<SinkMetrics>,
 }
 
-struct TsSinkWriter {
+struct VideoSinkReceiver {
+    rx: Receiver<Arc<VideoChunk>>,
+    resync: Arc<AtomicBool>,
+    metrics: Arc<SinkMetrics>,
+}
+
+fn spawn_video_channel() -> (VideoSinkClient, VideoSinkReceiver) {
+    let (tx, rx) = sync_channel::<Arc<VideoChunk>>(TS_CHUNK_QUEUE);
+    let resync = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let progress = Arc::new(AtomicU64::new(0));
+    let metrics = SinkMetrics::new();
+    (
+        VideoSinkClient {
+            tx,
+            resync: resync.clone(),
+            started,
+            progress,
+            metrics: metrics.clone(),
+        },
+        VideoSinkReceiver {
+            rx,
+            resync,
+            metrics,
+        },
+    )
+}
+
+struct SinkWriter {
     handle: JoinHandle<()>,
 }
 
-impl TsSinkWriter {
+impl SinkWriter {
     fn join(self) {
         let _ = self.handle.join();
     }
 }
 
-fn spawn_ts_sink(stdin: ChildStdin) -> Result<(TsSinkClient, TsSinkWriter), String> {
-    let (tx, rx) = sync_channel::<Arc<TsChunk>>(TS_CHUNK_QUEUE);
-    let resync = Arc::new(AtomicBool::new(false));
-    let started = Arc::new(AtomicBool::new(false));
-    let progress = Arc::new(AtomicU64::new(0));
-    let metrics = SinkMetrics::new();
-    let writer_resync = resync.clone();
-    let writer_metrics = metrics.clone();
+fn write_flv_video_tag(stdin: &mut ChildStdin, timestamp: u32, payload: &[u8]) -> io::Result<()> {
+    let size = payload.len() as u32;
+    let header = [
+        9u8,
+        ((size >> 16) & 0xff) as u8,
+        ((size >> 8) & 0xff) as u8,
+        (size & 0xff) as u8,
+        ((timestamp >> 16) & 0xff) as u8,
+        ((timestamp >> 8) & 0xff) as u8,
+        (timestamp & 0xff) as u8,
+        ((timestamp >> 24) & 0xff) as u8,
+        0,
+        0,
+        0,
+    ];
+    stdin.write_all(&header)?;
+    stdin.write_all(payload)?;
+    stdin.write_all(&(11 + size).to_be_bytes())
+}
+
+fn spawn_recording_flv_writer(stdin: ChildStdin) -> Result<(VideoSinkClient, SinkWriter), String> {
+    let (client, receiver) = spawn_video_channel();
+    let resync = receiver.resync.clone();
+    let metrics = receiver.metrics.clone();
     let handle = thread::Builder::new()
-        .name("camerino-ts-writer".into())
+        .name("camerino-rec-flv-writer".into())
         .spawn(move || {
+            let rx = receiver.rx;
             let mut stdin = stdin;
+            let flv_header = [b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
+            if stdin.write_all(&flv_header).is_err() {
+                return;
+            }
             while let Ok(chunk) = rx.recv() {
-                writer_metrics.queued.fetch_sub(1, Ordering::Relaxed);
-                if writer_resync.load(Ordering::SeqCst) {
-                    if !chunk.keyframe_start {
+                metrics.queued.fetch_sub(1, Ordering::Relaxed);
+                if resync.load(Ordering::SeqCst) {
+                    if !chunk.keyframe {
                         continue;
                     }
-                    writer_resync.store(false, Ordering::SeqCst);
+                    resync.store(false, Ordering::SeqCst);
                 }
-                *writer_metrics.blocked_since.lock().unwrap() = Some(Instant::now());
-                let result = stdin.write_all(&chunk.data);
-                *writer_metrics.blocked_since.lock().unwrap() = None;
+                *metrics.blocked_since.lock().unwrap() = Some(Instant::now());
+                let result = write_flv_video_tag(&mut stdin, chunk.timestamp, &chunk.payload);
+                *metrics.blocked_since.lock().unwrap() = None;
                 if result.is_err() {
                     break;
                 }
@@ -563,283 +601,166 @@ fn spawn_ts_sink(stdin: ChildStdin) -> Result<(TsSinkClient, TsSinkWriter), Stri
             let _ = stdin.flush();
         })
         .map_err(|e| format!("thread spawn failed: {e}"))?;
-    Ok((
-        TsSinkClient {
-            tx,
-            resync,
-            started,
-            progress,
-            metrics,
-        },
-        TsSinkWriter { handle },
-    ))
+    Ok((client, SinkWriter { handle }))
 }
 
-fn parse_pat_program_map_pid(payload: &[u8]) -> Option<u16> {
-    let ptr = *payload.first()? as usize;
-    let sec = payload.get(1 + ptr..)?;
-    if sec.len() < 12 || sec[0] != 0x00 {
-        return None;
-    }
-    let section_len = (((sec[1] & 0x0f) as usize) << 8) | sec[2] as usize;
-    let total = 3 + section_len;
-    if total > sec.len() || total < 12 {
-        return None;
-    }
-    let end = total - 4;
-    let mut i = 8;
-    while i + 4 <= end {
-        let program = ((sec[i] as u16) << 8) | sec[i + 1] as u16;
-        let pid = (((sec[i + 2] & 0x1f) as u16) << 8) | sec[i + 3] as u16;
-        if program != 0 {
-            return Some(pid);
-        }
-        i += 4;
-    }
-    None
+struct Fanout {
+    sinks: HashMap<u64, SinkEntry>,
+    sequence_header: Option<Arc<VideoChunk>>,
 }
 
-fn parse_pmt_video_pid(payload: &[u8]) -> Option<u16> {
-    let ptr = *payload.first()? as usize;
-    let sec = payload.get(1 + ptr..)?;
-    if sec.len() < 16 || sec[0] != 0x02 {
-        return None;
+fn send_chunk(fanout: &Arc<Mutex<Fanout>>, chunk: &Arc<VideoChunk>) {
+    let mut fanout = fanout.lock().unwrap();
+    if chunk.sequence_header {
+        fanout.sequence_header = Some(chunk.clone());
     }
-    let section_len = (((sec[1] & 0x0f) as usize) << 8) | sec[2] as usize;
-    let total = 3 + section_len;
-    if total > sec.len() || total < 16 {
-        return None;
-    }
-    let end = total - 4;
-    let program_info_len = (((sec[10] & 0x0f) as usize) << 8) | sec[11] as usize;
-    let mut i = 12 + program_info_len;
-    while i + 5 <= end {
-        let stream_type = sec[i];
-        let pid = (((sec[i + 1] & 0x1f) as u16) << 8) | sec[i + 2] as u16;
-        let es_info_len = (((sec[i + 3] & 0x0f) as usize) << 8) | sec[i + 4] as usize;
-        if matches!(stream_type, 0x1b | 0x24) {
-            return Some(pid);
-        }
-        i += 5 + es_info_len;
-    }
-    None
-}
-
-fn detect_h264_keyframe(data: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 4 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            let nal_type = data[i + 3] & 0x1f;
-            if nal_type == 5 {
-                return true;
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-fn detect_hevc_keyframe(data: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 5 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            let nal_type = (data[i + 3] >> 1) & 0x3f;
-            if (16..=21).contains(&nal_type) {
-                return true;
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-struct TsParser {
-    is_hevc: bool,
-    pmt_pid: Option<u16>,
-    video_pid: Option<u16>,
-    pat_packet: Option<Vec<u8>>,
-    pmt_packet: Option<Vec<u8>>,
-    current_packets: Vec<u8>,
-    current_scan: Vec<u8>,
-    au_started: bool,
-}
-
-impl TsParser {
-    fn new(is_hevc: bool) -> Self {
-        Self {
-            is_hevc,
-            pmt_pid: None,
-            video_pid: None,
-            pat_packet: None,
-            pmt_packet: None,
-            current_packets: Vec::new(),
-            current_scan: Vec::new(),
-            au_started: false,
-        }
-    }
-
-    fn push_packet(&mut self, packet: &[u8; 188], sinks: &Arc<Mutex<HashMap<u64, SinkEntry>>>) {
-        let pid = (((packet[1] & 0x1f) as u16) << 8) | packet[2] as u16;
-        let pusi = (packet[1] & 0x40) != 0;
-        let afc = (packet[3] >> 4) & 0x03;
-        let has_payload = afc == 1 || afc == 3;
-        if !has_payload {
-            return;
-        }
-        let payload_start = if afc == 3 { 5 + packet[4] as usize } else { 4 };
-        if payload_start >= 188 {
-            return;
-        }
-        let payload = &packet[payload_start..];
-        if pid == 0 {
-            if let Some(pmt_pid) = parse_pat_program_map_pid(payload) {
-                self.pmt_pid = Some(pmt_pid);
-            }
-            self.pat_packet = Some(packet.to_vec());
-            return;
-        }
-        if self.pmt_pid == Some(pid) {
-            if let Some(video_pid) = parse_pmt_video_pid(payload) {
-                self.video_pid = Some(video_pid);
-            }
-            self.pmt_packet = Some(packet.to_vec());
-            return;
-        }
-        if self.video_pid != Some(pid) {
-            return;
-        }
-        if pusi {
-            self.flush_au(sinks);
-            self.au_started = true;
-            self.current_packets.clear();
-            self.current_scan.clear();
-            self.current_packets.extend_from_slice(packet);
-            if payload.len() >= 9 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 {
-                let header_len = payload[8] as usize;
-                let data_start = 9 + header_len;
-                if data_start <= payload.len() {
-                    self.append_scan(&payload[data_start..]);
-                }
-            } else {
-                self.append_scan(payload);
-            }
-        } else if self.au_started {
-            self.current_packets.extend_from_slice(packet);
-            self.append_scan(payload);
-        }
-    }
-
-    fn append_scan(&mut self, data: &[u8]) {
-        let remaining = TS_SCAN_BYTES.saturating_sub(self.current_scan.len());
-        if remaining > 0 {
-            let take = remaining.min(data.len());
-            self.current_scan.extend_from_slice(&data[..take]);
-        }
-    }
-
-    fn flush_au(&mut self, sinks: &Arc<Mutex<HashMap<u64, SinkEntry>>>) {
-        if !self.au_started || self.current_packets.is_empty() {
-            self.au_started = false;
-            return;
-        }
-        let is_key = if self.is_hevc {
-            detect_hevc_keyframe(&self.current_scan)
-        } else {
-            detect_h264_keyframe(&self.current_scan)
-        };
-        let mut data = Vec::new();
-        if is_key {
-            if let Some(pat) = &self.pat_packet {
-                data.extend_from_slice(pat);
-            }
-            if let Some(pmt) = &self.pmt_packet {
-                data.extend_from_slice(pmt);
-            }
-        }
-        data.extend_from_slice(&self.current_packets);
-        let chunk = Arc::new(TsChunk {
-            data,
-            keyframe_start: is_key,
-        });
-        send_chunk(sinks, &chunk);
-        self.au_started = false;
-        self.current_packets.clear();
-        self.current_scan.clear();
-    }
-}
-
-fn send_chunk(sinks: &Arc<Mutex<HashMap<u64, SinkEntry>>>, chunk: &Arc<TsChunk>) {
-    let mut map = sinks.lock().unwrap();
-    map.retain(|_, sink| {
-        if sink.awaiting_keyframe && !chunk.keyframe_start {
-            return true;
+    let mut removed = Vec::new();
+    for (id, sink) in fanout.sinks.iter_mut() {
+        if sink.awaiting_keyframe && !chunk.keyframe && !chunk.sequence_header {
+            continue;
         }
         sink.metrics.queued.fetch_add(1, Ordering::Relaxed);
         match sink.tx.try_send(chunk.clone()) {
             Ok(()) => {
                 sink.progress.fetch_add(1, Ordering::Relaxed);
-                if chunk.keyframe_start {
+                if chunk.keyframe {
                     sink.awaiting_keyframe = false;
                     sink.started.store(true, Ordering::Relaxed);
                 }
-                true
             }
             Err(TrySendError::Full(_)) => {
                 sink.metrics.queued.fetch_sub(1, Ordering::Relaxed);
                 sink.metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 sink.awaiting_keyframe = true;
                 sink.resync.store(true, Ordering::SeqCst);
-                true
             }
             Err(TrySendError::Disconnected(_)) => {
                 sink.metrics.queued.fetch_sub(1, Ordering::Relaxed);
-                false
+                removed.push(*id);
             }
-        }
-    });
-}
-
-fn encoder_reader_loop(
-    mut stdout: ChildStdout,
-    sinks: Arc<Mutex<HashMap<u64, SinkEntry>>>,
-    is_hevc: bool,
-) {
-    let mut parser = TsParser::new(is_hevc);
-    let mut pending: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 32768];
-    loop {
-        let n = match stdout.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        pending.extend_from_slice(&buf[..n]);
-        let mut offset = 0;
-        while pending.len() - offset >= 188 {
-            if pending[offset] != 0x47 {
-                if let Some(pos) = pending[offset..].iter().position(|&b| b == 0x47) {
-                    offset += pos;
-                    if pending.len() - offset < 188 {
-                        break;
-                    }
-                } else {
-                    offset = pending.len();
-                    break;
-                }
-            }
-            let packet: [u8; 188] = pending[offset..offset + 188].try_into().unwrap();
-            parser.push_packet(&packet, &sinks);
-            offset += 188;
-        }
-        if offset > 0 {
-            pending.drain(..offset);
         }
     }
-    parser.flush_au(&sinks);
-    sinks.lock().unwrap().clear();
+    for id in removed {
+        fanout.sinks.remove(&id);
+    }
+}
+
+struct FlvTag {
+    tag_type: u8,
+    timestamp: u32,
+    data: Vec<u8>,
+}
+
+struct FlvReader<R: Read> {
+    inner: R,
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, String> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        match reader.read(&mut buf[offset..]) {
+            Ok(0) => {
+                if offset == 0 {
+                    return Ok(false);
+                }
+                return Err("unexpected end of FLV stream".to_string());
+            }
+            Ok(n) => offset += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("FLV read failed: {error}")),
+        }
+    }
+    Ok(true)
+}
+
+impl<R: Read> FlvReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner }
+    }
+
+    fn read_header(&mut self) -> Result<(), String> {
+        let mut header = [0u8; 9];
+        if !read_exact_or_eof(&mut self.inner, &mut header)? {
+            return Err("empty FLV stream".to_string());
+        }
+        if &header[0..3] != b"FLV" {
+            return Err("invalid FLV header".to_string());
+        }
+        let data_offset = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+        if data_offset < 9 {
+            return Err("invalid FLV header offset".to_string());
+        }
+        if data_offset > 9 {
+            let mut skip = vec![0u8; data_offset - 9];
+            if !read_exact_or_eof(&mut self.inner, &mut skip)? {
+                return Err("truncated FLV header".to_string());
+            }
+        }
+        let mut prev_size = [0u8; 4];
+        if !read_exact_or_eof(&mut self.inner, &mut prev_size)? {
+            return Err("truncated FLV stream".to_string());
+        }
+        Ok(())
+    }
+
+    fn read_tag(&mut self) -> Result<Option<FlvTag>, String> {
+        let mut header = [0u8; 11];
+        if !read_exact_or_eof(&mut self.inner, &mut header)? {
+            return Ok(None);
+        }
+        let tag_type = header[0];
+        let data_size =
+            ((header[1] as usize) << 16) | ((header[2] as usize) << 8) | header[3] as usize;
+        let timestamp = ((header[7] as u32) << 24)
+            | ((header[4] as u32) << 16)
+            | ((header[5] as u32) << 8)
+            | header[6] as u32;
+        let mut data = vec![0u8; data_size];
+        if !read_exact_or_eof(&mut self.inner, &mut data)? {
+            return Err("truncated FLV tag".to_string());
+        }
+        let mut prev_size = [0u8; 4];
+        if !read_exact_or_eof(&mut self.inner, &mut prev_size)? {
+            return Err("truncated FLV tag".to_string());
+        }
+        Ok(Some(FlvTag {
+            tag_type,
+            timestamp,
+            data,
+        }))
+    }
+}
+
+fn parse_video_chunk(tag: FlvTag) -> Option<VideoChunk> {
+    if tag.tag_type != 9 || tag.data.is_empty() {
+        return None;
+    }
+    let first = tag.data[0];
+    let (frame_type, packet_type) = if first & 0x80 != 0 {
+        ((first >> 4) & 0x07, first & 0x0f)
+    } else {
+        let packet_type = if tag.data.len() >= 2 { tag.data[1] } else { 2 };
+        ((first >> 4) & 0x0f, packet_type)
+    };
+    let sequence_header = packet_type == 0;
+    Some(VideoChunk {
+        payload: Arc::new(tag.data),
+        timestamp: tag.timestamp,
+        keyframe: frame_type == 1 && !sequence_header && matches!(packet_type, 1 | 3),
+        sequence_header,
+    })
+}
+
+fn encoder_reader_loop(stdout: ChildStdout, fanout: Arc<Mutex<Fanout>>) {
+    let mut reader = FlvReader::new(stdout);
+    if reader.read_header().is_ok() {
+        while let Ok(Some(tag)) = reader.read_tag() {
+            if let Some(chunk) = parse_video_chunk(tag) {
+                send_chunk(&fanout, &Arc::new(chunk));
+            }
+        }
+    }
+    fanout.lock().unwrap().sinks.clear();
 }
 
 fn encoder_args(spec: &VideoSpec) -> Vec<String> {
@@ -874,14 +795,12 @@ fn encoder_args(spec: &VideoSpec) -> Vec<String> {
     );
     args.extend([
         "-an".into(),
-        "-muxdelay".into(),
-        "0".into(),
-        "-muxpreload".into(),
-        "0".into(),
         "-flush_packets".into(),
         "1".into(),
         "-f".into(),
-        "mpegts".into(),
+        "flv".into(),
+        "-flvflags".into(),
+        "no_duration_filesize".into(),
         "pipe:1".into(),
     ]);
     args
@@ -891,7 +810,7 @@ pub struct SharedVideoEncoder {
     spec: VideoSpec,
     video_tx: Option<SyncSender<Arc<VideoFrame>>>,
     frame_accumulator: f64,
-    sinks: Arc<Mutex<HashMap<u64, SinkEntry>>>,
+    sinks: Arc<Mutex<Fanout>>,
     writer_thread: Option<JoinHandle<()>>,
     reader_thread: Option<JoinHandle<()>>,
     child: Child,
@@ -930,12 +849,14 @@ impl SharedVideoEncoder {
                 let _ = stdin.flush();
             })
             .map_err(|e| format!("thread spawn failed: {e}"))?;
-        let sinks = Arc::new(Mutex::new(HashMap::new()));
+        let sinks = Arc::new(Mutex::new(Fanout {
+            sinks: HashMap::new(),
+            sequence_header: None,
+        }));
         let reader_sinks = sinks.clone();
-        let is_hevc = spec.is_hevc();
         let reader_thread = thread::Builder::new()
             .name("camerino-encoder-fanout".into())
-            .spawn(move || encoder_reader_loop(stdout, reader_sinks, is_hevc))
+            .spawn(move || encoder_reader_loop(stdout, reader_sinks))
             .map_err(|e| format!("thread spawn failed: {e}"))?;
         Ok(Self {
             spec,
@@ -972,23 +893,27 @@ impl SharedVideoEncoder {
         }
     }
 
-    fn attach_sink(&self, id: u64, client: TsSinkClient) {
-        let mut map = self.sinks.lock().unwrap();
-        map.insert(
-            id,
-            SinkEntry {
-                tx: client.tx,
-                resync: client.resync,
-                started: client.started,
-                progress: client.progress,
-                metrics: client.metrics,
-                awaiting_keyframe: true,
-            },
-        );
+    fn attach_sink(&self, id: u64, client: VideoSinkClient) {
+        let mut fanout = self.sinks.lock().unwrap();
+        let entry = SinkEntry {
+            tx: client.tx,
+            resync: client.resync,
+            started: client.started,
+            progress: client.progress,
+            metrics: client.metrics,
+            awaiting_keyframe: true,
+        };
+        if let Some(sequence_header) = fanout.sequence_header.clone() {
+            entry.metrics.queued.fetch_add(1, Ordering::Relaxed);
+            if entry.tx.try_send(sequence_header).is_err() {
+                entry.metrics.queued.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        fanout.sinks.insert(id, entry);
     }
 
     fn detach_sink(&self, id: u64) {
-        self.sinks.lock().unwrap().remove(&id);
+        self.sinks.lock().unwrap().sinks.remove(&id);
     }
 
     pub fn stop(mut self) {
@@ -1008,7 +933,7 @@ impl SharedVideoEncoder {
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
-        self.sinks.lock().unwrap().clear();
+        self.sinks.lock().unwrap().sinks.clear();
     }
 }
 
@@ -1081,10 +1006,8 @@ pub struct StreamSinkHandle {
     started: Arc<AtomicBool>,
     progress: SinkProgress,
     metrics: Arc<SinkMetrics>,
-    ts_writer: Option<TsSinkWriter>,
-    rtmp: RtmpPump,
+    rtmp: RtmpMediaSink,
     threads: Vec<JoinHandle<()>>,
-    child: Child,
 }
 
 impl StreamSinkHandle {
@@ -1109,16 +1032,11 @@ impl StreamSinkHandle {
         })
     }
 
-    /// Returns an error when the ffmpeg process exited, the RTMP connection
-    /// failed, or the video pipe stalled for longer than `stall_timeout`.
+    /// Returns an error when the RTMP connection failed or the video pipe
+    /// stalled for longer than `stall_timeout`.
     pub fn check_health(&mut self, now: Instant, stall_timeout: Duration) -> Result<(), String> {
         if let Some(reason) = self.rtmp.error() {
             return Err(reason);
-        }
-        match self.child.try_wait() {
-            Ok(Some(status)) => return Err(format!("ffmpeg exited with status {status}")),
-            Err(e) => return Err(format!("ffmpeg wait failed: {e}")),
-            Ok(None) => {}
         }
         if self.progress.stalled(now, stall_timeout) {
             return Err(format!(
@@ -1130,29 +1048,21 @@ impl StreamSinkHandle {
     }
 
     pub fn stop(mut self, encoder: &SharedVideoEncoder) {
-        self.stop_impl(encoder, false);
+        self.stop_impl(encoder);
     }
 
-    /// Stops a failed or stalled sink, killing ffmpeg first so blocked pipe
-    /// writers can unwind.
+    /// Stops a failed or stalled sink.
     pub fn abort(mut self, encoder: &SharedVideoEncoder) {
-        self.stop_impl(encoder, true);
+        self.stop_impl(encoder);
     }
 
-    fn stop_impl(&mut self, encoder: &SharedVideoEncoder, kill_first: bool) {
+    fn stop_impl(&mut self, encoder: &SharedVideoEncoder) {
+        self.rtmp.shutdown();
         encoder.detach_sink(self.sink_id);
         self.audio_txs.clear();
-        self.rtmp.shutdown();
-        if kill_first {
-            let _ = self.child.kill();
-        }
-        if let Some(writer) = self.ts_writer.take() {
-            writer.join();
-        }
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
-        wait_child_exit(&mut self.child, Duration::from_secs(5));
         self.rtmp.join();
     }
 }
@@ -1186,103 +1096,132 @@ fn spawn_stream_sink_inner(
 ) -> Result<StreamSinkHandle, String> {
     let stream = &profile.stream;
     let target: RtmpTarget = rtmp::parse_target(&profile.stream.url, stream_key)?;
-    // The TS input starts on a keyframe, so skip ffmpeg's large probe window to keep the sink live.
-    let args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-analyzeduration".into(),
-        "0".into(),
-        "-probesize".into(),
-        "32".into(),
-        "-f".into(),
-        "mpegts".into(),
-        "-i".into(),
-        "pipe:0".into(),
-        "-analyzeduration".into(),
-        "0".into(),
-        "-probesize".into(),
-        "32".into(),
-        "-f".into(),
-        "f32le".into(),
-        "-ar".into(),
-        "48000".into(),
-        "-ac".into(),
-        "2".into(),
-        "-i".into(),
-        "pipe:3".into(),
-        "-map".into(),
-        "0:v:0".into(),
-        "-c:v".into(),
-        "copy".into(),
-        "-map".into(),
-        "1:a:0".into(),
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        format!("{}k", stream.audio_bitrate_kbps),
-        "-ar".into(),
-        "48000".into(),
-        "-ac".into(),
-        "2".into(),
-        "-flush_packets".into(),
-        "1".into(),
-        "-f".into(),
-        "flv".into(),
-        "-flvflags".into(),
-        "no_duration_filesize".into(),
-        "pipe:1".into(),
-    ];
-    let (mut child, stdin, stdout, write_ends) = spawn_ffmpeg(&args, 1, true)?;
-    let stdin = stdin.ok_or_else(|| "Stream video pipe missing".to_string())?;
-    let flv_stdout = stdout.ok_or_else(|| "Stream FLV pipe missing".to_string())?;
-    let shared = Arc::new(RtmpShared::new(stream_key.trim().to_string()));
-    let rtmp = match rtmp::spawn_flv_rtmp_pump(target, flv_stdout, shared, tls_database.cloned()) {
-        Ok(pump) => pump,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("thread spawn failed: {e}"));
-        }
+    let spec = encoder.spec();
+    let metadata = StreamMetadata {
+        width: spec.out_w,
+        height: spec.out_h,
+        fps: spec.fps,
+        video_bitrate_kbps: spec.bitrate_kbps,
+        audio_bitrate_kbps: stream.audio_bitrate_kbps,
+        is_hevc: spec.is_hevc(),
     };
-    let (client, writer) = spawn_ts_sink(stdin)?;
-    let gate = client.started.clone();
+    let metadata_payload = rtmp::metadata_payload(&metadata)?;
+    let aac = AacEncoder::new(stream.audio_bitrate_kbps)?;
+    let aac_config = aac.config().to_vec();
+    let aac_frame_length = aac.frame_length() as u64;
+    let shared = Arc::new(RtmpShared::new(stream_key.trim().to_string()));
+    let rtmp = rtmp::spawn_media_sink(target, metadata_payload, shared, tls_database.cloned())
+        .map_err(|e| format!("thread spawn failed: {e}"))?;
+    let sender = rtmp.sender();
+    let (client, receiver) = spawn_video_channel();
     let started = client.started.clone();
     let progress = SinkProgress::new(client.progress.clone(), Instant::now());
     let metrics = client.metrics.clone();
     encoder.attach_sink(sink_id, client);
+
     let mut threads = Vec::new();
-    let mut audio_txs = Vec::new();
-    for (idx, mut file) in write_ends.into_iter().enumerate() {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
-        audio_txs.push(tx);
-        let gate = gate.clone();
-        threads.push(
-            thread::Builder::new()
-                .name(format!("camerino-stream-audio-{idx}"))
-                .spawn(move || {
-                    while let Ok(block) = rx.recv() {
-                        if !gate.load(Ordering::Relaxed) {
+    let video_sender = sender.clone();
+    let video_metrics = metrics.clone();
+    let video_resync = receiver.resync;
+    let video_rx = receiver.rx;
+    threads.push(
+        thread::Builder::new()
+            .name("camerino-stream-video".into())
+            .spawn(move || {
+                let rx = video_rx;
+                let mut base_timestamp: Option<u32> = None;
+                while let Ok(chunk) = rx.recv() {
+                    video_metrics.queued.fetch_sub(1, Ordering::Relaxed);
+                    if video_resync.load(Ordering::SeqCst) {
+                        if !chunk.keyframe {
                             continue;
                         }
-                        if write_f32_block(&mut file, &block).is_err() {
+                        video_resync.store(false, Ordering::SeqCst);
+                    }
+                    let timestamp = if chunk.sequence_header {
+                        0
+                    } else {
+                        let base = *base_timestamp.get_or_insert(chunk.timestamp);
+                        chunk.timestamp.saturating_sub(base)
+                    };
+                    *video_metrics.blocked_since.lock().unwrap() = Some(Instant::now());
+                    let result = video_sender.send_video(timestamp, &chunk.payload);
+                    *video_metrics.blocked_since.lock().unwrap() = None;
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                if !video_sender.is_stopped() {
+                    video_sender.fail("video encoder stream ended");
+                }
+            })
+            .map_err(|e| format!("thread spawn failed: {e}"))?,
+    );
+
+    let (audio_tx, audio_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+    let audio_sender = sender;
+    let audio_gate = started.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("camerino-stream-audio".into())
+            .spawn(move || {
+                let rx = audio_rx;
+                let mut encoder = aac;
+                let mut sequence_sent = false;
+                let mut frame_index: u64 = 0;
+                while let Ok(block) = rx.recv() {
+                    if !audio_gate.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if !sequence_sent {
+                        let mut payload = Vec::with_capacity(2 + aac_config.len());
+                        payload.push(0xaf);
+                        payload.push(0x00);
+                        payload.extend_from_slice(&aac_config);
+                        if audio_sender.send_audio(0, &payload).is_err() {
+                            break;
+                        }
+                        sequence_sent = true;
+                    }
+                    match encoder.encode(&block) {
+                        Ok(frames) => {
+                            let mut failed = false;
+                            for frame in frames {
+                                let timestamp =
+                                    (u128::from(frame_index) * u128::from(aac_frame_length) * 1000
+                                        / 48_000) as u32;
+                                let mut payload = Vec::with_capacity(2 + frame.len());
+                                payload.push(0xaf);
+                                payload.push(0x01);
+                                payload.extend_from_slice(&frame);
+                                if audio_sender.send_audio(timestamp, &payload).is_err() {
+                                    failed = true;
+                                    break;
+                                }
+                                frame_index += 1;
+                            }
+                            if failed {
+                                break;
+                            }
+                        }
+                        Err(reason) => {
+                            audio_sender.fail(&format!("AAC encoding failed: {reason}"));
                             break;
                         }
                     }
-                })
-                .map_err(|e| format!("thread spawn failed: {e}"))?,
-        );
-    }
+                }
+            })
+            .map_err(|e| format!("thread spawn failed: {e}"))?,
+    );
+
     Ok(StreamSinkHandle {
         sink_id,
-        audio_txs,
+        audio_txs: vec![audio_tx],
         started,
         progress,
         metrics,
-        ts_writer: Some(writer),
         rtmp,
         threads,
-        child,
     })
 }
 
@@ -1290,7 +1229,7 @@ pub struct SharedRecordingSink {
     pub path: PathBuf,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     sink_id: u64,
-    ts_writer: Option<TsSinkWriter>,
+    ts_writer: Option<SinkWriter>,
     threads: Vec<JoinHandle<()>>,
     child: Child,
 }
@@ -1337,7 +1276,7 @@ pub fn start_shared_recording_sink(
         "-probesize".into(),
         "32".into(),
         "-f".into(),
-        "mpegts".into(),
+        "flv".into(),
         "-i".into(),
         "pipe:0".into(),
     ];
@@ -1401,12 +1340,12 @@ pub fn start_shared_recording_sink(
         path.to_string_lossy().into_owned(),
     ]);
 
-    let (mut child, stdin, _stdout, write_ends) = spawn_ffmpeg(&args, audio_inputs, false)?;
+    let (mut child, stdin, write_ends) = spawn_ffmpeg(&args, audio_inputs)?;
     if let Ok(Some(status)) = child.try_wait() {
         return Err(format!("ffmpeg exited immediately with status {status}"));
     }
     let stdin = stdin.ok_or_else(|| "Recording video pipe missing".to_string())?;
-    let (client, writer) = spawn_ts_sink(stdin)?;
+    let (client, writer) = spawn_recording_flv_writer(stdin)?;
     let gate = client.started.clone();
     encoder.attach_sink(sink_id, client);
     let mut threads = Vec::new();
@@ -1549,7 +1488,7 @@ pub fn start_recording(
         path.to_string_lossy().into_owned(),
     ]);
 
-    let (mut child, stdin, _stdout, write_ends) = spawn_ffmpeg(&args, audio_inputs, false)?;
+    let (mut child, stdin, write_ends) = spawn_ffmpeg(&args, audio_inputs)?;
     let paused_flag = Arc::new(AtomicBool::new(false));
     let (video_tx, video_rx): VideoChannel = sync_channel(2);
     let mut threads = Vec::new();
@@ -2028,7 +1967,7 @@ mod tests {
         let sink = spawn_stream_sink(&profile, key, &encoder, 3).unwrap();
         let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
         let audio = vec![0.0f32; 960 * 2];
-        let pid = sink.child.id();
+        let pid = encoder.child.id();
         for i in 0..60 {
             encoder.send_video(frame.clone());
             let _ = sink.audio_txs[0].send(audio.clone());
@@ -2064,12 +2003,69 @@ mod tests {
         assert_eq!(record.app, "live/app");
         assert!(record.tc_url.ends_with("/live/app"));
         assert_eq!(record.publish_name, key);
-        assert!(record
+        let script = record
             .script
             .iter()
-            .any(|payload| payload.windows(13).any(|w| w == b"@setDataFrame")
-                && payload.windows(10).any(|w| w == b"onMetaData")));
+            .find(|payload| {
+                payload.windows(13).any(|w| w == b"@setDataFrame")
+                    && payload.windows(10).any(|w| w == b"onMetaData")
+            })
+            .expect("missing onMetaData script tag");
+        for field in [
+            b"width".as_slice(),
+            b"height",
+            b"framerate",
+            b"videocodecid",
+            b"audiocodecid",
+            b"audiosamplerate",
+            b"stereo",
+        ] {
+            assert!(
+                script.windows(field.len()).any(|window| window == field),
+                "metadata missing field {}",
+                String::from_utf8_lossy(field)
+            );
+        }
         assert!(record.ping_requests > 0);
+
+        let audio_sequence = &record.audio[0];
+        assert_eq!(audio_sequence.1[0], 0xaf);
+        assert_eq!(audio_sequence.1[1], 0x00);
+        assert_eq!(audio_sequence.1.len(), 4);
+        assert_eq!(&audio_sequence.1[2..4], &[0x11, 0x90]);
+        assert_eq!(audio_sequence.0, 0);
+        assert!(record.audio.len() > 2);
+        assert!(record.audio[1..]
+            .iter()
+            .all(|(_, payload)| payload[0] == 0xaf && payload[1] == 0x01 && payload.len() > 2));
+        let mut last_audio_ts = 0;
+        for (timestamp, _) in &record.audio[1..] {
+            assert!(
+                *timestamp >= last_audio_ts,
+                "audio timestamps went backwards"
+            );
+            last_audio_ts = *timestamp;
+        }
+        let first_video = &record.video[0];
+        assert_eq!(first_video.1[0], 0x17);
+        assert_eq!(first_video.1[1], 0x00);
+        assert_eq!(first_video.0, 0);
+        let video_key = record
+            .video
+            .iter()
+            .find(|(_, payload)| payload.len() > 2 && payload[1] == 1 && payload[0] >> 4 == 1)
+            .expect("missing video keyframe");
+        assert_eq!(video_key.0, 0);
+        let mut last_video_ts = 0;
+        for (timestamp, payload) in &record.video {
+            if payload.len() > 2 && payload[1] == 1 {
+                assert!(
+                    *timestamp >= last_video_ts,
+                    "video timestamps went backwards"
+                );
+                last_video_ts = *timestamp;
+            }
+        }
 
         let flv = build_flv_from_record(record);
         let dir =
@@ -2084,7 +2080,7 @@ mod tests {
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_type",
+                "stream=codec_type,codec_name,sample_rate,channels",
                 "-of",
                 "csv=p=0",
             ])
@@ -2092,10 +2088,25 @@ mod tests {
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        let audio_streams = text.lines().filter(|line| line.trim() == "audio").count();
+        let audio_lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.split(',').any(|field| field == "audio"))
+            .collect();
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&out_path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(frames > 0, "reconstructed FLV has no video frames");
-        assert_eq!(audio_streams, 1, "expected one audio stream: {text}");
+        assert_eq!(audio_lines.len(), 1, "expected one audio stream: {text}");
+        assert_eq!(audio_lines[0], "aac,audio,48000,2");
+        assert!(
+            decode.status.success(),
+            "AAC/FLV decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
     }
 
     #[test]
@@ -2227,11 +2238,28 @@ mod tests {
                 connections.len() >= 2
                     && connections[1].publish_name == "second-key"
                     && !connections[1].video.is_empty()
+                    && !connections[1].audio.is_empty()
             }),
             "replacement stream sink received no video"
         );
         second.stop(&encoder);
         encoder.stop();
+        let connections = server.connections();
+        let record = &connections[1];
+        assert_eq!(record.video[0].0, 0);
+        assert_eq!(record.video[0].1[0], 0x17);
+        assert_eq!(
+            record.video[0].1[1], 0x00,
+            "late sink missed sequence header"
+        );
+        let first_keyframe = record
+            .video
+            .iter()
+            .find(|(_, payload)| payload.len() > 2 && payload[1] == 1 && payload[0] >> 4 == 1)
+            .expect("late sink received no keyframe");
+        assert_eq!(first_keyframe.0, 0, "video timestamp was not normalized");
+        assert_eq!(record.audio[0].0, 0);
+        assert_eq!(record.audio[0].1[1], 0x00);
     }
 
     #[test]
@@ -2304,12 +2332,12 @@ mod tests {
     }
 
     #[test]
-    fn stream_sink_health_reports_ffmpeg_exit() {
+    fn stream_sink_health_reports_encoder_exit() {
         let server = FakeRtmpServer::start(ServerMode::Normal);
         let profile = stream_test_profile(server.url("app"));
-        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let mut encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
         let mut sink = spawn_stream_sink(&profile, "key", &encoder, 7).unwrap();
-        sink.child.kill().unwrap();
+        encoder.child.kill().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match sink.check_health(Instant::now(), Duration::from_secs(10)) {
@@ -2476,5 +2504,71 @@ mod tests {
         );
         sink.abort(&encoder);
         encoder.stop();
+    }
+
+    #[test]
+    fn parses_avc_and_enhanced_hevc_video_tags() {
+        let avc_sequence = parse_video_chunk(FlvTag {
+            tag_type: 9,
+            timestamp: 0,
+            data: vec![0x17, 0x00, 0, 0, 0, 1, 0x42],
+        })
+        .unwrap();
+        assert!(avc_sequence.sequence_header);
+        assert!(!avc_sequence.keyframe);
+        let avc_key = parse_video_chunk(FlvTag {
+            tag_type: 9,
+            timestamp: 100,
+            data: vec![0x17, 0x01, 0, 0, 0, 0, 0, 0, 1],
+        })
+        .unwrap();
+        assert!(!avc_key.sequence_header);
+        assert!(avc_key.keyframe);
+        assert_eq!(avc_key.timestamp, 100);
+        let avc_inter = parse_video_chunk(FlvTag {
+            tag_type: 9,
+            timestamp: 200,
+            data: vec![0x27, 0x01, 0, 0, 0, 0, 0, 0, 1],
+        })
+        .unwrap();
+        assert!(!avc_inter.keyframe);
+        let avc_end = parse_video_chunk(FlvTag {
+            tag_type: 9,
+            timestamp: 300,
+            data: vec![0x17, 0x02, 0, 0, 0],
+        })
+        .unwrap();
+        assert!(!avc_end.keyframe);
+        assert!(!avc_end.sequence_header);
+
+        let hevc_sequence = parse_video_chunk(FlvTag {
+            tag_type: 9,
+            timestamp: 0,
+            data: vec![0x90, b'h', b'v', b'c', b'1', 0, 0, 0, 1],
+        })
+        .unwrap();
+        assert!(hevc_sequence.sequence_header);
+        assert!(!hevc_sequence.keyframe);
+        let hevc_key = parse_video_chunk(FlvTag {
+            tag_type: 9,
+            timestamp: 0,
+            data: vec![0x91, b'h', b'v', b'c', b'1', 0, 0, 0, 1],
+        })
+        .unwrap();
+        assert!(!hevc_key.sequence_header);
+        assert!(hevc_key.keyframe);
+        let hevc_inter = parse_video_chunk(FlvTag {
+            tag_type: 9,
+            timestamp: 33,
+            data: vec![0xa1, b'h', b'v', b'c', b'1', 0, 0, 0, 1],
+        })
+        .unwrap();
+        assert!(!hevc_inter.keyframe);
+        assert!(parse_video_chunk(FlvTag {
+            tag_type: 18,
+            timestamp: 0,
+            data: vec![2, 0, 10],
+        })
+        .is_none());
     }
 }

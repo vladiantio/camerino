@@ -55,6 +55,9 @@ fn main() {
     }
     build.compile("camerino_shims");
 
+    if let Err(e) = pkg_config::Config::new().probe("fdk-aac") {
+        panic!("pkg-config failed for fdk-aac: {e}");
+    }
     println!("cargo:rustc-link-lib=rnnoise");
     println!("cargo:rustc-link-lib=pthread");
 }

@@ -1,3 +1,4 @@
+pub mod aac;
 pub mod frame;
 pub mod gl;
 pub mod media;
