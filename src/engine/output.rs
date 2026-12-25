@@ -5,6 +5,7 @@ use crate::config::{
 use crate::engine::aac::AacEncoder;
 use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{YuvConversionSpec, YuvFormat};
+use crate::engine::mp4::{AudioTrackConfig, FragmentedMp4Writer};
 use crate::engine::rtmp::{self, RtmpMediaSink, RtmpShared, RtmpTarget, StreamMetadata};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -538,70 +539,6 @@ fn spawn_video_channel() -> (VideoSinkClient, VideoSinkReceiver) {
             metrics,
         },
     )
-}
-
-struct SinkWriter {
-    handle: JoinHandle<()>,
-}
-
-impl SinkWriter {
-    fn join(self) {
-        let _ = self.handle.join();
-    }
-}
-
-fn write_flv_video_tag(stdin: &mut ChildStdin, timestamp: u32, payload: &[u8]) -> io::Result<()> {
-    let size = payload.len() as u32;
-    let header = [
-        9u8,
-        ((size >> 16) & 0xff) as u8,
-        ((size >> 8) & 0xff) as u8,
-        (size & 0xff) as u8,
-        ((timestamp >> 16) & 0xff) as u8,
-        ((timestamp >> 8) & 0xff) as u8,
-        (timestamp & 0xff) as u8,
-        ((timestamp >> 24) & 0xff) as u8,
-        0,
-        0,
-        0,
-    ];
-    stdin.write_all(&header)?;
-    stdin.write_all(payload)?;
-    stdin.write_all(&(11 + size).to_be_bytes())
-}
-
-fn spawn_recording_flv_writer(stdin: ChildStdin) -> Result<(VideoSinkClient, SinkWriter), String> {
-    let (client, receiver) = spawn_video_channel();
-    let resync = receiver.resync.clone();
-    let metrics = receiver.metrics.clone();
-    let handle = thread::Builder::new()
-        .name("camerino-rec-flv-writer".into())
-        .spawn(move || {
-            let rx = receiver.rx;
-            let mut stdin = stdin;
-            let flv_header = [b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
-            if stdin.write_all(&flv_header).is_err() {
-                return;
-            }
-            while let Ok(chunk) = rx.recv() {
-                metrics.queued.fetch_sub(1, Ordering::Relaxed);
-                if resync.load(Ordering::SeqCst) {
-                    if !chunk.keyframe {
-                        continue;
-                    }
-                    resync.store(false, Ordering::SeqCst);
-                }
-                *metrics.blocked_since.lock().unwrap() = Some(Instant::now());
-                let result = write_flv_video_tag(&mut stdin, chunk.timestamp, &chunk.payload);
-                *metrics.blocked_since.lock().unwrap() = None;
-                if result.is_err() {
-                    break;
-                }
-            }
-            let _ = stdin.flush();
-        })
-        .map_err(|e| format!("thread spawn failed: {e}"))?;
-    Ok((client, SinkWriter { handle }))
 }
 
 struct Fanout {
@@ -1225,26 +1162,41 @@ fn spawn_stream_sink_inner(
     })
 }
 
+enum MuxEvent {
+    Video(Arc<VideoChunk>),
+    Audio { track: usize, data: Vec<u8> },
+}
+
+fn record_sink_error(error: &Arc<Mutex<Option<String>>>, reason: String) {
+    let mut slot = error.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(reason);
+    }
+}
+
 pub struct SharedRecordingSink {
     pub path: PathBuf,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     sink_id: u64,
-    ts_writer: Option<SinkWriter>,
     threads: Vec<JoinHandle<()>>,
-    child: Child,
+    mux_thread: Option<JoinHandle<()>>,
+    error: Arc<Mutex<Option<String>>>,
 }
 
 impl SharedRecordingSink {
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
+    }
+
     pub fn stop(mut self, encoder: &SharedVideoEncoder) {
         encoder.detach_sink(self.sink_id);
         self.audio_txs.clear();
-        if let Some(writer) = self.ts_writer.take() {
-            writer.join();
-        }
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
-        wait_child_exit(&mut self.child, Duration::from_secs(5));
+        if let Some(handle) = self.mux_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1266,117 +1218,163 @@ pub fn start_shared_recording_sink(
         Vec::new()
     };
     let audio_inputs = 1 + tracks.len();
+    let mut encoders = Vec::with_capacity(audio_inputs);
+    let mut audio_configs = Vec::with_capacity(audio_inputs);
+    let bitrate_bps = rec.audio_bitrate_kbps.saturating_mul(1000);
+    for index in 0..audio_inputs {
+        let aac = AacEncoder::new(rec.audio_bitrate_kbps)
+            .map_err(|e| format!("Recording audio track {index}: {e}"))?;
+        let title = if index == 0 {
+            None
+        } else {
+            tracks.get(index - 1).map(|(_, name)| name.clone())
+        };
+        audio_configs.push(AudioTrackConfig {
+            sample_rate: crate::engine::aac::SAMPLE_RATE,
+            channels: crate::engine::aac::CHANNELS as u16,
+            frame_length: aac.frame_length() as u32,
+            bitrate_bps,
+            config: aac.config().to_vec(),
+            title,
+        });
+        encoders.push(aac);
+    }
+    let spec = encoder.spec();
+    let writer =
+        FragmentedMp4Writer::create(&path, spec.out_w, spec.out_h, spec.fps, audio_configs)?;
 
-    let mut args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-analyzeduration".into(),
-        "0".into(),
-        "-probesize".into(),
-        "32".into(),
-        "-f".into(),
-        "flv".into(),
-        "-i".into(),
-        "pipe:0".into(),
-    ];
-    for i in 0..audio_inputs {
-        args.extend([
-            "-analyzeduration".into(),
-            "0".into(),
-            "-probesize".into(),
-            "32".into(),
-            "-f".into(),
-            "f32le".into(),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "2".into(),
-            "-i".into(),
-            format!("pipe:{}", 3 + i),
-        ]);
-    }
-    args.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
-    if encoder.spec().is_hevc() {
-        args.extend(["-tag:v".into(), "hvc1".into()]);
-    }
-    args.extend([
-        "-map".into(),
-        "1:a:0".into(),
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        format!("{}k", rec.audio_bitrate_kbps),
-        "-ar".into(),
-        "48000".into(),
-        "-ac".into(),
-        "2".into(),
-    ]);
-    for (i, (_, name)) in tracks.iter().enumerate() {
-        let input_idx = 2 + i;
-        args.extend([
-            "-map".into(),
-            format!("{input_idx}:a:0"),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            format!("{}k", rec.audio_bitrate_kbps),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "2".into(),
-            format!("-metadata:s:a:{}", i + 1),
-            format!("title={name}"),
-        ]);
-    }
-    args.extend([
-        "-movflags".into(),
-        "+frag_keyframe+empty_moov+default_base_moof".into(),
-        "-flush_packets".into(),
-        "1".into(),
-        "-f".into(),
-        "mp4".into(),
-        "-y".into(),
-        path.to_string_lossy().into_owned(),
-    ]);
+    let (mux_tx, mux_rx) = sync_channel::<MuxEvent>(256);
+    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-    let (mut child, stdin, write_ends) = spawn_ffmpeg(&args, audio_inputs)?;
-    if let Ok(Some(status)) = child.try_wait() {
-        return Err(format!("ffmpeg exited immediately with status {status}"));
-    }
-    let stdin = stdin.ok_or_else(|| "Recording video pipe missing".to_string())?;
-    let (client, writer) = spawn_recording_flv_writer(stdin)?;
+    let (client, receiver) = spawn_video_channel();
     let gate = client.started.clone();
     encoder.attach_sink(sink_id, client);
+    let audio_ready = Arc::new(AtomicBool::new(false));
+
     let mut threads = Vec::new();
-    let mut audio_txs = Vec::new();
-    for (idx, mut file) in write_ends.into_iter().enumerate() {
+    let video_audio_ready = audio_ready.clone();
+    let video_metrics = receiver.metrics.clone();
+    let video_resync = receiver.resync;
+    let video_rx = receiver.rx;
+    let video_mux = mux_tx.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("camerino-shared-rec-video".into())
+            .spawn(move || {
+                let rx = video_rx;
+                while let Ok(chunk) = rx.recv() {
+                    video_metrics.queued.fetch_sub(1, Ordering::Relaxed);
+                    if video_resync.load(Ordering::SeqCst) {
+                        if !chunk.keyframe {
+                            continue;
+                        }
+                        video_resync.store(false, Ordering::SeqCst);
+                    }
+                    let is_sequence_header = chunk.sequence_header;
+                    if video_mux.send(MuxEvent::Video(chunk)).is_err() {
+                        break;
+                    }
+                    if is_sequence_header {
+                        video_audio_ready.store(true, Ordering::SeqCst);
+                    }
+                }
+            })
+            .map_err(|e| format!("thread spawn failed: {e}"))?,
+    );
+
+    let mut audio_txs = Vec::with_capacity(audio_inputs);
+    for (track_index, aac) in encoders.into_iter().enumerate() {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         audio_txs.push(tx);
         let gate = gate.clone();
+        let audio_ready = audio_ready.clone();
+        let mux_tx = mux_tx.clone();
+        let error = error.clone();
         threads.push(
             thread::Builder::new()
-                .name(format!("camerino-shared-rec-audio-{idx}"))
+                .name(format!("camerino-shared-rec-audio-{track_index}"))
                 .spawn(move || {
+                    let rx = rx;
+                    let mut encoder = aac;
                     while let Ok(block) = rx.recv() {
-                        if !gate.load(Ordering::Relaxed) {
+                        if !gate.load(Ordering::Relaxed) || !audio_ready.load(Ordering::Relaxed) {
                             continue;
                         }
-                        if write_f32_block(&mut file, &block).is_err() {
-                            break;
+                        match encoder.encode(&block) {
+                            Ok(frames) => {
+                                let mut failed = false;
+                                for frame in frames {
+                                    if mux_tx
+                                        .send(MuxEvent::Audio {
+                                            track: track_index,
+                                            data: frame,
+                                        })
+                                        .is_err()
+                                    {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                                if failed {
+                                    break;
+                                }
+                            }
+                            Err(reason) => {
+                                record_sink_error(
+                                    &error,
+                                    format!("AAC encoding failed on track {track_index}: {reason}"),
+                                );
+                                break;
+                            }
                         }
                     }
                 })
                 .map_err(|e| format!("thread spawn failed: {e}"))?,
         );
     }
+    drop(mux_tx);
+
+    let mux_error = error.clone();
+    let mux_thread = thread::Builder::new()
+        .name("camerino-shared-rec-muxer".into())
+        .spawn(move || {
+            let mut writer = writer;
+            let mut failed = false;
+            loop {
+                match mux_rx.recv() {
+                    Ok(MuxEvent::Video(chunk)) => {
+                        if let Err(reason) = writer.push_video_flv(chunk.timestamp, &chunk.payload)
+                        {
+                            record_sink_error(&mux_error, reason);
+                            failed = true;
+                            break;
+                        }
+                    }
+                    Ok(MuxEvent::Audio { track, data }) => {
+                        if let Err(reason) = writer.push_audio(track, &data) {
+                            record_sink_error(&mux_error, reason);
+                            failed = true;
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !failed {
+                if let Err(reason) = writer.finish() {
+                    record_sink_error(&mux_error, reason);
+                }
+            }
+        })
+        .map_err(|e| format!("thread spawn failed: {e}"))?;
+
     Ok(SharedRecordingSink {
         path,
         audio_txs,
         sink_id,
-        ts_writer: Some(writer),
         threads,
-        child,
+        mux_thread: Some(mux_thread),
+        error,
     })
 }
 
@@ -1625,6 +1623,22 @@ mod tests {
         out.extend_from_slice(&[0u8, 0, 0]);
         out.extend_from_slice(data);
         out.extend_from_slice(&(11 + size).to_be_bytes());
+    }
+
+    fn top_level_boxes(data: &[u8]) -> Vec<(String, usize, usize)> {
+        let mut boxes = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
+            if size < 8 || pos + size > data.len() {
+                break;
+            }
+            let kind = String::from_utf8_lossy(&data[pos + 4..pos + 8]).into_owned();
+            boxes.push((kind, pos, size));
+            pos += size;
+        }
+        boxes
     }
 
     fn build_flv_from_record(record: &ConnRecord) -> Vec<u8> {
@@ -2110,6 +2124,210 @@ mod tests {
     }
 
     #[test]
+    fn shared_recording_is_playable_fragmented_mp4_after_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "camerino-fragmented-mp4-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rec = RecordingConfig {
+            directory: dir.to_string_lossy().into_owned(),
+            filename_pattern: "fragmented.mp4".to_string(),
+            ..Default::default()
+        };
+        let encoder = SharedVideoEncoder::new(shared_test_spec()).unwrap();
+        let sink = start_shared_recording_sink(&rec, Vec::new(), &encoder, 6).unwrap();
+        let path = sink.path.clone();
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let audio = vec![0.0f32; 960 * 2];
+        for _ in 0..55 {
+            encoder.send_video(frame.clone());
+            let _ = sink.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        let sink_error = sink.error();
+        sink.stop(&encoder);
+        encoder.stop();
+        assert_eq!(sink_error, None);
+
+        let data = fs::read(&path).unwrap();
+        let boxes = top_level_boxes(&data);
+        let kinds: Vec<&str> = boxes.iter().map(|(kind, _, _)| kind.as_str()).collect();
+        assert_eq!(kinds[0], "ftyp");
+        assert_eq!(kinds[1], "moov");
+        let moov_count = kinds.iter().filter(|kind| **kind == "moov").count();
+        let moof_count = kinds.iter().filter(|kind| **kind == "moof").count();
+        let mdat_count = kinds.iter().filter(|kind| **kind == "mdat").count();
+        assert_eq!(moov_count, 1, "moov must remain empty at start: {kinds:?}");
+        assert!(moof_count >= 2, "expected multiple fragments: {kinds:?}");
+        assert_eq!(mdat_count, moof_count);
+        assert!(!kinds.contains(&"mfra"));
+        for pair in boxes.iter().skip(2).collect::<Vec<_>>().chunks(2) {
+            if pair.len() == 2 {
+                assert_eq!(pair[0].0, "moof");
+                assert_eq!(pair[1].0, "mdat");
+            }
+        }
+
+        let frames = ffprobe_video_frames(&path);
+        assert!(
+            frames > 20,
+            "expected frames across fragments, got {frames}"
+        );
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name,sample_rate,channels",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let probe_text = String::from_utf8_lossy(&probe.stdout);
+        assert!(probe_text.contains("h264,video"), "{probe_text}");
+        assert!(probe_text.contains("aac,audio,48000,2"), "{probe_text}");
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decode.status.success(),
+            "recording decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+
+        let first_moof = boxes.iter().find(|(kind, _, _)| kind == "moof").unwrap();
+        let first_mdat = boxes.iter().find(|(kind, _, _)| kind == "mdat").unwrap();
+        let cut = first_mdat.1 + first_mdat.2;
+        assert!(cut < first_moof.1 + first_moof.2 + first_mdat.2 + 1);
+        let truncated_path = dir.join("truncated.mp4");
+        fs::write(&truncated_path, &data[..cut]).unwrap();
+        let truncated_frames = ffprobe_video_frames(&truncated_path);
+        assert!(
+            truncated_frames > 0 && truncated_frames < frames,
+            "truncated fragment should keep early frames: {truncated_frames} vs {frames}"
+        );
+        let truncated_decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&truncated_path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            truncated_decode.status.success(),
+            "truncated recording failed to decode: {}",
+            String::from_utf8_lossy(&truncated_decode.stderr)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn trun_has_composition_offsets(data: &[u8]) -> bool {
+        fn walk(data: &[u8], start: usize, end: usize) -> bool {
+            let mut pos = start;
+            while pos + 8 <= end {
+                let size =
+                    u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                        as usize;
+                if size < 8 || pos + size > end {
+                    break;
+                }
+                let kind = &data[pos + 4..pos + 8];
+                if kind == b"trun" && pos + 16 <= end {
+                    let flags =
+                        u32::from_be_bytes([0, data[pos + 9], data[pos + 10], data[pos + 11]]);
+                    let count = u32::from_be_bytes([
+                        data[pos + 12],
+                        data[pos + 13],
+                        data[pos + 14],
+                        data[pos + 15],
+                    ]) as usize;
+                    if flags & 0x800 != 0 && count > 0 {
+                        let mut entry = pos + 20;
+                        for _ in 0..count {
+                            if entry + 16 > end {
+                                break;
+                            }
+                            let cts = i32::from_be_bytes([
+                                data[entry + 12],
+                                data[entry + 13],
+                                data[entry + 14],
+                                data[entry + 15],
+                            ]);
+                            if cts != 0 {
+                                return true;
+                            }
+                            entry += 16;
+                        }
+                    }
+                }
+                if (kind == b"moof" || kind == b"traf") && walk(data, pos + 8, pos + size) {
+                    return true;
+                }
+                pos += size;
+            }
+            false
+        }
+        walk(data, 0, data.len())
+    }
+
+    #[test]
+    fn shared_recording_preserves_b_frame_composition_offsets() {
+        let dir =
+            std::env::temp_dir().join(format!("camerino-bframes-mp4-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rec = RecordingConfig {
+            directory: dir.to_string_lossy().into_owned(),
+            filename_pattern: "bframes.mp4".to_string(),
+            ..Default::default()
+        };
+        let mut spec = shared_test_spec();
+        spec.encoder = EncoderConfig {
+            tune: Some(EncoderTune::None),
+            b_frames: Some(2),
+            ..Default::default()
+        };
+        let encoder = SharedVideoEncoder::new(spec).unwrap();
+        let sink = start_shared_recording_sink(&rec, Vec::new(), &encoder, 7).unwrap();
+        let path = sink.path.clone();
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let audio = vec![0.0f32; 960 * 2];
+        for _ in 0..50 {
+            encoder.send_video(frame.clone());
+            let _ = sink.audio_txs[0].send(audio.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        let sink_error = sink.error();
+        sink.stop(&encoder);
+        encoder.stop();
+        assert_eq!(sink_error, None);
+        let data = fs::read(&path).unwrap();
+        assert!(
+            trun_has_composition_offsets(&data),
+            "expected nonzero composition_time_offset for B-frames"
+        );
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decode.status.success(),
+            "B-frame recording failed to decode: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+        assert!(ffprobe_video_frames(&path) > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn stream_sink_url_validation_rejects_non_rtmp_urls() {
         let mut profile = Profile::default();
         profile.stream.url = "/tmp/out.flv".to_string();
@@ -2167,9 +2385,29 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout);
         let audio_streams = text.lines().filter(|l| l.trim() == "audio").count();
         let video_streams = text.lines().filter(|l| l.trim() == "video").count();
+        let tags = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream_tags=name",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&tags.stdout).unwrap();
+        let names: Vec<&str> = json["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|stream| stream["tags"]["name"].as_str())
+            .collect();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(video_streams, 1, "expected one video stream: {text}");
         assert_eq!(audio_streams, 3, "expected mixed + 2 track streams: {text}");
+        assert_eq!(names, vec!["System", "Mic"]);
     }
 
     #[test]

@@ -2,6 +2,7 @@ pub mod aac;
 pub mod frame;
 pub mod gl;
 pub mod media;
+pub mod mp4;
 pub mod output;
 pub mod render_util;
 pub mod rtmp;
@@ -2053,6 +2054,38 @@ impl Engine {
         Ok(path)
     }
 
+    fn poll_recording_error(&mut self) {
+        let error = match &self.recording {
+            Some(RecordingHandle {
+                mode: RecordingMode::Shared(state),
+                ..
+            }) => state.segment.as_ref().and_then(|segment| segment.error()),
+            _ => None,
+        };
+        let Some(error) = error else {
+            return;
+        };
+        let Some(handle) = self.recording.take() else {
+            return;
+        };
+        let RecordingMode::Shared(mut state) = handle.mode else {
+            return;
+        };
+        if let Some(id) = self.recording_sink_id.take() {
+            self.audio.remove_output_sink(id);
+        }
+        if let Some(segment) = state.segment.take() {
+            if let Some(encoder) = self.shared_encoder.as_ref() {
+                segment.stop(encoder);
+            }
+        }
+        if self.stream.is_none() {
+            self.stop_shared_encoder();
+        }
+        self.clear_output_converters_if_idle();
+        self.emit(EngineEvent::Error(format!("Recording failed: {error}")));
+    }
+
     pub fn stop_recording(&mut self) -> Result<Option<PathBuf>, String> {
         let Some(rec_spec) = self.recording.as_ref().and_then(|rec| match &rec.mode {
             RecordingMode::Own(handle) => Some(handle.conversion),
@@ -2767,6 +2800,7 @@ impl Engine {
 
     pub fn tick(&mut self, now: Instant) {
         self.last_tick = now;
+        self.poll_recording_error();
         self.poll_portal();
         self.poll_stream(now);
         let outputs_active = self.has_active_outputs();
