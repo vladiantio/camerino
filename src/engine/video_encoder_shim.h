@@ -100,6 +100,7 @@ typedef struct {
     int multipass;
     int lookahead;
     int aq;
+    int x264_threads;
     int color_space;
     int color_range;
 } CamVideoConfig;

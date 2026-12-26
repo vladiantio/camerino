@@ -377,7 +377,7 @@ impl StreamHandle {
     }
 }
 
-const PREVIEW_RING_SLOTS: usize = 3;
+const PREVIEW_RING_SLOTS: usize = 6;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExportedPreviewInfo {
@@ -555,6 +555,7 @@ pub struct Engine {
     pub events: Vec<EngineEvent>,
     pub last_tick: Instant,
     preview_dirty: bool,
+    program_target_fresh: bool,
     browser_seen: HashMap<String, u64>,
     output_fps: crate::metrics::OutputFps,
     yuv_converters: HashMap<YuvConversionSpec, YuvFrameConverter>,
@@ -790,6 +791,7 @@ impl Engine {
             events: Vec::new(),
             last_tick: Instant::now(),
             preview_dirty: true,
+            program_target_fresh: false,
             browser_seen: HashMap::new(),
             output_fps: crate::metrics::OutputFps::default(),
             yuv_converters: HashMap::new(),
@@ -842,6 +844,7 @@ impl Engine {
         self.gl.make_current();
         self.profile = profile.clone();
         self.preview_dirty = true;
+        self.program_target_fresh = false;
         let cw = profile.canvas.width.max(2);
         let ch = profile.canvas.height.max(2);
         let (pw, ph) = preview_dims(cw, ch, &self.preview_config);
@@ -1671,6 +1674,7 @@ impl Engine {
 
     fn cut_to(&mut self, scene_id: &str) {
         self.preview_dirty = true;
+        self.program_target_fresh = false;
         self.cancel_transition();
         self.program_scene_id = scene_id.to_string();
         self.preview_scene_id = scene_id.to_string();
@@ -1687,6 +1691,7 @@ impl Engine {
 
     pub fn cancel_transition(&mut self) {
         self.preview_dirty = true;
+        self.program_target_fresh = false;
         if let Some(t) = self.transition.take() {
             if let ActiveTransitionKind::Stinger { mut runtime, .. } = t.kind {
                 runtime.stop();
@@ -1804,6 +1809,7 @@ impl Engine {
 
     fn finish_transition(&mut self) {
         self.preview_dirty = true;
+        self.program_target_fresh = false;
         if let Some(t) = self.transition.take() {
             self.program_scene_id = t.to_scene;
             if let ActiveTransitionKind::Stinger { mut runtime, .. } = t.kind {
@@ -2823,7 +2829,9 @@ impl Engine {
 
         if outputs_active {
             self.gl.make_current();
-            self.upload_pending_frames();
+            if self.upload_pending_frames() {
+                self.preview_dirty = true;
+            }
             self.update_stinger_texture();
         }
 
@@ -2840,6 +2848,7 @@ impl Engine {
         }
 
         if !outputs_active {
+            self.program_target_fresh = false;
             return;
         }
         let mut delivered_this_tick = self.poll_output_converters();
@@ -2854,6 +2863,7 @@ impl Engine {
             let (from_id, to_id) = self.transition_scene_ids();
             self.render_transition_scene_pair(&profile, &from_id, &to_id);
             self.composite_transition(kind, dir, t, elapsed_ms, point_ms, cw, ch, 1.0);
+            self.program_target_fresh = false;
         } else {
             let program_scene_id = self.program_scene_id.clone();
             if let Some(scene) = profile.scene(&program_scene_id).cloned() {
@@ -2862,6 +2872,7 @@ impl Engine {
                 self.gl.bind_target(Some(&self.program_target));
                 self.gl.clear(0.0, 0.0, 0.0, 1.0);
             }
+            self.program_target_fresh = true;
         }
 
         // Emit frames to active outputs.
@@ -3003,6 +3014,26 @@ impl Engine {
                     cw,
                     ch,
                     preview_scale,
+                );
+            } else if self.has_active_outputs() && self.program_target_fresh {
+                // Program already rendered this exact scene for an active
+                // Output; copy it at preview resolution instead of compositing
+                // the scene a second time.
+                self.gl.bind_target(Some(&self.preview_target));
+                self.gl.draw_target_ex(
+                    &self.preview_target,
+                    &self.program_target,
+                    0.0,
+                    0.0,
+                    self.preview_target.width as f32,
+                    self.preview_target.height as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_COPY | FLAG_FLIP | FLAG_OPAQUE,
+                    1.0,
                 );
             } else {
                 let preview_scene_id = self.program_scene_id.clone();
@@ -3701,6 +3732,16 @@ mod tests {
             fps: 0,
         };
         assert_eq!(preview_dims(1920, 1080, &clamped), (160, 90));
+    }
+
+    #[test]
+    fn tick_without_outputs_invalidates_program_target_reuse() {
+        let Some(mut engine) = transition_test_engine(false) else {
+            return;
+        };
+        engine.program_target_fresh = true;
+        engine.tick(Instant::now());
+        assert!(!engine.program_target_fresh);
     }
 
     #[test]

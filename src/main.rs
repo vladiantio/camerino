@@ -103,6 +103,18 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
         crate::app::process_control_requests(&app_rc_timer);
         crate::app::handle_tray_actions(&app_rc_timer);
         let now = Instant::now();
+        // Publish the preview before the engine queues Output conversion and
+        // readback in this iteration, so preview presentation never waits on
+        // Output GPU work.
+        if now >= next_preview.get() {
+            let period = crate::gui::preview_frame_interval(&app_rc_timer);
+            let mut next = next_preview.get() + period;
+            if next + period < now {
+                next = now + period;
+            }
+            next_preview.set(next);
+            crate::gui::tick_preview(&app_rc_timer);
+        }
         if now >= next_tick.get() {
             let fps = { app_rc_timer.borrow().profile.canvas.fps.max(1) };
             let period = Duration::from_secs_f64(1.0 / fps as f64);
@@ -122,15 +134,6 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
         if now.duration_since(last_ui) >= Duration::from_millis(30) {
             last_ui = now;
             crate::gui::tick_ui(&app_rc_timer, now);
-        }
-        if now >= next_preview.get() {
-            let period = crate::gui::preview_frame_interval(&app_rc_timer);
-            let mut next = next_preview.get() + period;
-            if next + period < now {
-                next = now + period;
-            }
-            next_preview.set(next);
-            crate::gui::tick_preview(&app_rc_timer);
         }
         let quitting = app_rc_timer.borrow().quitting;
         if quitting {

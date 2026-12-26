@@ -7,7 +7,7 @@ use crate::config::{
     self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, CameraFormat, ColorRange,
     ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput,
     EncoderPreset, EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign,
-    ScaleFilter, SourceKind, SourcePlacement, VerticalAlign, WindowClose,
+    ScaleFilter, SourceKind, SourcePlacement, VerticalAlign, WindowClose, MAX_X264_THREADS,
 };
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use crate::engine::{ExportedPreview, PreviewExportError};
@@ -950,6 +950,8 @@ struct EncoderControls {
     lookahead: gtk4::SpinButton,
     lookahead_label: gtk4::Label,
     aq: gtk4::DropDown,
+    x264_threads: gtk4::SpinButton,
+    x264_threads_label: gtk4::Label,
     color_space: gtk4::DropDown,
     color_range: gtk4::DropDown,
     scale_filter: gtk4::DropDown,
@@ -993,6 +995,9 @@ impl EncoderControls {
         let lookahead_label = gtk4::Label::new(Some("Look-ahead (frames)"));
         lookahead_label.set_xalign(0.0);
         lookahead_label.add_css_class("dim-label");
+        let x264_threads_label = gtk4::Label::new(Some("Threads (0 = auto)"));
+        x264_threads_label.set_xalign(0.0);
+        x264_threads_label.add_css_class("dim-label");
         let controls = Self {
             preset: dropdown_from_options(presets, |p| p.label()),
             tune: dropdown_from_options(tunes, |t| t.label()),
@@ -1003,6 +1008,8 @@ impl EncoderControls {
             lookahead: spin_new(la_min as f64, la_max as f64, 1.0, 0),
             lookahead_label,
             aq: dropdown_from_options(aqs, |a| a.label()),
+            x264_threads: spin_new(0.0, MAX_X264_THREADS as f64, 1.0, 0),
+            x264_threads_label,
             color_space: dropdown_from_options(ColorSpace::options(), |v| v.label()),
             color_range: dropdown_from_options(ColorRange::options(), |v| v.label()),
             scale_filter: dropdown_from_options(ScaleFilter::options(), |v| v.label()),
@@ -1083,6 +1090,11 @@ impl EncoderControls {
             |a| a.label(),
             resolved.aq,
         );
+        let x264_visible = codec == EncoderCodec::LibX264;
+        self.x264_threads
+            .set_value(config.x264_threads.unwrap_or(0) as f64);
+        self.x264_threads.set_visible(x264_visible);
+        self.x264_threads_label.set_visible(x264_visible);
         set_dropdown_options(
             &self.color_space,
             &mut state.color_spaces,
@@ -1156,6 +1168,12 @@ impl EncoderControls {
             multipass: Some(multipass),
             lookahead: Some(self.lookahead.value().round() as i32),
             aq: Some(aq),
+            x264_threads: Some(
+                self.x264_threads
+                    .value()
+                    .round()
+                    .clamp(0.0, MAX_X264_THREADS as f64) as u32,
+            ),
             color_space: Some(color_space),
             color_range: Some(color_range),
             scale_filter: Some(scale_filter),
@@ -1191,9 +1209,12 @@ fn encoder_options_expander(
     controls.lookahead.set_hexpand(true);
     grid.attach(&controls.lookahead, 1, 5, 1, 1);
     attach_row(&grid, 6, "Adaptive quantization", &controls.aq);
-    attach_row(&grid, 7, "Color space", &controls.color_space);
-    attach_row(&grid, 8, "Color range", &controls.color_range);
-    attach_row(&grid, 9, "Scaling filter", &controls.scale_filter);
+    grid.attach(&controls.x264_threads_label, 0, 7, 1, 1);
+    controls.x264_threads.set_hexpand(true);
+    grid.attach(&controls.x264_threads, 1, 7, 1, 1);
+    attach_row(&grid, 8, "Color space", &controls.color_space);
+    attach_row(&grid, 9, "Color range", &controls.color_range);
+    attach_row(&grid, 10, "Scaling filter", &controls.scale_filter);
     expander.set_child(Some(&grid));
     content.append(&expander);
     controls

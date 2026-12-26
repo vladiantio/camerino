@@ -27,6 +27,7 @@ struct CamVideoConfig {
     multipass: c_int,
     lookahead: c_int,
     aq: c_int,
+    x264_threads: c_int,
     color_space: c_int,
     color_range: c_int,
 }
@@ -554,6 +555,7 @@ impl VideoEncoder {
             multipass: multipass_code(params.resolved.multipass),
             lookahead: params.resolved.lookahead,
             aq: aq_code(params.resolved.aq),
+            x264_threads: params.resolved.x264_threads as c_int,
             color_space: color_space_code(params.resolved.color_space),
             color_range: color_range_code(params.resolved.color_range),
         };
@@ -794,6 +796,7 @@ mod tests {
         let encoder_config = EncoderConfig {
             tune: Some(EncoderTune::None),
             b_frames: Some(2),
+            x264_threads: Some(2),
             color_space: Some(ColorSpace::Bt601),
             color_range: Some(ColorRange::Full),
             ..Default::default()

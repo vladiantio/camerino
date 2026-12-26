@@ -1049,6 +1049,17 @@ pub fn default_lookahead(codec: EncoderCodec) -> i32 {
     }
 }
 
+pub const MAX_X264_THREADS: u32 = 64;
+
+/// Default x264 thread count when `x264_threads` is unset or zero: reserve
+/// roughly half the logical CPUs for the UI/render loop.
+pub fn default_x264_threads() -> u32 {
+    let logical = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1);
+    ((logical / 2).max(1)) as u32
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EncoderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1066,6 +1077,8 @@ pub struct EncoderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aq: Option<EncoderAq>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x264_threads: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_space: Option<ColorSpace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_range: Option<ColorRange>,
@@ -1082,6 +1095,7 @@ pub struct ResolvedEncoderConfig {
     pub multipass: EncoderMultipass,
     pub lookahead: i32,
     pub aq: EncoderAq,
+    pub x264_threads: u32,
     pub color_space: ColorSpace,
     pub color_range: ColorRange,
     pub scale_filter: ScaleFilter,
@@ -1131,6 +1145,10 @@ impl EncoderConfig {
                 EncoderAq::Off
             },
         );
+        let x264_threads = match self.x264_threads {
+            Some(value) if (1..=MAX_X264_THREADS).contains(&value) => value,
+            _ => default_x264_threads(),
+        };
         ResolvedEncoderConfig {
             preset,
             tune,
@@ -1139,6 +1157,7 @@ impl EncoderConfig {
             multipass,
             lookahead,
             aq,
+            x264_threads,
             color_space: self.color_space.unwrap_or(ColorSpace::Bt709),
             color_range: self.color_range.unwrap_or(ColorRange::Limited),
             scale_filter: self.scale_filter.unwrap_or(ScaleFilter::Bicubic),
@@ -1162,6 +1181,16 @@ impl EncoderConfig {
                     "lookahead must be between {min} and {max} for {}",
                     codec.ffmpeg_name()
                 ));
+            }
+        }
+        if codec == EncoderCodec::LibX264 {
+            if let Some(value) = self.x264_threads {
+                if value > MAX_X264_THREADS {
+                    return Err(format!(
+                        "x264_threads must be between 0 and {MAX_X264_THREADS} for {}",
+                        codec.ffmpeg_name()
+                    ));
+                }
             }
         }
         Ok(())
@@ -2079,6 +2108,7 @@ mod tests {
         assert_eq!(resolved.multipass, EncoderMultipass::Disabled);
         assert_eq!(resolved.lookahead, -1);
         assert_eq!(resolved.aq, EncoderAq::Fast);
+        assert_eq!(resolved.x264_threads, default_x264_threads());
         assert_eq!(resolved.color_space, ColorSpace::Bt709);
         assert_eq!(resolved.color_range, ColorRange::Limited);
         assert_eq!(resolved.scale_filter, ScaleFilter::Bicubic);
@@ -2110,6 +2140,7 @@ mod tests {
             multipass: Some(EncoderMultipass::Fullres),
             lookahead: Some(24),
             aq: Some(EncoderAq::SpatialTemporal),
+            x264_threads: Some(12),
             color_space: Some(ColorSpace::Bt601),
             color_range: Some(ColorRange::Full),
             scale_filter: Some(ScaleFilter::Area),
@@ -2119,6 +2150,7 @@ mod tests {
         assert!(text.contains("encoder_profile = \"main\""));
         assert!(text.contains("b_frames = 4"));
         assert!(text.contains("aq = \"spatial_temporal\""));
+        assert!(text.contains("x264_threads = 12"));
         assert!(text.contains("color_space = \"bt601\""));
         assert!(text.contains("color_range = \"full\""));
         assert!(text.contains("scale_filter = \"area\""));
@@ -2144,6 +2176,25 @@ mod tests {
         profile.recording.encoder.b_frames = Some(16);
         profile.recording.encoder.lookahead = Some(-1);
         assert!(profile.validate().is_ok());
+        profile.recording.encoder.x264_threads = Some(0);
+        assert!(profile.validate().is_ok());
+        profile.recording.encoder.x264_threads = Some(MAX_X264_THREADS);
+        assert!(profile.validate().is_ok());
+        let auto = EncoderConfig {
+            x264_threads: Some(0),
+            ..Default::default()
+        }
+        .resolved(EncoderCodec::LibX264, EncoderOutput::Recording);
+        assert_eq!(auto.x264_threads, default_x264_threads());
+        let explicit = EncoderConfig {
+            x264_threads: Some(6),
+            ..Default::default()
+        }
+        .resolved(EncoderCodec::LibX264, EncoderOutput::Recording);
+        assert_eq!(explicit.x264_threads, 6);
+        profile.recording.encoder.x264_threads = Some(MAX_X264_THREADS + 1);
+        assert!(profile.validate().is_err());
+        profile.recording.encoder.x264_threads = Some(3);
         profile.recording.encoder.b_frames = Some(17);
         assert!(profile.validate().is_err());
         profile.recording.encoder.b_frames = Some(3);
@@ -2172,6 +2223,7 @@ mod tests {
             multipass: Some(EncoderMultipass::Fullres),
             lookahead: Some(-1),
             aq: Some(EncoderAq::Spatial),
+            x264_threads: Some(24),
             color_space: Some(ColorSpace::Bt601),
             color_range: Some(ColorRange::Full),
             scale_filter: Some(ScaleFilter::Area),
@@ -2184,6 +2236,7 @@ mod tests {
         assert_eq!(resolved.multipass, EncoderMultipass::Disabled);
         assert_eq!(resolved.lookahead, -1);
         assert_eq!(resolved.aq, EncoderAq::Fast);
+        assert_eq!(resolved.x264_threads, 24);
         assert_eq!(resolved.color_space, ColorSpace::Bt601);
         assert_eq!(resolved.color_range, ColorRange::Full);
         assert_eq!(resolved.scale_filter, ScaleFilter::Area);

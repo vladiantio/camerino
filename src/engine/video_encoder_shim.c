@@ -203,6 +203,9 @@ static int x264_create(CamVideoEncoder *enc, const CamVideoConfig *cfg, char *er
     if (cfg->lookahead >= 0) {
         param.rc.i_lookahead = cfg->lookahead;
     }
+    if (cfg->x264_threads > 0) {
+        param.i_threads = cfg->x264_threads;
+    }
     int bt709 = cfg->color_space == CAM_COLOR_SPACE_BT709;
     param.vui.i_colorprim = bt709 ? 1 : 6;
     param.vui.i_transfer = bt709 ? 1 : 6;
