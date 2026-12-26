@@ -169,6 +169,9 @@ static GLuint compile_shader(GLenum type, const char *src)
     return sh;
 }
 
+/* Fragment shaders must use highp: texture and canvas coordinates span
+ * thousands of pixels, while mediump (FP16) quantizes them to whole pixels,
+ * visibly shifting and blurring rendered content at canvas resolution. */
 static int init_shader(CamerinoGL *gl)
 {
     static const char *vs =
@@ -183,7 +186,7 @@ static int init_shader(CamerinoGL *gl)
         "  v_canvas = a_canvas;\n"
         "}\n";
     static const char *fs =
-        "precision mediump float;\n"
+        "precision highp float;\n"
         "uniform sampler2D u_tex;\n"
         "uniform vec2 u_tex_size;\n"
         "uniform vec2 u_crop_min;\n"
@@ -351,7 +354,7 @@ static int init_shape_shader(CamerinoGL *gl)
         "  v_canvas = a_canvas;\n"
         "}\n";
     static const char *fs =
-        "precision mediump float;\n"
+        "precision highp float;\n"
         "uniform vec2 u_center;\n"
         "uniform vec2 u_half;\n"
         "uniform vec4 u_color;\n"
@@ -423,7 +426,7 @@ static int init_yuv_shader(CamerinoGL *gl)
         "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
         "}\n";
     static const char *fs =
-        "precision mediump float;\n"
+        "precision highp float;\n"
         "uniform sampler2D u_tex;\n"
         "uniform vec2 u_src_size;\n"
         "uniform vec2 u_out_size;\n"
