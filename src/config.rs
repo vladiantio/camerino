@@ -402,6 +402,8 @@ pub struct SourcePlacement {
     #[serde(default = "default_opacity")]
     pub opacity: f32,
     #[serde(default)]
+    pub scale_filter: ScaleFilter,
+    #[serde(default)]
     pub bounds_mode: BoundsMode,
     #[serde(default)]
     pub bounds_align_x: HorizontalAlign,
@@ -449,6 +451,7 @@ impl SourcePlacement {
             crop_right: 0.0,
             crop_bottom: 0.0,
             opacity: 1.0,
+            scale_filter: ScaleFilter::Bilinear,
             bounds_mode: BoundsMode::Auto,
             bounds_align_x: HorizontalAlign::Center,
             bounds_align_y: VerticalAlign::Center,
@@ -993,11 +996,12 @@ impl ColorRange {
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ScaleFilter {
     Nearest,
     Area,
+    #[default]
     Bilinear,
     Bicubic,
 }
@@ -1466,6 +1470,7 @@ impl From<ProfileDe> for Profile {
                     crop_right: legacy.crop_right,
                     crop_bottom: legacy.crop_bottom,
                     opacity: legacy.opacity,
+                    scale_filter: ScaleFilter::Bilinear,
                     bounds_mode: BoundsMode::Auto,
                     bounds_align_x: HorizontalAlign::Center,
                     bounds_align_y: VerticalAlign::Center,
@@ -2459,6 +2464,7 @@ mod tests {
         assert!(placement.visible);
         assert!(!placement.locked);
         assert_eq!(placement.opacity, 1.0);
+        assert_eq!(placement.scale_filter, ScaleFilter::Bilinear);
         assert_eq!(placement.crop_left, 0.0);
         assert_eq!(placement.bounds_mode, BoundsMode::Auto);
         assert_eq!(placement.bounds_align_x, HorizontalAlign::Center);
@@ -2489,6 +2495,28 @@ h = 360.0
         let profile: Profile = toml::from_str(text).unwrap();
         assert_eq!(profile.scenes[0].placements.len(), 1);
         assert!(!profile.scenes[0].placements[0].locked);
+        assert_eq!(
+            profile.scenes[0].placements[0].scale_filter,
+            ScaleFilter::Bilinear
+        );
+    }
+
+    #[test]
+    fn placement_scale_filter_serializes_and_defaults_to_bilinear() {
+        let kind = SourceKind::SolidColor {
+            color: "#112233".into(),
+        };
+        let mut placement = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        assert_eq!(placement.scale_filter, ScaleFilter::Bilinear);
+        placement.scale_filter = ScaleFilter::Area;
+        let text = toml::to_string(&placement).unwrap();
+        assert!(text.contains("scale_filter = \"area\""));
+        let parsed: SourcePlacement = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, placement);
+
+        let legacy = "source_id = \"src-1\"\n";
+        let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.scale_filter, ScaleFilter::Bilinear);
     }
 
     #[test]

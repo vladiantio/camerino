@@ -12,6 +12,15 @@ pub const FLAG_FLIP: c_int = 4;
 pub const FLAG_OPAQUE: c_int = 8;
 pub const FLAG_COPY: c_int = 16;
 
+fn scale_filter_code(filter: ScaleFilter) -> c_int {
+    match filter {
+        ScaleFilter::Nearest => 0,
+        ScaleFilter::Area => 1,
+        ScaleFilter::Bilinear => 2,
+        ScaleFilter::Bicubic => 3,
+    }
+}
+
 /// Target format kind for `camerino_gl_target_new_format`: opaque RGB8.
 /// Exported as an X-like DRM format (no alpha) so `GtkGraphicsOffload` can
 /// hand it to the compositor directly instead of sampling it through GSK.
@@ -71,6 +80,25 @@ extern "C" {
         flags: c_int,
         scale: f32,
     );
+    fn camerino_gl_draw_texture_filtered(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        texture: u32,
+        tex_w: f32,
+        tex_h: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        scale_filter: c_int,
+    );
     fn camerino_gl_draw_target_ex(
         gl: *mut CamerinoGL,
         target: *mut CamerinoTarget,
@@ -86,6 +114,23 @@ extern "C" {
         opacity: f32,
         flags: c_int,
         scale: f32,
+    );
+    fn camerino_gl_draw_target_ex_filtered(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        source: *mut CamerinoTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        scale_filter: c_int,
     );
     fn camerino_gl_texture_create(
         gl: *mut CamerinoGL,
@@ -279,12 +324,7 @@ impl YuvFrameConverter {
             ColorRange::Limited => 0,
             ColorRange::Full => 1,
         };
-        let scale_filter = match self.spec.scale_filter {
-            ScaleFilter::Nearest => 0,
-            ScaleFilter::Area => 1,
-            ScaleFilter::Bilinear => 2,
-            ScaleFilter::Bicubic => 3,
-        };
+        let scale_filter = scale_filter_code(self.spec.scale_filter);
         let v_ptr = self.v.as_ref().map(|t| t.ptr).unwrap_or(ptr::null_mut());
         unsafe {
             camerino_gl_convert_yuv(
@@ -571,6 +611,49 @@ impl GlEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn draw_texture_filtered(
+        &self,
+        target: &GlTarget,
+        texture: u32,
+        tex_w: f32,
+        tex_h: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        scale_filter: ScaleFilter,
+    ) {
+        unsafe {
+            camerino_gl_draw_texture_filtered(
+                self.ptr,
+                target.ptr,
+                texture,
+                tex_w,
+                tex_h,
+                x,
+                y,
+                w,
+                h,
+                crop_l,
+                crop_t,
+                crop_r,
+                crop_b,
+                opacity,
+                flags,
+                scale,
+                scale_filter_code(scale_filter),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_target_ex(
         &self,
         target: &GlTarget,
@@ -591,6 +674,45 @@ impl GlEngine {
             camerino_gl_draw_target_ex(
                 self.ptr, target.ptr, source.ptr, x, y, w, h, crop_l, crop_t, crop_r, crop_b,
                 opacity, flags, scale,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_target_ex_filtered(
+        &self,
+        target: &GlTarget,
+        source: &GlTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        scale_filter: ScaleFilter,
+    ) {
+        unsafe {
+            camerino_gl_draw_target_ex_filtered(
+                self.ptr,
+                target.ptr,
+                source.ptr,
+                x,
+                y,
+                w,
+                h,
+                crop_l,
+                crop_t,
+                crop_r,
+                crop_b,
+                opacity,
+                flags,
+                scale,
+                scale_filter_code(scale_filter),
             );
         }
     }

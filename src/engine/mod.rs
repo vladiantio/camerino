@@ -3608,12 +3608,26 @@ impl Engine {
                         // Solid Color is a uniform 1x1 texture; bounds geometry uses
                         // the stored Auto size as its reference aspect, while the draw
                         // samples the full 1x1 texture into the computed rectangle.
-                        self.gl.draw_texture(
-                            target, *texture, 1.0, 1.0, visible.x, visible.y, visible.w, visible.h,
-                            0.0, 0.0, 0.0, 0.0, opacity, *flags, scale,
+                        self.gl.draw_texture_filtered(
+                            target,
+                            *texture,
+                            1.0,
+                            1.0,
+                            visible.x,
+                            visible.y,
+                            visible.w,
+                            visible.h,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            opacity,
+                            *flags,
+                            scale,
+                            placement.scale_filter,
                         );
                     } else {
-                        self.gl.draw_texture(
+                        self.gl.draw_texture_filtered(
                             target,
                             *texture,
                             *width as f32,
@@ -3629,6 +3643,7 @@ impl Engine {
                             opacity,
                             *flags,
                             scale,
+                            placement.scale_filter,
                         );
                     }
                 }
@@ -3644,7 +3659,7 @@ impl Engine {
                                 continue;
                             };
                             let visible = geometry.visible;
-                            self.gl.draw_target_ex(
+                            self.gl.draw_target_ex_filtered(
                                 target,
                                 &gpu.target,
                                 visible.x,
@@ -3658,6 +3673,7 @@ impl Engine {
                                 opacity,
                                 FLAG_FLIP | FLAG_PREMULT,
                                 scale,
+                                placement.scale_filter,
                             );
                         }
                     }
@@ -3873,6 +3889,140 @@ mod tests {
         gl.texture_destroy(red_tex);
         gl.texture_destroy(blue_tex);
         gl.texture_destroy(imported);
+    }
+
+    #[test]
+    fn placement_scale_filters_sample_and_clamp_to_crop() {
+        let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+            "/dev/dri/renderD129"
+        } else {
+            "/dev/dri/renderD128"
+        };
+        let Ok(gl) = GlEngine::new(render_node) else {
+            return;
+        };
+        gl.make_current();
+        let red_blue = [
+            255u8, 0, 0, 255, //
+            0, 0, 255, 255,
+        ];
+        let tex = gl.texture_create(2, 1, &red_blue);
+        let dst = gl.target_new(4, 1);
+        let render = |scale_filter: ScaleFilter| {
+            gl.bind_target(Some(&dst));
+            gl.clear(0.0, 0.0, 0.0, 1.0);
+            gl.draw_texture_filtered(
+                &dst,
+                tex,
+                2.0,
+                1.0,
+                0.0,
+                0.0,
+                4.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                FLAG_OPAQUE,
+                1.0,
+                scale_filter,
+            );
+            let mut buf = vec![0u8; 4 * 4];
+            assert!(gl.read_target(&dst, &mut buf));
+            buf
+        };
+        let nearest = render(ScaleFilter::Nearest);
+        assert!(
+            nearest[0] > 200 && nearest[2] < 50,
+            "nearest left {nearest:?}"
+        );
+        assert!(
+            nearest[8] < 50 && nearest[10] > 200,
+            "nearest right {nearest:?}"
+        );
+        let bilinear = render(ScaleFilter::Bilinear);
+        assert!(
+            bilinear[4] > 20 && bilinear[6] > 20,
+            "bilinear left blend {bilinear:?}"
+        );
+        assert!(
+            bilinear[8] > 20 && bilinear[10] > 20,
+            "bilinear right blend {bilinear:?}"
+        );
+        let area_dst = gl.target_new(1, 1);
+        gl.bind_target(Some(&area_dst));
+        gl.clear(0.0, 0.0, 0.0, 1.0);
+        gl.draw_texture_filtered(
+            &area_dst,
+            tex,
+            2.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_OPAQUE,
+            1.0,
+            ScaleFilter::Area,
+        );
+        let mut area = vec![0u8; 4];
+        assert!(gl.read_target(&area_dst, &mut area));
+        assert!(
+            area[0] > 100 && area[2] > 100,
+            "area should average red and blue {area:?}"
+        );
+
+        let red_green_blue = [
+            255u8, 0, 0, 255, //
+            0, 255, 0, 255, //
+            0, 0, 255, 255,
+        ];
+        let crop_tex = gl.texture_create(3, 1, &red_green_blue);
+        let wide = gl.target_new(6, 1);
+        for scale_filter in [
+            ScaleFilter::Nearest,
+            ScaleFilter::Area,
+            ScaleFilter::Bilinear,
+            ScaleFilter::Bicubic,
+        ] {
+            gl.bind_target(Some(&wide));
+            gl.clear(0.0, 0.0, 0.0, 1.0);
+            gl.draw_texture_filtered(
+                &wide,
+                crop_tex,
+                3.0,
+                1.0,
+                0.0,
+                0.0,
+                6.0,
+                1.0,
+                1.0,
+                0.0,
+                1.0,
+                0.0,
+                1.0,
+                FLAG_OPAQUE,
+                1.0,
+                scale_filter,
+            );
+            let mut buf = vec![0u8; 6 * 4];
+            assert!(gl.read_target(&wide, &mut buf));
+            for pixel in buf.as_chunks::<4>().0 {
+                assert!(
+                    pixel[0] < 10 && pixel[2] < 10 && pixel[1] > 245,
+                    "{scale_filter:?} leaked outside crop: {pixel:?}"
+                );
+            }
+        }
+        gl.texture_destroy(tex);
+        gl.texture_destroy(crop_tex);
     }
 
     #[test]

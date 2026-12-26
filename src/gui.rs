@@ -1828,6 +1828,44 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     }
     ui.inspector_box.append(&crop_grid);
 
+    // Scaling filter
+    let filter_grid = helper_grid();
+    let filter_dropdown = dropdown_from_options(ScaleFilter::options(), |v| v.label());
+    let filter_idx = ScaleFilter::options()
+        .iter()
+        .position(|f| *f == placement.scale_filter)
+        .unwrap_or_else(|| {
+            ScaleFilter::options()
+                .iter()
+                .position(|f| *f == ScaleFilter::default())
+                .unwrap_or(0)
+        }) as u32;
+    filter_dropdown.set_selected(filter_idx);
+    if matches!(&src.kind, SourceKind::SolidColor { .. }) {
+        filter_dropdown.set_sensitive(false);
+        filter_dropdown.set_tooltip_text(Some(
+            "Solid Color is uniform; the scaling filter has no effect",
+        ));
+    }
+    attach_row(&filter_grid, 0, "Scaling filter", &filter_dropdown);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        filter_dropdown.connect_selected_notify(move |dropdown| {
+            let Some(new_filter) = ScaleFilter::options()
+                .get(dropdown.selected() as usize)
+                .copied()
+            else {
+                return;
+            };
+            let mut app = app_rc.borrow_mut();
+            if update_placement(&mut app, &id, |p| p.scale_filter = new_filter) {
+                app.apply_live("Change Scaling Filter", None);
+            }
+        });
+    }
+    ui.inspector_box.append(&filter_grid);
+
     let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
     ui.inspector_box.append(&sep);
 

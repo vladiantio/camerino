@@ -79,6 +79,11 @@ struct CamerinoGL {
     GLint u_opacity;
     GLint u_premult;
     GLint u_opaque;
+    GLint u_tex_size;
+    GLint u_crop_min;
+    GLint u_crop_max;
+    GLint u_footprint;
+    GLint u_filter;
     GLuint vbo;
     GLuint yuv_prog;
     GLint yuv_a_pos;
@@ -160,13 +165,95 @@ static int init_shader(CamerinoGL *gl)
     static const char *fs =
         "precision mediump float;\n"
         "uniform sampler2D u_tex;\n"
+        "uniform vec2 u_tex_size;\n"
+        "uniform vec2 u_crop_min;\n"
+        "uniform vec2 u_crop_max;\n"
+        "uniform vec2 u_footprint;\n"
+        "uniform int u_filter;\n"
         "uniform float u_swizzle;\n"
         "uniform float u_opacity;\n"
         "uniform float u_premult;\n"
         "uniform float u_opaque;\n"
         "varying vec2 v_uv;\n"
+        "vec4 sample_tex(vec2 p) {\n"
+        "  return texture2D(u_tex, p / u_tex_size);\n"
+        "}\n"
+        "vec4 sample_tap(vec2 p) {\n"
+        "  return sample_tex(clamp(p, u_crop_min, u_crop_max));\n"
+        "}\n"
+        "vec4 sample_nearest(vec2 p) {\n"
+        "  vec2 c = clamp(p, u_crop_min, u_crop_max);\n"
+        "  return sample_tex(floor(c) + 0.5);\n"
+        "}\n"
+        "vec4 sample_area(vec2 p) {\n"
+        "  if (u_footprint.x < 1.0 || u_footprint.y < 1.0) {\n"
+        "    return sample_tap(p);\n"
+        "  }\n"
+        "  float nx = clamp(ceil(u_footprint.x), 1.0, 3.0);\n"
+        "  float ny = clamp(ceil(u_footprint.y), 1.0, 3.0);\n"
+        "  vec2 origin = p - u_footprint * 0.5;\n"
+        "  vec4 sum = vec4(0.0);\n"
+        "  for (int j = 0; j < 3; j++) {\n"
+        "    if (float(j) < ny) {\n"
+        "      for (int i = 0; i < 3; i++) {\n"
+        "        if (float(i) < nx) {\n"
+        "          vec2 q = origin + vec2((float(i) + 0.5) * u_footprint.x / nx,\n"
+        "                                 (float(j) + 0.5) * u_footprint.y / ny);\n"
+        "          sum += sample_tap(q);\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  return sum / (nx * ny);\n"
+        "}\n"
+        "vec4 sample_bicubic(vec2 p) {\n"
+        "  vec2 g = p - 0.5;\n"
+        "  vec2 b = floor(g);\n"
+        "  vec2 f = g - b;\n"
+        "  float fx2 = f.x * f.x;\n"
+        "  float fx3 = fx2 * f.x;\n"
+        "  float fy2 = f.y * f.y;\n"
+        "  float fy3 = fy2 * f.y;\n"
+        "  float wx0 = -0.5 * fx3 + fx2 - 0.5 * f.x;\n"
+        "  float wx1 = 1.5 * fx3 - 2.5 * fx2 + 1.0;\n"
+        "  float wx2 = -1.5 * fx3 + 2.0 * fx2 + 0.5 * f.x;\n"
+        "  float wx3 = 0.5 * fx3 - 0.5 * fx2;\n"
+        "  float wy0 = -0.5 * fy3 + fy2 - 0.5 * f.y;\n"
+        "  float wy1 = 1.5 * fy3 - 2.5 * fy2 + 1.0;\n"
+        "  float wy2 = -1.5 * fy3 + 2.0 * fy2 + 0.5 * f.y;\n"
+        "  float wy3 = 0.5 * fy3 - 0.5 * fy2;\n"
+        "  float x0 = b.x - 0.5;\n"
+        "  float y0 = b.y - 0.5;\n"
+        "  vec4 row0 = sample_tap(vec2(x0, y0)) * wx0\n"
+        "            + sample_tap(vec2(x0 + 1.0, y0)) * wx1\n"
+        "            + sample_tap(vec2(x0 + 2.0, y0)) * wx2\n"
+        "            + sample_tap(vec2(x0 + 3.0, y0)) * wx3;\n"
+        "  vec4 row1 = sample_tap(vec2(x0, y0 + 1.0)) * wx0\n"
+        "            + sample_tap(vec2(x0 + 1.0, y0 + 1.0)) * wx1\n"
+        "            + sample_tap(vec2(x0 + 2.0, y0 + 1.0)) * wx2\n"
+        "            + sample_tap(vec2(x0 + 3.0, y0 + 1.0)) * wx3;\n"
+        "  vec4 row2 = sample_tap(vec2(x0, y0 + 2.0)) * wx0\n"
+        "            + sample_tap(vec2(x0 + 1.0, y0 + 2.0)) * wx1\n"
+        "            + sample_tap(vec2(x0 + 2.0, y0 + 2.0)) * wx2\n"
+        "            + sample_tap(vec2(x0 + 3.0, y0 + 2.0)) * wx3;\n"
+        "  vec4 row3 = sample_tap(vec2(x0, y0 + 3.0)) * wx0\n"
+        "            + sample_tap(vec2(x0 + 1.0, y0 + 3.0)) * wx1\n"
+        "            + sample_tap(vec2(x0 + 2.0, y0 + 3.0)) * wx2\n"
+        "            + sample_tap(vec2(x0 + 3.0, y0 + 3.0)) * wx3;\n"
+        "  return row0 * wy0 + row1 * wy1 + row2 * wy2 + row3 * wy3;\n"
+        "}\n"
         "void main() {\n"
-        "  vec4 c = texture2D(u_tex, v_uv);\n"
+        "  vec2 p = v_uv * u_tex_size;\n"
+        "  vec4 c;\n"
+        "  if (u_filter == 0) {\n"
+        "    c = sample_nearest(p);\n"
+        "  } else if (u_filter == 1) {\n"
+        "    c = sample_area(p);\n"
+        "  } else if (u_filter == 3) {\n"
+        "    c = sample_bicubic(p);\n"
+        "  } else {\n"
+        "    c = sample_tap(p);\n"
+        "  }\n"
         "  c.rgb = mix(c.rgb, c.bgr, u_swizzle);\n"
         "  c.a = mix(c.a, 1.0, u_opaque);\n"
         "  c.a *= u_opacity;\n"
@@ -204,6 +291,11 @@ static int init_shader(CamerinoGL *gl)
     gl->u_opacity = glGetUniformLocation(gl->prog, "u_opacity");
     gl->u_premult = glGetUniformLocation(gl->prog, "u_premult");
     gl->u_opaque = glGetUniformLocation(gl->prog, "u_opaque");
+    gl->u_tex_size = glGetUniformLocation(gl->prog, "u_tex_size");
+    gl->u_crop_min = glGetUniformLocation(gl->prog, "u_crop_min");
+    gl->u_crop_max = glGetUniformLocation(gl->prog, "u_crop_max");
+    gl->u_footprint = glGetUniformLocation(gl->prog, "u_footprint");
+    gl->u_filter = glGetUniformLocation(gl->prog, "u_filter");
     glGenBuffers(1, &gl->vbo);
     return 1;
 }
@@ -688,7 +780,7 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
                       float x, float y, float w, float h,
                       float crop_l, float crop_t, float crop_r, float crop_b,
                       float opacity, float swizzle, float premult, float opaque, int flip,
-                      int copy, float scale)
+                      int copy, float scale, int scale_filter)
 {
     if (!target || target->w <= 0 || target->h <= 0)
         return;
@@ -711,6 +803,20 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     float sy1 = tex_h - crop_b;
     if (sx1 <= sx0) sx1 = sx0 + 1.0f;
     if (sy1 <= sy0) sy1 = sy0 + 1.0f;
+    float mid_x = (sx0 + sx1) * 0.5f;
+    float mid_y = (sy0 + sy1) * 0.5f;
+    float clamp_min_x = (sx0 + 0.5f < mid_x) ? sx0 + 0.5f : mid_x;
+    float clamp_max_x = (sx1 - 0.5f > mid_x) ? sx1 - 0.5f : mid_x;
+    float clamp_min_y = (sy0 + 0.5f < mid_y) ? sy0 + 0.5f : mid_y;
+    float clamp_max_y = (sy1 - 0.5f > mid_y) ? sy1 - 0.5f : mid_y;
+    float dest_w = w * scale;
+    float dest_h = h * scale;
+    if (dest_w < 0.0f) dest_w = -dest_w;
+    if (dest_h < 0.0f) dest_h = -dest_h;
+    float footprint_x = dest_w > 0.0f ? (sx1 - sx0) / dest_w : 1.0f;
+    float footprint_y = dest_h > 0.0f ? (sy1 - sy0) / dest_h : 1.0f;
+    if (scale_filter < CAM_SCALE_NEAREST || scale_filter > CAM_SCALE_BICUBIC)
+        scale_filter = CAM_SCALE_BILINEAR;
     float u0 = sx0 / tex_w;
     float u1 = sx1 / tex_w;
     float v_top = flip ? 1.0f - (sy0 / tex_h) : (sy0 / tex_h);
@@ -733,11 +839,17 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    GLenum sample_filter = (scale_filter == CAM_SCALE_NEAREST) ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, sample_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, sample_filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glUniform1i(gl->u_tex, 0);
+    glUniform2f(gl->u_tex_size, tex_w, tex_h);
+    glUniform2f(gl->u_crop_min, clamp_min_x, clamp_min_y);
+    glUniform2f(gl->u_crop_max, clamp_max_x, clamp_max_y);
+    glUniform2f(gl->u_footprint, footprint_x, footprint_y);
+    glUniform1i(gl->u_filter, scale_filter);
     glUniform1f(gl->u_swizzle, swizzle);
     glUniform1f(gl->u_opacity, opacity);
     glUniform1f(gl->u_premult, premult);
@@ -758,11 +870,11 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     glDisable(GL_BLEND);
 }
 
-void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
-                              uint32_t texture, float tex_w, float tex_h,
-                              float x, float y, float w, float h,
-                              float crop_l, float crop_t, float crop_r, float crop_b,
-                              float opacity, int flags, float scale)
+void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
+                                       uint32_t texture, float tex_w, float tex_h,
+                                       float x, float y, float w, float h,
+                                       float crop_l, float crop_t, float crop_r, float crop_b,
+                                       float opacity, int flags, float scale, int scale_filter)
 {
     (void)gl;
     draw_quad(gl, target, texture, tex_w, tex_h, x, y, w, h, crop_l, crop_t, crop_r, crop_b,
@@ -772,7 +884,18 @@ void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
               (flags & CAM_FLAG_OPAQUE) ? 1.0f : 0.0f,
               (flags & CAM_FLAG_FLIP) ? 1 : 0,
               (flags & CAM_FLAG_COPY) ? 1 : 0,
-              scale);
+              scale, scale_filter);
+}
+
+void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
+                              uint32_t texture, float tex_w, float tex_h,
+                              float x, float y, float w, float h,
+                              float crop_l, float crop_t, float crop_r, float crop_b,
+                              float opacity, int flags, float scale)
+{
+    camerino_gl_draw_texture_filtered(gl, target, texture, tex_w, tex_h, x, y, w, h,
+                                      crop_l, crop_t, crop_r, crop_b, opacity, flags, scale,
+                                      CAM_SCALE_BILINEAR);
 }
 
 void camerino_gl_draw_target(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
@@ -782,13 +905,14 @@ void camerino_gl_draw_target(CamerinoGL *gl, CamerinoTarget *target, CamerinoTar
         return;
     draw_quad(gl, target, source->tex, (float)source->w, (float)source->h,
               x, y, w, h, 0.0f, 0.0f, 0.0f, 0.0f, opacity,
-              0.0f, 0.0f, 1.0f, 1, 0, scale);
+              0.0f, 0.0f, 1.0f, 1, 0, scale, CAM_SCALE_BILINEAR);
 }
 
-void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
-                                float x, float y, float w, float h,
-                                float crop_l, float crop_t, float crop_r, float crop_b,
-                                float opacity, int flags, float scale)
+void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
+                                         CamerinoTarget *source,
+                                         float x, float y, float w, float h,
+                                         float crop_l, float crop_t, float crop_r, float crop_b,
+                                         float opacity, int flags, float scale, int scale_filter)
 {
     if (!source)
         return;
@@ -799,7 +923,17 @@ void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, Camerino
               (flags & CAM_FLAG_OPAQUE) ? 1.0f : 0.0f,
               (flags & CAM_FLAG_FLIP) ? 1 : 0,
               (flags & CAM_FLAG_COPY) ? 1 : 0,
-              scale);
+              scale, scale_filter);
+}
+
+void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
+                                float x, float y, float w, float h,
+                                float crop_l, float crop_t, float crop_r, float crop_b,
+                                float opacity, int flags, float scale)
+{
+    camerino_gl_draw_target_ex_filtered(gl, target, source, x, y, w, h,
+                                        crop_l, crop_t, crop_r, crop_b, opacity, flags, scale,
+                                        CAM_SCALE_BILINEAR);
 }
 
 uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pixels)

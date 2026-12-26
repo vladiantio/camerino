@@ -58,12 +58,22 @@ void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
                               float x, float y, float w, float h,
                               float crop_l, float crop_t, float crop_r, float crop_b,
                               float opacity, int flags, float scale);
+void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
+                                       uint32_t texture, float tex_w, float tex_h,
+                                       float x, float y, float w, float h,
+                                       float crop_l, float crop_t, float crop_r, float crop_b,
+                                       float opacity, int flags, float scale, int scale_filter);
 void camerino_gl_draw_target(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
                              float x, float y, float w, float h, float opacity, float scale);
 void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
                                 float x, float y, float w, float h,
                                 float crop_l, float crop_t, float crop_r, float crop_b,
                                 float opacity, int flags, float scale);
+void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
+                                         CamerinoTarget *source,
+                                         float x, float y, float w, float h,
+                                         float crop_l, float crop_t, float crop_r, float crop_b,
+                                         float opacity, int flags, float scale, int scale_filter);
 
 uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pixels);
 void camerino_gl_texture_update(CamerinoGL *gl, uint32_t texture, int w, int h, const void *pixels);

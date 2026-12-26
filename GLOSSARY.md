@@ -18,8 +18,12 @@ A reusable visual element defined in a Profile, shared by every Source Placement
 _Avoid_: Input, audio source (for visual elements)
 
 **Source Placement**:
-The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility, lock, bounds and layer order.
+The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility, lock, bounds, scaling filter and layer order.
 _Avoid_: Scene item, source instance, clone
+
+**Scaling Filter**:
+The sampling method used when a Source Placement scales its Source into a Scene (Nearest, Area, Bilinear or Bicubic). The same names apply to the Canvas→Output scaling filter configured per Output encoder.
+_Avoid_: Scale mode
 
 **Lock**:
 A Source Placement state that prevents selecting, dragging and resizing it on the Canvas while still allowing it to be selected and edited from the Sources list and Inspector. It does not affect rendering, snapping, visibility or Outputs.
