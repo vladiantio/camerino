@@ -1,5 +1,6 @@
 use crate::config::{
-    recording_directory, EncoderCodec, EncoderConfig, EncoderOutput, Profile, RecordingConfig,
+    recording_directory, ColorRange, ColorSpace, EncoderCodec, EncoderConfig, EncoderOutput,
+    Profile, RecordingConfig,
 };
 use crate::engine::aac::AacEncoder;
 use crate::engine::frame::VideoFrame;
@@ -157,6 +158,8 @@ pub struct VideoSpec {
     pub keyframe_seconds: u32,
     pub encoder: EncoderConfig,
     pub output: EncoderOutput,
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
 }
 
 impl VideoSpec {
@@ -175,6 +178,8 @@ impl VideoSpec {
             keyframe_seconds: stream.keyframe_seconds.max(1),
             encoder: stream.encoder.clone(),
             output: EncoderOutput::Streaming,
+            color_space: profile.color_space,
+            color_range: profile.color_range,
         }
     }
 
@@ -193,6 +198,8 @@ impl VideoSpec {
             keyframe_seconds: 2,
             encoder: rec.encoder.clone(),
             output: EncoderOutput::Recording,
+            color_space: profile.color_space,
+            color_range: profile.color_range,
         }
     }
 
@@ -206,8 +213,8 @@ impl VideoSpec {
         YuvConversionSpec {
             width: self.out_w,
             height: self.out_h,
-            color_space: resolved.color_space,
-            color_range: resolved.color_range,
+            color_space: self.color_space,
+            color_range: self.color_range,
             scale_filter: resolved.scale_filter,
         }
     }
@@ -374,6 +381,8 @@ impl SharedVideoEncoder {
             bitrate_kbps: spec.bitrate_kbps,
             cq: spec.cq,
             keyframe_seconds: spec.keyframe_seconds,
+            color_space: spec.color_space,
+            color_range: spec.color_range,
             resolved,
         };
         let sinks = Arc::new(Mutex::new(Fanout {
@@ -1263,14 +1272,17 @@ mod tests {
         assert_eq!(spec.conversion().color_range, ColorRange::Limited);
 
         profile.stream.codec = "libx264".to_string();
-        profile.stream.encoder.color_space = Some(ColorSpace::Bt601);
-        profile.stream.encoder.color_range = Some(ColorRange::Full);
+        profile.color_space = ColorSpace::Bt601;
+        profile.color_range = ColorRange::Full;
         profile.stream.encoder.scale_filter = Some(ScaleFilter::Area);
         let spec = VideoSpec::for_stream(&profile);
         let spec_conversion = spec.conversion();
         assert_eq!(spec_conversion.color_space, ColorSpace::Bt601);
         assert_eq!(spec_conversion.color_range, ColorRange::Full);
         assert_eq!(spec_conversion.scale_filter, ScaleFilter::Area);
+        let recording_conversion = VideoSpec::for_recording(&profile).conversion();
+        assert_eq!(recording_conversion.color_space, ColorSpace::Bt601);
+        assert_eq!(recording_conversion.color_range, ColorRange::Full);
     }
 
     #[test]
@@ -1342,8 +1354,8 @@ mod tests {
         profile.recording.height = 720;
         profile.recording.fps = 30;
         profile.recording.cq = 24;
-        profile.recording.encoder.color_space = Some(ColorSpace::Bt601);
-        profile.recording.encoder.color_range = Some(ColorRange::Full);
+        profile.color_space = ColorSpace::Bt601;
+        profile.color_range = ColorRange::Full;
 
         let spec = VideoSpec::for_recording(&profile);
         assert_eq!(spec.output, EncoderOutput::Recording);
@@ -1586,6 +1598,8 @@ mod tests {
             keyframe_seconds: 1,
             encoder: EncoderConfig::default(),
             output: EncoderOutput::Streaming,
+            color_space: ColorSpace::Bt709,
+            color_range: ColorRange::Limited,
         }
     }
 
@@ -2418,10 +2432,10 @@ mod tests {
             let mut spec = shared_test_spec();
             spec.codec = codec.to_string();
             let check_color = options.is_some();
-            if let Some(mut options) = options {
-                options.color_space = Some(ColorSpace::Bt601);
-                options.color_range = Some(ColorRange::Full);
+            if let Some(options) = options {
                 spec.encoder = options;
+                spec.color_space = ColorSpace::Bt601;
+                spec.color_range = ColorRange::Full;
             }
             let codec_kind = EncoderCodec::from_id(&spec.codec);
             let resolved = spec.encoder.resolved(codec_kind, EncoderOutput::Streaming);
@@ -2433,6 +2447,8 @@ mod tests {
                 bitrate_kbps: spec.bitrate_kbps,
                 cq: spec.cq,
                 keyframe_seconds: spec.keyframe_seconds,
+                color_space: spec.color_space,
+                color_range: spec.color_range,
                 resolved,
             };
             let mut encoder = VideoEncoder::new(&params).unwrap();

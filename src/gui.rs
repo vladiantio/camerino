@@ -1024,8 +1024,6 @@ struct EncoderControlState {
     profiles: Vec<EncoderProfile>,
     multipasses: Vec<EncoderMultipass>,
     aqs: Vec<EncoderAq>,
-    color_spaces: Vec<ColorSpace>,
-    color_ranges: Vec<ColorRange>,
     scale_filters: Vec<ScaleFilter>,
 }
 
@@ -1042,8 +1040,6 @@ struct EncoderControls {
     aq: gtk4::DropDown,
     x264_threads: gtk4::SpinButton,
     x264_threads_label: gtk4::Label,
-    color_space: gtk4::DropDown,
-    color_range: gtk4::DropDown,
     scale_filter: gtk4::DropDown,
     state: Rc<RefCell<EncoderControlState>>,
 }
@@ -1100,8 +1096,6 @@ impl EncoderControls {
             aq: dropdown_from_options(aqs, |a| a.label()),
             x264_threads: spin_new(0.0, MAX_X264_THREADS as f64, 1.0, 0),
             x264_threads_label,
-            color_space: dropdown_from_options(ColorSpace::options(), |v| v.label()),
-            color_range: dropdown_from_options(ColorRange::options(), |v| v.label()),
             scale_filter: dropdown_from_options(ScaleFilter::options(), |v| v.label()),
             state: Rc::new(RefCell::new(EncoderControlState {
                 presets: presets.to_vec(),
@@ -1109,8 +1103,6 @@ impl EncoderControls {
                 profiles: profiles.to_vec(),
                 multipasses: multipasses.to_vec(),
                 aqs: aqs.to_vec(),
-                color_spaces: ColorSpace::options().to_vec(),
-                color_ranges: ColorRange::options().to_vec(),
                 scale_filters: ScaleFilter::options().to_vec(),
             })),
         };
@@ -1186,20 +1178,6 @@ impl EncoderControls {
         self.x264_threads.set_visible(x264_visible);
         self.x264_threads_label.set_visible(x264_visible);
         set_dropdown_options(
-            &self.color_space,
-            &mut state.color_spaces,
-            ColorSpace::options(),
-            |v| v.label(),
-            resolved.color_space,
-        );
-        set_dropdown_options(
-            &self.color_range,
-            &mut state.color_ranges,
-            ColorRange::options(),
-            |v| v.label(),
-            resolved.color_range,
-        );
-        set_dropdown_options(
             &self.scale_filter,
             &mut state.scale_filters,
             ScaleFilter::options(),
@@ -1235,16 +1213,6 @@ impl EncoderControls {
             .get(self.aq.selected() as usize)
             .copied()
             .unwrap_or(EncoderAq::Off);
-        let color_space = state
-            .color_spaces
-            .get(self.color_space.selected() as usize)
-            .copied()
-            .unwrap_or(ColorSpace::Bt709);
-        let color_range = state
-            .color_ranges
-            .get(self.color_range.selected() as usize)
-            .copied()
-            .unwrap_or(ColorRange::Limited);
         let scale_filter = state
             .scale_filters
             .get(self.scale_filter.selected() as usize)
@@ -1264,8 +1232,8 @@ impl EncoderControls {
                     .round()
                     .clamp(0.0, MAX_X264_THREADS as f64) as u32,
             ),
-            color_space: Some(color_space),
-            color_range: Some(color_range),
+            color_space: None,
+            color_range: None,
             scale_filter: Some(scale_filter),
         }
     }
@@ -1302,9 +1270,7 @@ fn encoder_options_expander(
     grid.attach(&controls.x264_threads_label, 0, 7, 1, 1);
     controls.x264_threads.set_hexpand(true);
     grid.attach(&controls.x264_threads, 1, 7, 1, 1);
-    attach_row(&grid, 8, "Color space", &controls.color_space);
-    attach_row(&grid, 9, "Color range", &controls.color_range);
-    attach_row(&grid, 10, "Scaling filter", &controls.scale_filter);
+    attach_row(&grid, 8, "Scaling filter", &controls.scale_filter);
     expander.set_child(Some(&grid));
     content.append(&expander);
     controls
@@ -4173,6 +4139,36 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     attach_row(&canvas_grid, 2, "FPS", &cfps);
     content.append(&canvas_grid);
 
+    // Output color (shared by Recording and Streaming)
+    let color_title = gtk4::Label::new(Some("Output color"));
+    color_title.add_css_class("heading");
+    color_title.set_xalign(0.0);
+    content.append(&color_title);
+    let color_grid = helper_grid();
+    let out_color_space = dropdown_from_options(ColorSpace::options(), |v| v.label());
+    let out_color_space_idx = ColorSpace::options()
+        .iter()
+        .position(|value| *value == profile.color_space)
+        .unwrap_or(0);
+    out_color_space.set_selected(out_color_space_idx as u32);
+    attach_row(&color_grid, 0, "Color space", &out_color_space);
+    let out_color_range = dropdown_from_options(ColorRange::options(), |v| v.label());
+    let out_color_range_idx = ColorRange::options()
+        .iter()
+        .position(|value| *value == profile.color_range)
+        .unwrap_or(0);
+    out_color_range.set_selected(out_color_range_idx as u32);
+    attach_row(&color_grid, 1, "Color range", &out_color_range);
+    let color_note = gtk4::Label::new(Some(
+        "Shared by Recording and Streaming for GPU conversion and bitstream color metadata.",
+    ));
+    color_note.set_xalign(0.0);
+    color_note.set_hexpand(true);
+    color_note.set_wrap(true);
+    color_note.add_css_class("dim-label");
+    color_grid.attach(&color_note, 0, 2, 2, 1);
+    content.append(&color_grid);
+
     // Recording
     let rec_title = gtk4::Label::new(Some("Recording"));
     rec_title.add_css_class("heading");
@@ -4705,6 +4701,8 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let snap_distance = snap_distance.clone();
         let rec_encoder_controls = rec_encoder_controls.clone();
         let st_encoder_controls = st_encoder_controls.clone();
+        let out_color_space = out_color_space.clone();
+        let out_color_range = out_color_range.clone();
         apply_btn.connect_clicked(move |_| {
             let active = outputs_active(&app_rc);
             let new_canvas = (cw.value() as u32, ch.value() as u32, cfps.value() as u32);
@@ -4738,6 +4736,10 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.profile.canvas.width = new_canvas.0.max(160);
             app.profile.canvas.height = new_canvas.1.max(90);
             app.profile.canvas.fps = new_canvas.2.max(1);
+            let color_space_idx = out_color_space.selected() as usize % ColorSpace::options().len();
+            app.profile.color_space = ColorSpace::options()[color_space_idx];
+            let color_range_idx = out_color_range.selected() as usize % ColorRange::options().len();
+            app.profile.color_range = ColorRange::options()[color_range_idx];
             app.profile.recording.directory = dir_entry.text().to_string();
             app.profile.recording.filename_pattern = pattern_entry.text().to_string();
             app.profile.recording.codec =

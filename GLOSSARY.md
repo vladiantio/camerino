@@ -144,6 +144,10 @@ Output that stores the composed signal in a local fragmented MP4 file.
 **Stream**:
 Output that sends the composed signal to a remote server over RTMP(S).
 
+**Output Color**:
+The Color Space and Color Range shared by every Output of a Profile, used when converting Canvas frames to YUV and tagging the encoded bitstream. Configured once at the Profile level and shown in Preferences under **Output color**.
+_Avoid_: per-Output color settings
+
 **Stream Reconnection**:
 The automatic recovery of a Stream after its remote server connection is lost, during which the Stream stays active until stopped.
 _Avoid_: auto-reconnect, stream retry

@@ -85,6 +85,8 @@ pub struct EncoderParams {
     pub bitrate_kbps: u32,
     pub cq: Option<u32>,
     pub keyframe_seconds: u32,
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
     pub resolved: ResolvedEncoderConfig,
 }
 
@@ -556,8 +558,8 @@ impl VideoEncoder {
             lookahead: params.resolved.lookahead,
             aq: aq_code(params.resolved.aq),
             x264_threads: params.resolved.x264_threads as c_int,
-            color_space: color_space_code(params.resolved.color_space),
-            color_range: color_range_code(params.resolved.color_range),
+            color_space: color_space_code(params.color_space),
+            color_range: color_range_code(params.color_range),
         };
         let mut err = [0 as c_char; 512];
         let handle = unsafe { cam_video_encoder_create(&cfg, err.as_mut_ptr(), err.len()) };
@@ -797,8 +799,6 @@ mod tests {
             tune: Some(EncoderTune::None),
             b_frames: Some(2),
             x264_threads: Some(2),
-            color_space: Some(ColorSpace::Bt601),
-            color_range: Some(ColorRange::Full),
             ..Default::default()
         };
         let resolved = encoder_config.resolved(EncoderCodec::LibX264, EncoderOutput::Streaming);
@@ -810,6 +810,8 @@ mod tests {
             bitrate_kbps: 500,
             cq: None,
             keyframe_seconds: 1,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Full,
             resolved,
         };
         let mut encoder = VideoEncoder::new(&params).unwrap();
@@ -898,6 +900,8 @@ mod tests {
                 bitrate_kbps: 0,
                 cq: Some(25),
                 keyframe_seconds: 1,
+                color_space: ColorSpace::Bt709,
+                color_range: ColorRange::Limited,
                 resolved,
             };
             let mut encoder =
@@ -956,6 +960,8 @@ mod tests {
             bitrate_kbps: 0,
             cq: Some(52),
             keyframe_seconds: 1,
+            color_space: ColorSpace::Bt709,
+            color_range: ColorRange::Limited,
             resolved: EncoderConfig::default()
                 .resolved(EncoderCodec::LibX264, EncoderOutput::Recording),
         });
@@ -986,7 +992,6 @@ mod tests {
             tune: Some(EncoderTune::None),
             b_frames: Some(0),
             x264_threads: Some(2),
-            color_range: Some(ColorRange::Full),
             ..Default::default()
         };
         let resolved = encoder_config.resolved(EncoderCodec::LibX264, EncoderOutput::Recording);
@@ -998,6 +1003,8 @@ mod tests {
             bitrate_kbps: 0,
             cq: Some(10),
             keyframe_seconds: 1,
+            color_space: ColorSpace::Bt709,
+            color_range: ColorRange::Full,
             resolved,
         };
         let mut encoder = VideoEncoder::new(&params).unwrap();

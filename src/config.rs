@@ -1036,9 +1036,10 @@ impl EncoderAq {
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorSpace {
+    #[default]
     Bt709,
     Bt601,
 }
@@ -1056,9 +1057,10 @@ impl ColorSpace {
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorRange {
+    #[default]
     Limited,
     Full,
 }
@@ -1162,9 +1164,13 @@ pub struct EncoderConfig {
     pub aq: Option<EncoderAq>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x264_threads: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy per-Output color keys, read only to migrate older Profiles into
+    /// the shared Profile-level `color_space`/`color_range`. Never serialized.
+    #[serde(default, skip_serializing)]
     pub color_space: Option<ColorSpace>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy per-Output color keys, read only to migrate older Profiles into
+    /// the shared Profile-level `color_space`/`color_range`. Never serialized.
+    #[serde(default, skip_serializing)]
     pub color_range: Option<ColorRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_filter: Option<ScaleFilter>,
@@ -1180,8 +1186,6 @@ pub struct ResolvedEncoderConfig {
     pub lookahead: i32,
     pub aq: EncoderAq,
     pub x264_threads: u32,
-    pub color_space: ColorSpace,
-    pub color_range: ColorRange,
     pub scale_filter: ScaleFilter,
 }
 
@@ -1242,8 +1246,6 @@ impl EncoderConfig {
             lookahead,
             aq,
             x264_threads,
-            color_space: self.color_space.unwrap_or(ColorSpace::Bt709),
-            color_range: self.color_range.unwrap_or(ColorRange::Limited),
             scale_filter: self.scale_filter.unwrap_or(ScaleFilter::Bicubic),
         }
     }
@@ -1415,6 +1417,10 @@ pub struct Profile {
     #[serde(default)]
     pub master_muted: bool,
     #[serde(default)]
+    pub color_space: ColorSpace,
+    #[serde(default)]
+    pub color_range: ColorRange,
+    #[serde(default)]
     pub transitions: TransitionsConfig,
     #[serde(default)]
     pub recording: RecordingConfig,
@@ -1436,6 +1442,8 @@ impl Default for Profile {
             audio_channels: Vec::new(),
             master_volume: 1.0,
             master_muted: false,
+            color_space: ColorSpace::Bt709,
+            color_range: ColorRange::Limited,
             transitions: TransitionsConfig::default(),
             recording: RecordingConfig::default(),
             stream: StreamConfig::default(),
@@ -1459,6 +1467,10 @@ struct ProfileDe {
     master_volume: f32,
     #[serde(default)]
     master_muted: bool,
+    #[serde(default)]
+    color_space: Option<ColorSpace>,
+    #[serde(default)]
+    color_range: Option<ColorRange>,
     #[serde(default)]
     transitions: TransitionsConfig,
     #[serde(default)]
@@ -1516,6 +1528,24 @@ fn default_scene_de_list() -> Vec<SceneDe> {
 
 impl From<ProfileDe> for Profile {
     fn from(de: ProfileDe) -> Self {
+        // Shared Profile-level color wins; otherwise fall back to legacy stream
+        // settings, then legacy recording settings, then defaults.
+        let mut recording = de.recording;
+        let mut stream = de.stream;
+        let color_space = de
+            .color_space
+            .or(stream.encoder.color_space)
+            .or(recording.encoder.color_space)
+            .unwrap_or_default();
+        let color_range = de
+            .color_range
+            .or(stream.encoder.color_range)
+            .or(recording.encoder.color_range)
+            .unwrap_or_default();
+        recording.encoder.color_space = None;
+        recording.encoder.color_range = None;
+        stream.encoder.color_space = None;
+        stream.encoder.color_range = None;
         let mut sources: Vec<SourceConfig> = Vec::new();
         let mut known_sources: HashSet<String> = HashSet::new();
         for src in de.sources {
@@ -1580,9 +1610,11 @@ impl From<ProfileDe> for Profile {
             audio_channels: de.audio_channels,
             master_volume: de.master_volume,
             master_muted: de.master_muted,
+            color_space,
+            color_range,
             transitions: de.transitions,
-            recording: de.recording,
-            stream: de.stream,
+            recording,
+            stream,
         };
         profile.normalize();
         profile
@@ -1934,16 +1966,72 @@ pub fn list_profiles() -> Vec<String> {
     names
 }
 
-pub fn load_profile(name: &str) -> Result<Profile, String> {
-    let name = sanitize_profile_name(name)?;
-    let path = profile_path(&name)?;
-    let text = fs::read_to_string(&path).map_err(|_| format!("Profile '{name}' does not exist"))?;
+fn profile_text_needs_color_migration(text: &str) -> bool {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return false;
+    };
+    let Some(table) = value.as_table() else {
+        return false;
+    };
+    let has_shared = table.contains_key("color_space") && table.contains_key("color_range");
+    let has_legacy = ["recording", "stream"].iter().any(|section| {
+        table
+            .get(*section)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|section| {
+                section.contains_key("color_space") || section.contains_key("color_range")
+            })
+    });
+    has_legacy || !has_shared
+}
+
+fn parse_profile_text(name: &str, text: &str) -> Result<Profile, String> {
     let profile: Profile =
-        toml::from_str(&text).map_err(|e| format!("Invalid profile '{name}': {e}"))?;
+        toml::from_str(text).map_err(|e| format!("Invalid profile '{name}': {e}"))?;
     profile
         .validate()
         .map_err(|e| format!("Invalid profile '{name}': {e}"))?;
     Ok(profile)
+}
+
+fn read_profile_file(name: &str) -> Result<(Profile, bool), String> {
+    let name = sanitize_profile_name(name)?;
+    let path = profile_path(&name)?;
+    let text = fs::read_to_string(&path).map_err(|_| format!("Profile '{name}' does not exist"))?;
+    let profile = parse_profile_text(&name, &text)?;
+    Ok((profile, profile_text_needs_color_migration(&text)))
+}
+
+pub fn load_profile(name: &str) -> Result<Profile, String> {
+    let name = sanitize_profile_name(name)?;
+    let (profile, needs_migration) = read_profile_file(&name)?;
+    if needs_migration {
+        if let Err(e) = save_profile(&name, &profile) {
+            eprintln!("camerino: could not migrate color settings for profile '{name}': {e}");
+        }
+    }
+    Ok(profile)
+}
+
+/// Rewrites a profile file when it still uses per-Output `color_space`/`color_range`
+/// keys or lacks the shared Profile-level keys. Returns whether it rewrote the file.
+pub fn migrate_profile_color_settings(name: &str) -> Result<bool, String> {
+    let name = sanitize_profile_name(name)?;
+    let (profile, needs_migration) = read_profile_file(&name)?;
+    if !needs_migration {
+        return Ok(false);
+    }
+    save_profile(&name, &profile)?;
+    Ok(true)
+}
+
+/// Migrates every profile file, returning per-profile errors so startup can report
+/// them without blocking.
+pub fn migrate_all_profile_color_settings() -> Vec<String> {
+    list_profiles()
+        .into_iter()
+        .filter_map(|name| migrate_profile_color_settings(&name).err())
+        .collect()
 }
 
 pub fn save_profile(name: &str, profile: &Profile) -> Result<(), String> {
@@ -2292,6 +2380,8 @@ mod tests {
     fn encoder_settings_roundtrip_and_resolve_codec_defaults() {
         let legacy: Profile = toml::from_str("[recording]\ncodec = \"libx264\"\n").unwrap();
         assert_eq!(legacy.recording.encoder, EncoderConfig::default());
+        assert_eq!(legacy.color_space, ColorSpace::Bt709);
+        assert_eq!(legacy.color_range, ColorRange::Limited);
         let resolved = legacy
             .recording
             .encoder
@@ -2304,8 +2394,6 @@ mod tests {
         assert_eq!(resolved.lookahead, -1);
         assert_eq!(resolved.aq, EncoderAq::Fast);
         assert_eq!(resolved.x264_threads, default_x264_threads());
-        assert_eq!(resolved.color_space, ColorSpace::Bt709);
-        assert_eq!(resolved.color_range, ColorRange::Limited);
         assert_eq!(resolved.scale_filter, ScaleFilter::Bicubic);
 
         let stream =
@@ -2327,6 +2415,8 @@ mod tests {
 
         let mut profile = Profile::default();
         profile.recording.codec = "hevc_nvenc".into();
+        profile.color_space = ColorSpace::Bt601;
+        profile.color_range = ColorRange::Full;
         profile.recording.encoder = EncoderConfig {
             preset: Some(EncoderPreset::P7),
             tune: Some(EncoderTune::Uhq),
@@ -2336,9 +2426,8 @@ mod tests {
             lookahead: Some(24),
             aq: Some(EncoderAq::SpatialTemporal),
             x264_threads: Some(12),
-            color_space: Some(ColorSpace::Bt601),
-            color_range: Some(ColorRange::Full),
             scale_filter: Some(ScaleFilter::Area),
+            ..Default::default()
         };
         let text = toml::to_string_pretty(&profile).unwrap();
         assert!(text.contains("preset = \"p7\""));
@@ -2346,9 +2435,17 @@ mod tests {
         assert!(text.contains("b_frames = 4"));
         assert!(text.contains("aq = \"spatial_temporal\""));
         assert!(text.contains("x264_threads = 12"));
-        assert!(text.contains("color_space = \"bt601\""));
-        assert!(text.contains("color_range = \"full\""));
         assert!(text.contains("scale_filter = \"area\""));
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table["color_space"].as_str(), Some("bt601"));
+        assert_eq!(table["color_range"].as_str(), Some("full"));
+        let recording = table["recording"].as_table().unwrap();
+        assert!(!recording.contains_key("color_space"));
+        assert!(!recording.contains_key("color_range"));
+        let stream = table["stream"].as_table().unwrap();
+        assert!(!stream.contains_key("color_space"));
+        assert!(!stream.contains_key("color_range"));
         let parsed: Profile = toml::from_str(&text).unwrap();
         assert_eq!(parsed, profile);
     }
@@ -2360,6 +2457,8 @@ mod tests {
         let bad_color: Result<Profile, _> =
             toml::from_str("[recording]\ncolor_space = \"bogus\"\n");
         assert!(bad_color.is_err());
+        let bad_shared_color: Result<Profile, _> = toml::from_str("color_space = \"bogus\"\n");
+        assert!(bad_shared_color.is_err());
         let bad_scale: Result<Profile, _> =
             toml::from_str("[stream]\nscale_filter = \"lanczos\"\n");
         assert!(bad_scale.is_err());
@@ -2419,9 +2518,8 @@ mod tests {
             lookahead: Some(-1),
             aq: Some(EncoderAq::Spatial),
             x264_threads: Some(24),
-            color_space: Some(ColorSpace::Bt601),
-            color_range: Some(ColorRange::Full),
             scale_filter: Some(ScaleFilter::Area),
+            ..Default::default()
         };
         let resolved = inapplicable.resolved(EncoderCodec::LibX264, EncoderOutput::Recording);
         assert_eq!(resolved.preset, EncoderPreset::Medium);
@@ -2432,8 +2530,6 @@ mod tests {
         assert_eq!(resolved.lookahead, -1);
         assert_eq!(resolved.aq, EncoderAq::Fast);
         assert_eq!(resolved.x264_threads, 24);
-        assert_eq!(resolved.color_space, ColorSpace::Bt601);
-        assert_eq!(resolved.color_range, ColorRange::Full);
         assert_eq!(resolved.scale_filter, ScaleFilter::Area);
 
         let hevc = inapplicable.resolved(EncoderCodec::HevcNvenc, EncoderOutput::Recording);
@@ -2444,6 +2540,105 @@ mod tests {
         assert_eq!(hevc.multipass, EncoderMultipass::Fullres);
         assert_eq!(hevc.lookahead, 0);
         assert_eq!(hevc.aq, EncoderAq::Spatial);
+    }
+
+    #[test]
+    fn shared_output_color_settings_migrate_legacy_precedence() {
+        let defaults: Profile = toml::from_str("[stream]\ncodec = \"libx264\"\n").unwrap();
+        assert_eq!(defaults.color_space, ColorSpace::Bt709);
+        assert_eq!(defaults.color_range, ColorRange::Limited);
+
+        let recording_only: Profile =
+            toml::from_str("[recording]\ncolor_space = \"bt601\"\ncolor_range = \"full\"\n")
+                .unwrap();
+        assert_eq!(recording_only.color_space, ColorSpace::Bt601);
+        assert_eq!(recording_only.color_range, ColorRange::Full);
+
+        let stream_wins: Profile = toml::from_str(concat!(
+            "[recording]\ncolor_space = \"bt601\"\ncolor_range = \"full\"\n",
+            "[stream]\ncolor_space = \"bt709\"\ncolor_range = \"limited\"\n",
+        ))
+        .unwrap();
+        assert_eq!(stream_wins.color_space, ColorSpace::Bt709);
+        assert_eq!(stream_wins.color_range, ColorRange::Limited);
+
+        let per_field: Profile = toml::from_str(
+            "[recording]\ncolor_space = \"bt601\"\n[stream]\ncolor_range = \"full\"\n",
+        )
+        .unwrap();
+        assert_eq!(per_field.color_space, ColorSpace::Bt601);
+        assert_eq!(per_field.color_range, ColorRange::Full);
+
+        let shared_wins: Profile = toml::from_str(concat!(
+            "color_space = \"bt601\"\ncolor_range = \"full\"\n",
+            "[recording]\ncolor_space = \"bt709\"\ncolor_range = \"limited\"\n",
+            "[stream]\ncolor_space = \"bt709\"\ncolor_range = \"limited\"\n",
+        ))
+        .unwrap();
+        assert_eq!(shared_wins.color_space, ColorSpace::Bt601);
+        assert_eq!(shared_wins.color_range, ColorRange::Full);
+        assert!(shared_wins.recording.encoder.color_space.is_none());
+        assert!(shared_wins.stream.encoder.color_range.is_none());
+
+        let text = toml::to_string_pretty(&shared_wins).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table["color_space"].as_str(), Some("bt601"));
+        assert_eq!(table["color_range"].as_str(), Some("full"));
+        for section in ["recording", "stream"] {
+            let section = table[section].as_table().unwrap();
+            assert!(!section.contains_key("color_space"));
+            assert!(!section.contains_key("color_range"));
+        }
+    }
+
+    #[test]
+    fn profile_files_migrate_legacy_color_settings() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dir = TempConfigDir::new("color-migrate");
+        fs::create_dir_all(profiles_dir()).unwrap();
+        let legacy_text = concat!(
+            "[recording]\ncodec = \"h264_nvenc\"\ncolor_space = \"bt601\"\ncolor_range = \"full\"\n\n",
+            "[stream]\nurl = \"rtmp://example.invalid/app\"\ncolor_space = \"bt709\"\ncolor_range = \"limited\"\n",
+        );
+        fs::write(profile_path("legacy").unwrap(), legacy_text).unwrap();
+        fs::write(profile_path("broken").unwrap(), "color_space = \"bogus\"\n").unwrap();
+
+        let current = Profile {
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Full,
+            ..Default::default()
+        };
+        save_profile("current", &current).unwrap();
+        let before = fs::read_to_string(profile_path("current").unwrap()).unwrap();
+
+        let errors = migrate_all_profile_color_settings();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("broken"), "{errors:?}");
+
+        let migrated_text = fs::read_to_string(profile_path("legacy").unwrap()).unwrap();
+        let value: toml::Value = toml::from_str(&migrated_text).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table["color_space"].as_str(), Some("bt709"));
+        assert_eq!(table["color_range"].as_str(), Some("limited"));
+        for section in ["recording", "stream"] {
+            let section = table[section].as_table().unwrap();
+            assert!(!section.contains_key("color_space"));
+            assert!(!section.contains_key("color_range"));
+        }
+        assert_eq!(
+            fs::read_to_string(profile_path("current").unwrap()).unwrap(),
+            before
+        );
+
+        // Loading an old or hand-edited file also migrates it on disk.
+        fs::write(profile_path("legacy").unwrap(), legacy_text).unwrap();
+        let loaded = load_profile("legacy").unwrap();
+        assert_eq!(loaded.color_space, ColorSpace::Bt709);
+        assert_eq!(loaded.color_range, ColorRange::Limited);
+        let reloaded_text = fs::read_to_string(profile_path("legacy").unwrap()).unwrap();
+        assert!(reloaded_text.contains("color_space = \"bt709\""));
+        assert!(!reloaded_text.contains("color_space = \"bt601\""));
     }
 
     #[test]
