@@ -2966,22 +2966,19 @@ impl Engine {
         }
 
         // Emit frames to active outputs.
-        let canvas_fps = profile.canvas.fps.max(1);
         let shared_consumer = self.shared_output_active();
         let mut own_spec: Option<YuvConversionSpec> = None;
         let mut shared_spec: Option<YuvConversionSpec> = None;
         if let Some(rec) = self.recording.as_mut() {
             if let RecordingMode::Own(handle) = &mut rec.mode {
-                if handle.should_emit_frame(canvas_fps) {
+                if !handle.is_paused() {
                     own_spec = Some(handle.conversion);
                 }
             }
         }
         if shared_consumer {
-            if let Some(encoder) = self.shared_encoder.as_mut() {
-                if encoder.should_emit_frame(canvas_fps) {
-                    shared_spec = Some(encoder.spec().conversion());
-                }
+            if let Some(encoder) = self.shared_encoder.as_ref() {
+                shared_spec = Some(encoder.spec().conversion());
             }
         }
         if own_spec.is_some() || shared_spec.is_some() {
@@ -4556,7 +4553,6 @@ mod tests {
             height: 4,
             color_space: ColorSpace::Bt709,
             color_range: ColorRange::Limited,
-            scale_filter: ScaleFilter::Bilinear,
         };
         let check_frame = |frame: &VideoFrame| {
             let data = frame.data();

@@ -106,10 +106,7 @@ struct CamerinoGL {
     GLint yuv_a_pos;
     GLint yuv_u_tex;
     GLint yuv_u_src_size;
-    GLint yuv_u_out_size;
-    GLint yuv_u_filter;
     GLint yuv_u_plane;
-    GLint yuv_u_identity;
     GLint yuv_u_kr;
     GLint yuv_u_kb;
     GLint yuv_u_full_range;
@@ -429,85 +426,12 @@ static int init_yuv_shader(CamerinoGL *gl)
         "precision highp float;\n"
         "uniform sampler2D u_tex;\n"
         "uniform vec2 u_src_size;\n"
-        "uniform vec2 u_out_size;\n"
-        "uniform int u_filter;\n"
         "uniform int u_plane;\n"
-        "uniform int u_identity;\n"
         "uniform float u_kr;\n"
         "uniform float u_kb;\n"
         "uniform float u_full_range;\n"
         "vec3 sample_tex(vec2 source_xy) {\n"
         "  return texture2D(u_tex, vec2(source_xy.x / u_src_size.x, 1.0 - source_xy.y / u_src_size.y)).rgb;\n"
-        "}\n"
-        "vec3 sample_nearest(vec2 out_pos) {\n"
-        "  vec2 ratio = u_src_size / u_out_size;\n"
-        "  vec2 p = floor(out_pos * ratio) + 0.5;\n"
-        "  return sample_tex(p);\n"
-        "}\n"
-        "vec3 sample_bilinear(vec2 out_pos) {\n"
-        "  vec2 ratio = u_src_size / u_out_size;\n"
-        "  return sample_tex(out_pos * ratio);\n"
-        "}\n"
-        "vec3 sample_bicubic(vec2 out_pos) {\n"
-        "  vec2 ratio = u_src_size / u_out_size;\n"
-        "  vec2 g = out_pos * ratio - 0.5;\n"
-        "  vec2 b = floor(g);\n"
-        "  vec2 f = g - b;\n"
-        "  float fx2 = f.x * f.x;\n"
-        "  float fx3 = fx2 * f.x;\n"
-        "  float fy2 = f.y * f.y;\n"
-        "  float fy3 = fy2 * f.y;\n"
-        "  float wx0 = -0.5 * fx3 + fx2 - 0.5 * f.x;\n"
-        "  float wx1 = 1.5 * fx3 - 2.5 * fx2 + 1.0;\n"
-        "  float wx2 = -1.5 * fx3 + 2.0 * fx2 + 0.5 * f.x;\n"
-        "  float wx3 = 0.5 * fx3 - 0.5 * fx2;\n"
-        "  float wy0 = -0.5 * fy3 + fy2 - 0.5 * f.y;\n"
-        "  float wy1 = 1.5 * fy3 - 2.5 * fy2 + 1.0;\n"
-        "  float wy2 = -1.5 * fy3 + 2.0 * fy2 + 0.5 * f.y;\n"
-        "  float wy3 = 0.5 * fy3 - 0.5 * fy2;\n"
-        "  float x0 = b.x - 0.5;\n"
-        "  float y0 = b.y - 0.5;\n"
-        "  vec3 row0 = sample_tex(vec2(x0, y0)) * wx0\n"
-        "            + sample_tex(vec2(x0 + 1.0, y0)) * wx1\n"
-        "            + sample_tex(vec2(x0 + 2.0, y0)) * wx2\n"
-        "            + sample_tex(vec2(x0 + 3.0, y0)) * wx3;\n"
-        "  vec3 row1 = sample_tex(vec2(x0, y0 + 1.0)) * wx0\n"
-        "            + sample_tex(vec2(x0 + 1.0, y0 + 1.0)) * wx1\n"
-        "            + sample_tex(vec2(x0 + 2.0, y0 + 1.0)) * wx2\n"
-        "            + sample_tex(vec2(x0 + 3.0, y0 + 1.0)) * wx3;\n"
-        "  vec3 row2 = sample_tex(vec2(x0, y0 + 2.0)) * wx0\n"
-        "            + sample_tex(vec2(x0 + 1.0, y0 + 2.0)) * wx1\n"
-        "            + sample_tex(vec2(x0 + 2.0, y0 + 2.0)) * wx2\n"
-        "            + sample_tex(vec2(x0 + 3.0, y0 + 2.0)) * wx3;\n"
-        "  vec3 row3 = sample_tex(vec2(x0, y0 + 3.0)) * wx0\n"
-        "            + sample_tex(vec2(x0 + 1.0, y0 + 3.0)) * wx1\n"
-        "            + sample_tex(vec2(x0 + 2.0, y0 + 3.0)) * wx2\n"
-        "            + sample_tex(vec2(x0 + 3.0, y0 + 3.0)) * wx3;\n"
-        "  return row0 * wy0 + row1 * wy1 + row2 * wy2 + row3 * wy3;\n"
-        "}\n"
-        "vec3 sample_area(vec2 out_pos, float px_size) {\n"
-        "  if (u_out_size.x > u_src_size.x || u_out_size.y > u_src_size.y) {\n"
-        "    return sample_bilinear(out_pos);\n"
-        "  }\n"
-        "  vec2 ratio = u_src_size / u_out_size;\n"
-        "  float fx = ratio.x * px_size;\n"
-        "  float fy = ratio.y * px_size;\n"
-        "  float nx = clamp(ceil(fx), 1.0, 3.0);\n"
-        "  float ny = clamp(ceil(fy), 1.0, 3.0);\n"
-        "  vec2 origin = (out_pos - vec2(px_size * 0.5)) * ratio;\n"
-        "  vec3 sum = vec3(0.0);\n"
-        "  for (int j = 0; j < 3; j++) {\n"
-        "    if (float(j) < ny) {\n"
-        "      for (int i = 0; i < 3; i++) {\n"
-        "        if (float(i) < nx) {\n"
-        "          vec2 p = origin + vec2((float(i) + 0.5) * fx / nx,\n"
-        "                                 (float(j) + 0.5) * fy / ny);\n"
-        "          sum += sample_tex(p);\n"
-        "        }\n"
-        "      }\n"
-        "    }\n"
-        "  }\n"
-        "  return sum / (nx * ny);\n"
         "}\n"
         "vec3 rgb_to_yuv(vec3 rgb) {\n"
         "  float kg = 1.0 - u_kr - u_kb;\n"
@@ -524,18 +448,7 @@ static int init_yuv_shader(CamerinoGL *gl)
         "void main() {\n"
         "  float px_size = (u_plane == 0) ? 1.0 : 2.0;\n"
         "  vec2 out_pos = gl_FragCoord.xy * px_size;\n"
-        "  vec3 rgb;\n"
-        "  if (u_identity != 0) {\n"
-        "    rgb = sample_tex(out_pos);\n"
-        "  } else if (u_filter == 0) {\n"
-        "    rgb = sample_nearest(out_pos);\n"
-        "  } else if (u_filter == 1) {\n"
-        "    rgb = sample_area(out_pos, px_size);\n"
-        "  } else if (u_filter == 3) {\n"
-        "    rgb = sample_bicubic(out_pos);\n"
-        "  } else {\n"
-        "    rgb = sample_bilinear(out_pos);\n"
-        "  }\n"
+        "  vec3 rgb = sample_tex(out_pos);\n"
         "  vec3 yuv = clamp(rgb_to_yuv(rgb), 0.0, 1.0);\n"
         "  if (u_plane == 0) {\n"
         "    gl_FragColor = vec4(yuv.x, 0.0, 0.0, 1.0);\n"
@@ -574,10 +487,7 @@ static int init_yuv_shader(CamerinoGL *gl)
     gl->yuv_a_pos = glGetAttribLocation(gl->yuv_prog, "a_pos");
     gl->yuv_u_tex = glGetUniformLocation(gl->yuv_prog, "u_tex");
     gl->yuv_u_src_size = glGetUniformLocation(gl->yuv_prog, "u_src_size");
-    gl->yuv_u_out_size = glGetUniformLocation(gl->yuv_prog, "u_out_size");
-    gl->yuv_u_filter = glGetUniformLocation(gl->yuv_prog, "u_filter");
     gl->yuv_u_plane = glGetUniformLocation(gl->yuv_prog, "u_plane");
-    gl->yuv_u_identity = glGetUniformLocation(gl->yuv_prog, "u_identity");
     gl->yuv_u_kr = glGetUniformLocation(gl->yuv_prog, "u_kr");
     gl->yuv_u_kb = glGetUniformLocation(gl->yuv_prog, "u_kb");
     gl->yuv_u_full_range = glGetUniformLocation(gl->yuv_prog, "u_full_range");
@@ -1350,8 +1260,7 @@ int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst
 }
 
 static int draw_yuv_plane(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
-                          int plane, int filter, int identity, float kr, float kb, float full_range,
-                          int out_w, int out_h)
+                          int plane, float kr, float kb, float full_range)
 {
     if (!gl || !dst || !src)
         return 0;
@@ -1373,10 +1282,7 @@ static int draw_yuv_plane(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *s
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glUniform1i(gl->yuv_u_tex, 0);
     glUniform2f(gl->yuv_u_src_size, (float)src->w, (float)src->h);
-    glUniform2f(gl->yuv_u_out_size, (float)out_w, (float)out_h);
-    glUniform1i(gl->yuv_u_filter, filter);
     glUniform1i(gl->yuv_u_plane, plane);
-    glUniform1i(gl->yuv_u_identity, identity);
     glUniform1f(gl->yuv_u_kr, kr);
     glUniform1f(gl->yuv_u_kb, kb);
     glUniform1f(gl->yuv_u_full_range, full_range);
@@ -1392,11 +1298,15 @@ static int draw_yuv_plane(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *s
 
 int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
                             CamerinoTarget *y, CamerinoTarget *u,
-                            int color_space, int color_range, int scale_filter,
-                            int out_w, int out_h)
+                            int color_space, int color_range)
 {
-    if (!gl || !src || !y || !u || out_w < 2 || out_h < 2 || (out_w & 1) || (out_h & 1))
+    if (!gl || !src || !y || !u || y->w < 2 || y->h < 2 || (y->w & 1) || (y->h & 1) ||
+        u->w != y->w / 2 || u->h != y->h / 2)
         return 0;
+    if (src->w != y->w || src->h != y->h) {
+        set_error("yuv conversion requires a Canvas-sized source");
+        return 0;
+    }
     if (!gl->yuv_prog) {
         set_error("yuv shader program missing");
         return 0;
@@ -1408,10 +1318,9 @@ int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
         kb = 0.114f;
     }
     float full_range = color_range == CAM_COLOR_RANGE_FULL ? 1.0f : 0.0f;
-    int identity = (src->w == out_w && src->h == out_h) ? 1 : 0;
-    if (!draw_yuv_plane(gl, y, src, 0, scale_filter, identity, kr, kb, full_range, out_w, out_h))
+    if (!draw_yuv_plane(gl, y, src, 0, kr, kb, full_range))
         return 0;
-    if (!draw_yuv_plane(gl, u, src, 1, scale_filter, identity, kr, kb, full_range, out_w, out_h))
+    if (!draw_yuv_plane(gl, u, src, 1, kr, kb, full_range))
         return 0;
     return 1;
 }

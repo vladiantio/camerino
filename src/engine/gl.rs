@@ -222,9 +222,6 @@ extern "C" {
         u: *mut CamerinoTarget,
         color_space: c_int,
         color_range: c_int,
-        scale_filter: c_int,
-        out_w: c_int,
-        out_h: c_int,
     ) -> c_int;
     fn camerino_gl_read_plane(
         gl: *mut CamerinoGL,
@@ -252,7 +249,6 @@ pub struct YuvConversionSpec {
     pub height: u32,
     pub color_space: ColorSpace,
     pub color_range: ColorRange,
-    pub scale_filter: ScaleFilter,
 }
 
 const PBO_RING_SLOTS: usize = 3;
@@ -331,7 +327,6 @@ impl YuvFrameConverter {
             ColorRange::Limited => 0,
             ColorRange::Full => 1,
         };
-        let scale_filter = scale_filter_code(self.spec.scale_filter);
         unsafe {
             camerino_gl_convert_yuv(
                 gl.ptr,
@@ -340,9 +335,6 @@ impl YuvFrameConverter {
                 self.u.ptr,
                 color_space,
                 color_range,
-                scale_filter,
-                self.width as c_int,
-                self.height as c_int,
             ) != 0
         }
     }

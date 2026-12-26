@@ -8,7 +8,7 @@ Application for real-time capture, composition, recording and streaming of video
 The recording and streaming application described in this repository.
 
 **Canvas**:
-The global composition area, with configurable resolution and frame rate, shared by all scenes. Each output may scale it to its own resolution.
+The global composition area, with configurable resolution and frame rate, shared by all scenes and used unchanged as the resolution and frame rate of every Output. Its Width and Height are normalized to encoder-compatible limits (160–7680 × 90–4320, rounded up to a multiple of 4) and its FPS to 1–240.
 
 **Scene**:
 An ordered set of Source Placements that is composed as a unit and can appear in Preview or Program. Scenes have unique names within the Profile. Audio-only Sources contribute audio only while their Scene is the active Program Scene.
@@ -22,7 +22,7 @@ The appearance of a Source in a Scene, with its own position, size, crop, opacit
 _Avoid_: Scene item, source instance, clone
 
 **Scaling Filter**:
-The sampling method used when a Source Placement scales its Source into a Scene (Nearest, Area, Bilinear or Bicubic). The same names apply to the Canvas→Output scaling filter configured per Output encoder.
+The sampling method used when a Source Placement scales its Source into a Scene (Nearest, Area, Bilinear or Bicubic). Outputs use the Canvas resolution directly, so there is no Canvas→Output scaling filter.
 _Avoid_: Scale mode
 
 **Lock**:
@@ -136,7 +136,7 @@ The per-Profile, in-memory, linear sequence of Undo Steps available during a Cam
 The system tray entry offered by a running instance, with quick actions and a tooltip reflecting its Output state. By default it stays visible for the whole lifetime of the process, regardless of window visibility or headless mode; when `tray.always` is disabled, hidden GUI instances show it in background mode and headless instances show it when enabled in the global settings.
 
 **Output**:
-A destination for the composed signal: a Recording or a Stream.
+A destination for the composed signal: a Recording or a Stream. Every Output uses the Canvas resolution and frame rate.
 
 **Recording**:
 Output that stores the composed signal in a local fragmented MP4 file.

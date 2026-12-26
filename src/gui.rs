@@ -11,7 +11,6 @@ use crate::config::{
     ScaleFilter, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign, WindowClose,
     MAX_X264_THREADS,
 };
-use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use crate::engine::{ExportedPreview, PreviewExportError};
 use crate::preview_snap::{self, PreviewRect, SnappedPreview};
 use crate::secrets;
@@ -1024,7 +1023,6 @@ struct EncoderControlState {
     profiles: Vec<EncoderProfile>,
     multipasses: Vec<EncoderMultipass>,
     aqs: Vec<EncoderAq>,
-    scale_filters: Vec<ScaleFilter>,
 }
 
 #[derive(Clone)]
@@ -1040,7 +1038,6 @@ struct EncoderControls {
     aq: gtk4::DropDown,
     x264_threads: gtk4::SpinButton,
     x264_threads_label: gtk4::Label,
-    scale_filter: gtk4::DropDown,
     state: Rc<RefCell<EncoderControlState>>,
 }
 
@@ -1096,14 +1093,12 @@ impl EncoderControls {
             aq: dropdown_from_options(aqs, |a| a.label()),
             x264_threads: spin_new(0.0, MAX_X264_THREADS as f64, 1.0, 0),
             x264_threads_label,
-            scale_filter: dropdown_from_options(ScaleFilter::options(), |v| v.label()),
             state: Rc::new(RefCell::new(EncoderControlState {
                 presets: presets.to_vec(),
                 tunes: tunes.to_vec(),
                 profiles: profiles.to_vec(),
                 multipasses: multipasses.to_vec(),
                 aqs: aqs.to_vec(),
-                scale_filters: ScaleFilter::options().to_vec(),
             })),
         };
         controls.set_from_config(codec, output, config);
@@ -1177,13 +1172,6 @@ impl EncoderControls {
             .set_value(config.x264_threads.unwrap_or(0) as f64);
         self.x264_threads.set_visible(x264_visible);
         self.x264_threads_label.set_visible(x264_visible);
-        set_dropdown_options(
-            &self.scale_filter,
-            &mut state.scale_filters,
-            ScaleFilter::options(),
-            |v| v.label(),
-            resolved.scale_filter,
-        );
     }
 
     fn current_config(&self) -> EncoderConfig {
@@ -1213,11 +1201,6 @@ impl EncoderControls {
             .get(self.aq.selected() as usize)
             .copied()
             .unwrap_or(EncoderAq::Off);
-        let scale_filter = state
-            .scale_filters
-            .get(self.scale_filter.selected() as usize)
-            .copied()
-            .unwrap_or(ScaleFilter::Bicubic);
         EncoderConfig {
             preset: Some(preset),
             tune: Some(tune),
@@ -1234,7 +1217,6 @@ impl EncoderControls {
             ),
             color_space: None,
             color_range: None,
-            scale_filter: Some(scale_filter),
         }
     }
 
@@ -1270,7 +1252,6 @@ fn encoder_options_expander(
     grid.attach(&controls.x264_threads_label, 0, 7, 1, 1);
     controls.x264_threads.set_hexpand(true);
     grid.attach(&controls.x264_threads, 1, 7, 1, 1);
-    attach_row(&grid, 8, "Scaling filter", &controls.scale_filter);
     expander.set_child(Some(&grid));
     content.append(&expander);
     controls
@@ -4128,13 +4109,28 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     canvas_title.set_xalign(0.0);
     content.append(&canvas_title);
     let canvas_grid = helper_grid();
-    let cw = spin_new(160.0, 7680.0, 16.0, 0);
+    let cw = spin_new(
+        config::MIN_CANVAS_WIDTH as f64,
+        config::MAX_CANVAS_WIDTH as f64,
+        16.0,
+        0,
+    );
     cw.set_value(profile.canvas.width as f64);
     attach_row(&canvas_grid, 0, "Width", &cw);
-    let ch = spin_new(90.0, 4320.0, 16.0, 0);
+    let ch = spin_new(
+        config::MIN_CANVAS_HEIGHT as f64,
+        config::MAX_CANVAS_HEIGHT as f64,
+        16.0,
+        0,
+    );
     ch.set_value(profile.canvas.height as f64);
     attach_row(&canvas_grid, 1, "Height", &ch);
-    let cfps = spin_new(1.0, 240.0, 1.0, 0);
+    let cfps = spin_new(
+        config::MIN_CANVAS_FPS as f64,
+        config::MAX_CANVAS_FPS as f64,
+        1.0,
+        0,
+    );
     cfps.set_value(profile.canvas.fps as f64);
     attach_row(&canvas_grid, 2, "FPS", &cfps);
     content.append(&canvas_grid);
@@ -4194,26 +4190,9 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     let rec_cq = spin_new(0.0, 51.0, 1.0, 0);
     rec_cq.set_value(profile.recording.cq as f64);
     attach_row(&rec_grid, 3, "Quality (CQ/CRF)", &rec_cq);
-    let rec_fps = spin_new(0.0, 120.0, 1.0, 0);
-    rec_fps.set_value(profile.recording.fps as f64);
-    attach_row(&rec_grid, 4, "FPS (0 = canvas)", &rec_fps);
-    let rec_w = spin_new(0.0, 7680.0, 16.0, 0);
-    rec_w.set_value(if profile.recording.width >= MIN_OUTPUT_WIDTH {
-        profile.recording.width as f64
-    } else {
-        0.0
-    });
-    attach_row(&rec_grid, 5, "Width (0 = canvas)", &rec_w);
-    let rec_h = spin_new(0.0, 4320.0, 16.0, 0);
-    rec_h.set_value(if profile.recording.height >= MIN_OUTPUT_HEIGHT {
-        profile.recording.height as f64
-    } else {
-        0.0
-    });
-    attach_row(&rec_grid, 6, "Height (0 = canvas)", &rec_h);
     let rec_ab = spin_new(32.0, 512.0, 8.0, 0);
     rec_ab.set_value(profile.recording.audio_bitrate_kbps as f64);
-    attach_row(&rec_grid, 7, "Audio bitrate (kbps)", &rec_ab);
+    attach_row(&rec_grid, 4, "Audio bitrate (kbps)", &rec_ab);
     let rec_tracks_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let rec_tracks_lbl = gtk4::Label::new(Some("Separate audio tracks"));
     rec_tracks_lbl.set_xalign(0.0);
@@ -4222,7 +4201,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_tracks.set_active(profile.recording.separate_audio_tracks);
     rec_tracks_row.append(&rec_tracks_lbl);
     rec_tracks_row.append(&rec_tracks);
-    rec_grid.attach(&rec_tracks_row, 0, 8, 2, 1);
+    rec_grid.attach(&rec_tracks_row, 0, 5, 2, 1);
     let rec_stream_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let rec_stream_lbl = gtk4::Label::new(Some("Use stream encoder while streaming"));
     rec_stream_lbl.set_xalign(0.0);
@@ -4231,15 +4210,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_stream.set_active(profile.recording.use_stream_encoder);
     rec_stream_row.append(&rec_stream_lbl);
     rec_stream_row.append(&rec_stream);
-    rec_grid.attach(&rec_stream_row, 0, 9, 2, 1);
+    rec_grid.attach(&rec_stream_row, 0, 6, 2, 1);
     let rec_stream_note = gtk4::Label::new(Some(
-        "While a stream is active, recording reuses its video encoding and follows the stream's codec, resolution, FPS, bitrate and keyframe interval.",
+        "While a stream is active, recording reuses its video encoding and follows the stream's codec, bitrate, keyframe interval and encoder options.",
     ));
     rec_stream_note.set_xalign(0.0);
     rec_stream_note.set_hexpand(true);
     rec_stream_note.set_wrap(true);
     rec_stream_note.add_css_class("dim-label");
-    rec_grid.attach(&rec_stream_note, 0, 10, 2, 1);
+    rec_grid.attach(&rec_stream_note, 0, 7, 2, 1);
     let rec_split_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let rec_split_lbl = gtk4::Label::new(Some("Split recording when stream bitrate adapts"));
     rec_split_lbl.set_xalign(0.0);
@@ -4248,7 +4227,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_split.set_active(profile.recording.split_on_stream_bitrate_change);
     rec_split_row.append(&rec_split_lbl);
     rec_split_row.append(&rec_split);
-    rec_grid.attach(&rec_split_row, 0, 11, 2, 1);
+    rec_grid.attach(&rec_split_row, 0, 8, 2, 1);
     let rec_split_note = gtk4::Label::new(Some(
         "While recording reuses the stream encoder, each adaptive bitrate change finishes the current file and opens a new one at the next keyframe instead of suspending adjustments.",
     ));
@@ -4256,7 +4235,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_split_note.set_hexpand(true);
     rec_split_note.set_wrap(true);
     rec_split_note.add_css_class("dim-label");
-    rec_grid.attach(&rec_split_note, 0, 12, 2, 1);
+    rec_grid.attach(&rec_split_note, 0, 9, 2, 1);
     content.append(&rec_grid);
     let rec_encoder_controls = encoder_options_expander(
         &content,
@@ -4331,32 +4310,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         .unwrap_or(0);
     st_codec.set_selected(st_codec_idx as u32);
     attach_row(&st_grid, 2, "Video codec", &st_codec);
-    let st_w = spin_new(0.0, 7680.0, 16.0, 0);
-    st_w.set_value(if profile.stream.width >= MIN_OUTPUT_WIDTH {
-        profile.stream.width as f64
-    } else {
-        0.0
-    });
-    attach_row(&st_grid, 3, "Width (0 = canvas)", &st_w);
-    let st_h = spin_new(0.0, 4320.0, 16.0, 0);
-    st_h.set_value(if profile.stream.height >= MIN_OUTPUT_HEIGHT {
-        profile.stream.height as f64
-    } else {
-        0.0
-    });
-    attach_row(&st_grid, 4, "Height (0 = canvas)", &st_h);
-    let st_fps = spin_new(0.0, 120.0, 1.0, 0);
-    st_fps.set_value(profile.stream.fps as f64);
-    attach_row(&st_grid, 5, "FPS (0 = canvas)", &st_fps);
     let st_br = spin_new(500.0, 60000.0, 100.0, 0);
     st_br.set_value(profile.stream.bitrate_kbps as f64);
-    attach_row(&st_grid, 6, "Bitrate (kbps)", &st_br);
+    attach_row(&st_grid, 3, "Bitrate (kbps)", &st_br);
     let st_kf = spin_new(1.0, 10.0, 1.0, 0);
     st_kf.set_value(profile.stream.keyframe_seconds as f64);
-    attach_row(&st_grid, 7, "Keyframe interval (s)", &st_kf);
+    attach_row(&st_grid, 4, "Keyframe interval (s)", &st_kf);
     let st_ab = spin_new(32.0, 512.0, 8.0, 0);
     st_ab.set_value(profile.stream.audio_bitrate_kbps as f64);
-    attach_row(&st_grid, 8, "Audio bitrate (kbps)", &st_ab);
+    attach_row(&st_grid, 5, "Audio bitrate (kbps)", &st_ab);
     let st_adaptive_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let st_adaptive_lbl = gtk4::Label::new(Some("Adaptive bitrate"));
     st_adaptive_lbl.set_xalign(0.0);
@@ -4365,7 +4327,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     st_adaptive.set_active(profile.stream.adaptive_bitrate);
     st_adaptive_row.append(&st_adaptive_lbl);
     st_adaptive_row.append(&st_adaptive);
-    st_grid.attach(&st_adaptive_row, 0, 9, 2, 1);
+    st_grid.attach(&st_adaptive_row, 0, 6, 2, 1);
     let st_adaptive_note = gtk4::Label::new(Some(
         "Lower video bitrate when upload congests and recover it after a stable period; each change restarts the encoder and reconnects at the next keyframe.",
     ));
@@ -4373,7 +4335,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     st_adaptive_note.set_hexpand(true);
     st_adaptive_note.set_wrap(true);
     st_adaptive_note.add_css_class("dim-label");
-    st_grid.attach(&st_adaptive_note, 0, 10, 2, 1);
+    st_grid.attach(&st_adaptive_note, 0, 7, 2, 1);
     content.append(&st_grid);
     let st_encoder_controls = encoder_options_expander(
         &content,
@@ -4705,19 +4667,20 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let out_color_range = out_color_range.clone();
         apply_btn.connect_clicked(move |_| {
             let active = outputs_active(&app_rc);
-            let new_canvas = (cw.value() as u32, ch.value() as u32, cfps.value() as u32);
+            let new_canvas = config::CanvasConfig {
+                width: cw.value().round().max(0.0) as u32,
+                height: ch.value().round().max(0.0) as u32,
+                fps: cfps.value().round().max(0.0) as u32,
+            }
+            .normalized();
             let mut app = app_rc.borrow_mut();
-            if active
-                && new_canvas
-                    != (
-                        app.profile.canvas.width,
-                        app.profile.canvas.height,
-                        app.profile.canvas.fps,
-                    )
-            {
+            if active && new_canvas != app.profile.canvas {
                 msg_label.set_text("Canvas settings cannot change while recording or streaming.");
                 return;
             }
+            cw.set_value(new_canvas.width as f64);
+            ch.set_value(new_canvas.height as f64);
+            cfps.set_value(new_canvas.fps as f64);
             let new_stream_key = key_entry.text().trim().to_string();
             let remove_stream_key = key_remove_requested.get() && new_stream_key.is_empty();
             if !new_stream_key.is_empty() {
@@ -4733,9 +4696,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                 }
                 app.profile.stream.legacy_key.clear();
             }
-            app.profile.canvas.width = new_canvas.0.max(160);
-            app.profile.canvas.height = new_canvas.1.max(90);
-            app.profile.canvas.fps = new_canvas.2.max(1);
+            app.profile.canvas = new_canvas;
             let color_space_idx = out_color_space.selected() as usize % ColorSpace::options().len();
             app.profile.color_space = ColorSpace::options()[color_space_idx];
             let color_range_idx = out_color_range.selected() as usize % ColorRange::options().len();
@@ -4746,19 +4707,6 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                 codec_ids[rec_codec.selected() as usize % codec_ids.len()].to_string();
             app.profile.recording.encoder = rec_encoder_controls.current_config();
             app.profile.recording.cq = rec_cq.value() as u32;
-            app.profile.recording.fps = rec_fps.value() as u32;
-            let rec_w_val = rec_w.value() as u32;
-            app.profile.recording.width = if rec_w_val >= MIN_OUTPUT_WIDTH {
-                rec_w_val
-            } else {
-                0
-            };
-            let rec_h_val = rec_h.value() as u32;
-            app.profile.recording.height = if rec_h_val >= MIN_OUTPUT_HEIGHT {
-                rec_h_val
-            } else {
-                0
-            };
             app.profile.recording.audio_bitrate_kbps = rec_ab.value() as u32;
             app.profile.recording.separate_audio_tracks = rec_tracks.is_active();
             app.profile.recording.use_stream_encoder = rec_stream.is_active();
@@ -4767,19 +4715,6 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.profile.stream.codec =
                 codec_ids[st_codec.selected() as usize % codec_ids.len()].to_string();
             app.profile.stream.encoder = st_encoder_controls.current_config();
-            let st_w_val = st_w.value() as u32;
-            app.profile.stream.width = if st_w_val >= MIN_OUTPUT_WIDTH {
-                st_w_val
-            } else {
-                0
-            };
-            let st_h_val = st_h.value() as u32;
-            app.profile.stream.height = if st_h_val >= MIN_OUTPUT_HEIGHT {
-                st_h_val
-            } else {
-                0
-            };
-            app.profile.stream.fps = st_fps.value() as u32;
             app.profile.stream.bitrate_kbps = st_br.value() as u32;
             app.profile.stream.keyframe_seconds = st_kf.value() as u32;
             app.profile.stream.audio_bitrate_kbps = st_ab.value() as u32;

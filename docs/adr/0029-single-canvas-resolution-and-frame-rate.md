@@ -1,0 +1,11 @@
+# Use the Canvas resolution and frame rate for every Output
+
+Recording and Streaming previously exposed their own optional `width`, `height` and `fps` keys (with `0` meaning "follow the Canvas") and a per-Output `encoder.scale_filter`. Those settings allowed each Output to produce a different resolution or frame rate from the Canvas and forced every Output frame through a GPU Canvas→Output scaling pass. The Canvas already defines the composition geometry and frame rate, so per-Output values mostly duplicated or contradicted it.
+
+The Canvas is now the single source of truth: Recording and Streaming always encode at the Canvas Width, Height and FPS, with no output-specific dimensions, frame rate or scaling filter. The GPU YUV conversion reads the Canvas-sized program target 1:1 (no scaling kernel); the Source Placement `scale_filter` remains unchanged and applies only when a Placement scales its Source into a Scene.
+
+To keep every Canvas valid for NV12 conversion and all supported encoders (NVENC H.264/HEVC and x264), loaded and applied Canvas settings are normalized: Width clamped to 160–7680, Height clamped to 90–4320 (both rounded up to a multiple of 4, so the effective minimum Height is 92), and FPS clamped to 1–240. Corrected values are written back to the Profile and reflected in Preferences. The per-Output frame accumulator (`should_emit_frame`) and the Output FPS resolution logic are removed because Outputs receive every Canvas frame.
+
+Legacy Profile files may still contain per-Output `width`, `height`, `fps` or `scale_filter` keys. They are accepted on load and ignored; the existing Profile migration on startup and load rewrites the file without those keys and persists normalized Canvas values, reporting failures without blocking startup. Older per-Output `color_space`/`color_range` migration (ADR 0028) continues to apply in the same pass.
+
+Considered alternatives were keeping a hidden default scaling filter (unnecessary once sizes match), moving `scale_filter` to a shared Profile-level setting (adds a setting with no effect at 1:1), and rejecting legacy keys on load (breaks existing Profiles). Amends ADR 0028 by removing the per-Output `scale_filter`; the Canvas definition in `GLOSSARY.md` and the Preferences/Configuration documentation in `README.md` are updated accordingly.

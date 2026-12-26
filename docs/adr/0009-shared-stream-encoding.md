@@ -9,3 +9,5 @@ Considered alternatives were keeping one independent encoder per Output (simpler
 Amended by ADR 0021 (the shared encoder emits FLV tags and the Stream sink runs in-process) and ADR 0022 (the Recording sink encodes its audio and muxes fragmented MP4 in-process).
 
 Amended by ADR 0023: the shared video encoder runs in-process through NVENC/x264 FFI instead of an `ffmpeg` process.
+
+Amended by ADR 0029: Recording and Stream both use the Canvas resolution and frame rate, so Stream Encoder Reuse no longer inherits resolution or FPS from the Stream.

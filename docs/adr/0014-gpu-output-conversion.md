@@ -11,3 +11,5 @@ Considered alternatives were keeping CPU swscale, using `ffmpeg` CUDA filters (`
 Amended: every in-process video encoder now consumes NV12, including `libx264` (`X264_CSP_NV12` input picture; the shim copies the packed Y and UV planes respecting x264's row strides). The GPU conversion pass always writes two plane targets (R8 luma and RG8 packed UV), the I420 conversion path and `YuvFormat` are gone, and a single PBO readback covers both planes. Outputs with the same resolution, color settings and scaling filter now share the converted NV12 frame even when they use different codecs. `YuvConversionSpec` therefore contains no pixel-format field.
 
 Amended: `color_space` and `color_range` moved from per-Output encoder keys to shared Profile-level settings; see ADR 0028. `scale_filter` remains per Output.
+
+Amended by ADR 0029: Outputs use the Canvas resolution and frame rate 1:1; the per-Output `scale_filter` and GPU Canvas→Output scaling are removed.

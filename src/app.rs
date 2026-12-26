@@ -168,7 +168,7 @@ pub struct App {
 impl App {
     pub fn new(started_headless: bool) -> Result<Rc<RefCell<App>>, String> {
         let (global, mut profile) = config::init_config()?;
-        for error in config::migrate_all_profile_color_settings() {
+        for error in config::migrate_all_profile_settings() {
             eprintln!("camerino: {error}");
             notify("Camerino error", &error);
         }
@@ -395,7 +395,7 @@ impl App {
         }
         let name = config::sanitize_profile_name(name)?;
         let mut profile = config::load_profile(&name)?;
-        if let Err(e) = config::migrate_profile_color_settings(&name) {
+        if let Err(e) = config::migrate_profile_settings(&name) {
             notify("Camerino error", &e);
         }
         if let Err(e) = config::migrate_legacy_key(&secrets::KeyringStore, &name, &mut profile) {

@@ -95,8 +95,7 @@ int camerino_gl_target_export_dmabuf(CamerinoGL *gl, CamerinoTarget *target,
 int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
 int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
                             CamerinoTarget *y, CamerinoTarget *u,
-                            int color_space, int color_range, int scale_filter,
-                            int out_w, int out_h);
+                            int color_space, int color_range);
 int camerino_gl_read_plane(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
 
 int camerino_gl_async_readback_supported(CamerinoGL *gl);

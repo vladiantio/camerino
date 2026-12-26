@@ -30,9 +30,7 @@ pub struct OutputHandle {
     pub paused_since: Option<Instant>,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     pub paused_flag: Arc<AtomicBool>,
-    pub fps: u32,
     pub conversion: YuvConversionSpec,
-    pub frame_accumulator: f64,
     encoder: Option<SharedVideoEncoder>,
     sink: Option<RecordingSink>,
 }
@@ -70,23 +68,6 @@ impl OutputHandle {
         }
     }
 
-    pub fn should_emit_frame(&mut self, canvas_fps: u32) -> bool {
-        if self.paused {
-            return false;
-        }
-        let ratio = self.fps as f64 / canvas_fps.max(1) as f64;
-        if ratio >= 0.999 {
-            return true;
-        }
-        self.frame_accumulator += ratio;
-        if self.frame_accumulator >= 0.999 {
-            self.frame_accumulator -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn send_video(&self, frame: Arc<VideoFrame>) {
         if let Some(encoder) = &self.encoder {
             encoder.send_video(frame);
@@ -116,37 +97,6 @@ fn normalize_codec(codec: &str) -> &'static str {
     EncoderCodec::from_id(codec).ffmpeg_name()
 }
 
-fn pad_to_four(n: u32) -> u32 {
-    let r = n % 4;
-    if r == 0 {
-        n
-    } else {
-        n + (4 - r)
-    }
-}
-
-/// Smallest output dimensions accepted by all supported encoders (including NVENC HEVC).
-/// Configured values below these limits are treated as "use canvas".
-pub const MIN_OUTPUT_WIDTH: u32 = 160;
-pub const MIN_OUTPUT_HEIGHT: u32 = 90;
-
-fn resolve_output_dimension(configured: u32, canvas: u32, minimum: u32) -> u32 {
-    let value = if configured >= minimum {
-        configured
-    } else {
-        canvas.max(minimum)
-    };
-    pad_to_four(value.max(minimum))
-}
-
-fn resolve_fps(configured: u32, canvas_fps: u32) -> u32 {
-    if configured == 0 {
-        canvas_fps.max(1)
-    } else {
-        configured
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct VideoSpec {
     pub out_w: u32,
@@ -166,12 +116,10 @@ impl VideoSpec {
     pub fn for_stream(profile: &Profile) -> Self {
         let stream = &profile.stream;
         let canvas = &profile.canvas;
-        let in_w = canvas.width.max(2);
-        let in_h = canvas.height.max(2);
         Self {
-            out_w: resolve_output_dimension(stream.width, in_w, MIN_OUTPUT_WIDTH),
-            out_h: resolve_output_dimension(stream.height, in_h, MIN_OUTPUT_HEIGHT),
-            fps: resolve_fps(stream.fps, canvas.fps),
+            out_w: canvas.width,
+            out_h: canvas.height,
+            fps: canvas.fps.max(1),
             codec: normalize_codec(&stream.codec).to_string(),
             bitrate_kbps: stream.bitrate_kbps,
             cq: None,
@@ -186,12 +134,10 @@ impl VideoSpec {
     pub fn for_recording(profile: &Profile) -> Self {
         let rec = &profile.recording;
         let canvas = &profile.canvas;
-        let in_w = canvas.width.max(2);
-        let in_h = canvas.height.max(2);
         Self {
-            out_w: resolve_output_dimension(rec.width, in_w, MIN_OUTPUT_WIDTH),
-            out_h: resolve_output_dimension(rec.height, in_h, MIN_OUTPUT_HEIGHT),
-            fps: resolve_fps(rec.fps, canvas.fps),
+            out_w: canvas.width,
+            out_h: canvas.height,
+            fps: canvas.fps.max(1),
             codec: normalize_codec(&rec.codec).to_string(),
             bitrate_kbps: 0,
             cq: Some(rec.cq),
@@ -208,14 +154,11 @@ impl VideoSpec {
     }
 
     pub fn conversion(&self) -> YuvConversionSpec {
-        let codec = EncoderCodec::from_id(&self.codec);
-        let resolved = self.encoder.resolved(codec, self.output);
         YuvConversionSpec {
             width: self.out_w,
             height: self.out_h,
             color_space: self.color_space,
             color_range: self.color_range,
-            scale_filter: resolved.scale_filter,
         }
     }
 }
@@ -363,7 +306,6 @@ fn send_chunk(fanout: &Arc<Mutex<Fanout>>, chunk: &Arc<VideoChunk>) {
 pub struct SharedVideoEncoder {
     spec: VideoSpec,
     video_tx: Option<SyncSender<Arc<VideoFrame>>>,
-    frame_accumulator: f64,
     sinks: Arc<Mutex<Fanout>>,
     error: Arc<Mutex<Option<String>>>,
     encoder_thread: Option<JoinHandle<()>>,
@@ -476,7 +418,6 @@ impl SharedVideoEncoder {
         Ok(Self {
             spec,
             video_tx: Some(video_tx),
-            frame_accumulator: 0.0,
             sinks,
             error,
             encoder_thread: Some(encoder_thread),
@@ -489,20 +430,6 @@ impl SharedVideoEncoder {
 
     pub fn spec(&self) -> &VideoSpec {
         &self.spec
-    }
-
-    pub fn should_emit_frame(&mut self, canvas_fps: u32) -> bool {
-        let ratio = self.spec.fps as f64 / canvas_fps.max(1) as f64;
-        if ratio >= 0.999 {
-            return true;
-        }
-        self.frame_accumulator += ratio;
-        if self.frame_accumulator >= 0.999 {
-            self.frame_accumulator -= 1.0;
-            true
-        } else {
-            false
-        }
     }
 
     pub fn send_video(&self, frame: Arc<VideoFrame>) {
@@ -1085,7 +1012,6 @@ pub fn start_recording(
 ) -> Result<OutputHandle, String> {
     let spec = VideoSpec::for_recording(profile);
     let conversion = spec.conversion();
-    let fps = spec.fps;
     let encoder = SharedVideoEncoder::new(spec)?;
     let paused_flag = Arc::new(AtomicBool::new(false));
     let sink = match start_recording_sink(
@@ -1112,9 +1038,7 @@ pub fn start_recording(
         paused_since: None,
         audio_txs,
         paused_flag,
-        fps,
         conversion,
-        frame_accumulator: 0.0,
         encoder: Some(encoder),
         sink: Some(sink),
     })
@@ -1157,7 +1081,7 @@ mod tests {
     use super::*;
     use crate::config::{
         ColorRange, ColorSpace, EncoderAq, EncoderMultipass, EncoderPreset, EncoderProfile,
-        EncoderTune, ScaleFilter,
+        EncoderTune,
     };
     use crate::engine::rtmp::test_server::{ca_cert_path, ConnRecord, FakeRtmpServer, ServerMode};
     use gio::prelude::*;
@@ -1257,50 +1181,44 @@ mod tests {
     }
 
     #[test]
-    fn video_spec_feeds_yuv_at_output_resolution_with_color_metadata() {
+    fn video_spec_feeds_yuv_at_canvas_resolution_with_color_metadata() {
         let mut profile = Profile::default();
         profile.canvas.width = 1920;
         profile.canvas.height = 1080;
+        profile.canvas.fps = 60;
         profile.stream.codec = "h264_nvenc".to_string();
-        profile.stream.width = 1280;
-        profile.stream.height = 720;
-        profile.stream.fps = 30;
         let spec = VideoSpec::for_stream(&profile);
-        assert_eq!(spec.conversion().width, 1280);
-        assert_eq!(spec.conversion().height, 720);
+        assert_eq!((spec.out_w, spec.out_h, spec.fps), (1920, 1080, 60));
+        assert_eq!(spec.conversion().width, 1920);
+        assert_eq!(spec.conversion().height, 1080);
         assert_eq!(spec.conversion().color_space, ColorSpace::Bt709);
         assert_eq!(spec.conversion().color_range, ColorRange::Limited);
 
         profile.stream.codec = "libx264".to_string();
         profile.color_space = ColorSpace::Bt601;
         profile.color_range = ColorRange::Full;
-        profile.stream.encoder.scale_filter = Some(ScaleFilter::Area);
         let spec = VideoSpec::for_stream(&profile);
         let spec_conversion = spec.conversion();
         assert_eq!(spec_conversion.color_space, ColorSpace::Bt601);
         assert_eq!(spec_conversion.color_range, ColorRange::Full);
-        assert_eq!(spec_conversion.scale_filter, ScaleFilter::Area);
         let recording_conversion = VideoSpec::for_recording(&profile).conversion();
         assert_eq!(recording_conversion.color_space, ColorSpace::Bt601);
         assert_eq!(recording_conversion.color_range, ColorRange::Full);
     }
 
     #[test]
-    fn invalid_configured_dimensions_fall_back_to_canvas() {
-        assert_eq!(resolve_output_dimension(32, 1920, MIN_OUTPUT_WIDTH), 1920);
-        assert_eq!(resolve_output_dimension(0, 1920, MIN_OUTPUT_WIDTH), 1920);
-        assert_eq!(resolve_output_dimension(0, 1080, MIN_OUTPUT_HEIGHT), 1080);
-        assert_eq!(resolve_output_dimension(1280, 1920, MIN_OUTPUT_WIDTH), 1280);
-        assert_eq!(resolve_output_dimension(720, 1080, MIN_OUTPUT_HEIGHT), 720);
-        // Tiny canvases are clamped to the encoder minimum and padded to a multiple of four.
-        assert_eq!(resolve_output_dimension(0, 2, MIN_OUTPUT_HEIGHT), 92);
-    }
-
-    #[test]
-    fn zero_configured_fps_follows_canvas() {
-        assert_eq!(resolve_fps(0, 60), 60);
-        assert_eq!(resolve_fps(0, 0), 1);
-        assert_eq!(resolve_fps(30, 60), 30);
+    fn stream_and_recording_specs_follow_canvas_dimensions_and_fps() {
+        let mut profile = Profile::default();
+        profile.canvas.width = 160;
+        profile.canvas.height = 92;
+        profile.canvas.fps = 24;
+        let stream = VideoSpec::for_stream(&profile);
+        let recording = VideoSpec::for_recording(&profile);
+        assert_eq!((stream.out_w, stream.out_h, stream.fps), (160, 92, 24));
+        assert_eq!(
+            (recording.out_w, recording.out_h, recording.fps),
+            (160, 92, 24)
+        );
     }
 
     #[test]
@@ -1312,10 +1230,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("camerino-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         profile.recording.directory = dir.to_string_lossy().into_owned();
-        // Values below the encoder minimum must not break the output.
-        profile.recording.width = 32;
-        profile.recording.height = 0;
-        profile.recording.fps = 30;
         profile.recording.codec = "libx264".to_string();
         let handle = start_recording(&profile, Vec::new()).unwrap();
         let OutputKind::Recording { path } = &handle.kind;
@@ -1344,15 +1258,12 @@ mod tests {
     }
 
     #[test]
-    fn recording_spec_uses_recording_quality_and_resolution() {
+    fn recording_spec_uses_recording_quality_and_canvas_geometry() {
         let mut profile = Profile::default();
-        profile.canvas.width = 1920;
-        profile.canvas.height = 1080;
-        profile.canvas.fps = 60;
+        profile.canvas.width = 1280;
+        profile.canvas.height = 720;
+        profile.canvas.fps = 30;
         profile.recording.codec = "hevc_nvenc".to_string();
-        profile.recording.width = 1280;
-        profile.recording.height = 720;
-        profile.recording.fps = 30;
         profile.recording.cq = 24;
         profile.color_space = ColorSpace::Bt601;
         profile.color_range = ColorRange::Full;
@@ -1390,7 +1301,6 @@ mod tests {
         profile.recording.filename_pattern = "own-pause.mp4".to_string();
         profile.recording.codec = "libx264".to_string();
         profile.recording.cq = 26;
-        profile.recording.fps = 20;
 
         let mut handle = start_recording(&profile, Vec::new()).unwrap();
         let OutputKind::Recording { path } = &handle.kind;
@@ -1470,7 +1380,6 @@ mod tests {
             profile.recording.filename_pattern = format!("own-{codec}.mp4");
             profile.recording.codec = codec.to_string();
             profile.recording.cq = 28;
-            profile.recording.fps = 20;
             profile.recording.separate_audio_tracks = true;
 
             let handle = start_recording(&profile, tracks.clone()).unwrap();
@@ -1561,7 +1470,6 @@ mod tests {
         profile.recording.directory = dir.to_string_lossy().into_owned();
         profile.recording.filename_pattern = "own-error.mp4".to_string();
         profile.recording.codec = "libx264".to_string();
-        profile.recording.fps = 20;
         let handle = start_recording(&profile, Vec::new()).unwrap();
         handle.send_video(VideoFrame::new(vec![0u8; 10]));
         let deadline = Instant::now() + Duration::from_secs(5);
