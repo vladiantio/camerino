@@ -220,8 +220,6 @@ extern "C" {
         src: *mut CamerinoTarget,
         y: *mut CamerinoTarget,
         u: *mut CamerinoTarget,
-        v: *mut CamerinoTarget,
-        format: c_int,
         color_space: c_int,
         color_range: c_int,
         scale_filter: c_int,
@@ -240,7 +238,6 @@ extern "C" {
         gl: *mut CamerinoGL,
         y: *mut CamerinoTarget,
         u: *mut CamerinoTarget,
-        v: *mut CamerinoTarget,
         pbo: u32,
         frame_len: c_int,
     ) -> *mut c_void;
@@ -250,16 +247,9 @@ extern "C" {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum YuvFormat {
-    Nv12,
-    I420,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct YuvConversionSpec {
     pub width: u32,
     pub height: u32,
-    pub format: YuvFormat,
     pub color_space: ColorSpace,
     pub color_range: ColorRange,
     pub scale_filter: ScaleFilter,
@@ -277,12 +267,10 @@ pub struct YuvFrameConverter {
     spec: YuvConversionSpec,
     width: u32,
     height: u32,
-    format: YuvFormat,
     frame_len: usize,
     gl: *mut CamerinoGL,
     y: GlTarget,
     u: GlTarget,
-    v: Option<GlTarget>,
     pool: Arc<FramePool>,
     async_enabled: bool,
     free_pbos: Vec<u32>,
@@ -293,19 +281,12 @@ impl YuvFrameConverter {
     pub fn new(gl: &GlEngine, spec: YuvConversionSpec) -> Option<Self> {
         let width = spec.width;
         let height = spec.height;
-        let format = spec.format;
         if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return None;
         }
         gl.make_current();
         let y = gl.target_new_format(width, height, 1)?;
-        let (u, v) = match format {
-            YuvFormat::Nv12 => (gl.target_new_format(width / 2, height / 2, 2)?, None),
-            YuvFormat::I420 => (
-                gl.target_new_format(width / 2, height / 2, 1)?,
-                Some(gl.target_new_format(width / 2, height / 2, 1)?),
-            ),
-        };
+        let u = gl.target_new_format(width / 2, height / 2, 2)?;
         let frame_len = (width as usize) * (height as usize) * 3 / 2;
         let pool = FramePool::new(frame_len, FRAME_POOL_MAX_BUFFERS);
         let mut free_pbos = Vec::new();
@@ -329,12 +310,10 @@ impl YuvFrameConverter {
             spec,
             width,
             height,
-            format,
             frame_len,
             gl: gl.ptr,
             y,
             u,
-            v,
             pool,
             async_enabled,
             free_pbos,
@@ -344,10 +323,6 @@ impl YuvFrameConverter {
 
     fn render_planes(&self, gl: &GlEngine, source: &GlTarget) -> bool {
         gl.make_current();
-        let format = match self.format {
-            YuvFormat::Nv12 => 0,
-            YuvFormat::I420 => 1,
-        };
         let color_space = match self.spec.color_space {
             ColorSpace::Bt709 => 0,
             ColorSpace::Bt601 => 1,
@@ -357,15 +332,12 @@ impl YuvFrameConverter {
             ColorRange::Full => 1,
         };
         let scale_filter = scale_filter_code(self.spec.scale_filter);
-        let v_ptr = self.v.as_ref().map(|t| t.ptr).unwrap_or(ptr::null_mut());
         unsafe {
             camerino_gl_convert_yuv(
                 gl.ptr,
                 source.ptr,
                 self.y.ptr,
                 self.u.ptr,
-                v_ptr,
-                format,
                 color_space,
                 color_range,
                 scale_filter,
@@ -382,21 +354,11 @@ impl YuvFrameConverter {
             return None;
         }
         let y_len = (self.width as usize) * (self.height as usize);
-        let chroma_len = y_len / 4;
         let out_ptr = buf.as_mut_ptr();
         let read_y = unsafe { camerino_gl_read_plane(gl.ptr, self.y.ptr, out_ptr) != 0 };
         let read_u = read_y
             && unsafe { camerino_gl_read_plane(gl.ptr, self.u.ptr, out_ptr.add(y_len)) != 0 };
-        let read_v = match self.v.as_ref() {
-            Some(v) => {
-                read_u
-                    && unsafe {
-                        camerino_gl_read_plane(gl.ptr, v.ptr, out_ptr.add(y_len + chroma_len)) != 0
-                    }
-            }
-            None => true,
-        };
-        if !read_y || !read_u || !read_v {
+        if !read_y || !read_u {
             drop(self.pool.wrap(buf));
             return None;
         }
@@ -412,13 +374,11 @@ impl YuvFrameConverter {
             self.free_pbos.push(pbo);
             return None;
         }
-        let v_ptr = self.v.as_ref().map(|t| t.ptr).unwrap_or(ptr::null_mut());
         let sync = unsafe {
             camerino_gl_read_planes_to_pbo(
                 gl.ptr,
                 self.y.ptr,
                 self.u.ptr,
-                v_ptr,
                 pbo,
                 self.frame_len as c_int,
             )

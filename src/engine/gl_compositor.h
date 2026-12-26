@@ -29,9 +29,6 @@ const char *camerino_gl_drm_render_node(CamerinoGL *gl);
 #define CAM_TARGET_RG8 2
 #define CAM_TARGET_RGB8 3
 
-#define CAM_YUV_NV12 0
-#define CAM_YUV_I420 1
-
 #define CAM_COLOR_SPACE_BT709 0
 #define CAM_COLOR_SPACE_BT601 1
 
@@ -97,8 +94,8 @@ int camerino_gl_target_export_dmabuf(CamerinoGL *gl, CamerinoTarget *target,
                                      int *out_fd, int *out_stride, int *out_offset);
 int camerino_gl_read_target(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
 int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
-                            CamerinoTarget *y, CamerinoTarget *u, CamerinoTarget *v,
-                            int format, int color_space, int color_range, int scale_filter,
+                            CamerinoTarget *y, CamerinoTarget *u,
+                            int color_space, int color_range, int scale_filter,
                             int out_w, int out_h);
 int camerino_gl_read_plane(CamerinoGL *gl, CamerinoTarget *target, uint8_t *dst);
 
@@ -106,7 +103,7 @@ int camerino_gl_async_readback_supported(CamerinoGL *gl);
 uint32_t camerino_gl_pbo_create(CamerinoGL *gl, int size);
 void camerino_gl_pbo_destroy(CamerinoGL *gl, uint32_t pbo);
 void *camerino_gl_read_planes_to_pbo(CamerinoGL *gl, CamerinoTarget *y,
-                                      CamerinoTarget *u, CamerinoTarget *v,
+                                      CamerinoTarget *u,
                                       uint32_t pbo, int frame_len);
 int camerino_gl_sync_ready(CamerinoGL *gl, void *sync, uint64_t timeout_ns);
 int camerino_gl_pbo_copy(CamerinoGL *gl, uint32_t pbo, int size, uint8_t *dst);

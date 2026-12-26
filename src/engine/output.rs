@@ -3,7 +3,7 @@ use crate::config::{
 };
 use crate::engine::aac::AacEncoder;
 use crate::engine::frame::VideoFrame;
-use crate::engine::gl::{YuvConversionSpec, YuvFormat};
+use crate::engine::gl::YuvConversionSpec;
 use crate::engine::mp4::{AudioTrackConfig, FragmentedMp4Writer};
 use crate::engine::rtmp::{self, RtmpMediaSink, RtmpShared, RtmpTarget, StreamMetadata};
 use crate::engine::video_encoder::{EncoderParams, VideoEncoder};
@@ -115,14 +115,6 @@ fn normalize_codec(codec: &str) -> &'static str {
     EncoderCodec::from_id(codec).ffmpeg_name()
 }
 
-fn yuv_format_for(codec: EncoderCodec) -> YuvFormat {
-    if codec == EncoderCodec::LibX264 {
-        YuvFormat::I420
-    } else {
-        YuvFormat::Nv12
-    }
-}
-
 fn pad_to_four(n: u32) -> u32 {
     let r = n % 4;
     if r == 0 {
@@ -214,7 +206,6 @@ impl VideoSpec {
         YuvConversionSpec {
             width: self.out_w,
             height: self.out_h,
-            format: yuv_format_for(codec),
             color_space: resolved.color_space,
             color_range: resolved.color_range,
             scale_filter: resolved.scale_filter,
@@ -1266,7 +1257,6 @@ mod tests {
         profile.stream.height = 720;
         profile.stream.fps = 30;
         let spec = VideoSpec::for_stream(&profile);
-        assert_eq!(spec.conversion().format, YuvFormat::Nv12);
         assert_eq!(spec.conversion().width, 1280);
         assert_eq!(spec.conversion().height, 720);
         assert_eq!(spec.conversion().color_space, ColorSpace::Bt709);
@@ -1278,16 +1268,9 @@ mod tests {
         profile.stream.encoder.scale_filter = Some(ScaleFilter::Area);
         let spec = VideoSpec::for_stream(&profile);
         let spec_conversion = spec.conversion();
-        assert_eq!(spec_conversion.format, YuvFormat::I420);
         assert_eq!(spec_conversion.color_space, ColorSpace::Bt601);
         assert_eq!(spec_conversion.color_range, ColorRange::Full);
         assert_eq!(spec_conversion.scale_filter, ScaleFilter::Area);
-
-        profile.stream.codec = "hevc_nvenc".to_string();
-        assert_eq!(
-            VideoSpec::for_stream(&profile).conversion().format,
-            YuvFormat::Nv12
-        );
     }
 
     #[test]
@@ -1374,13 +1357,12 @@ mod tests {
         let conversion = spec.conversion();
         assert_eq!(conversion.width, 1280);
         assert_eq!(conversion.height, 720);
-        assert_eq!(conversion.format, YuvFormat::Nv12);
         assert_eq!(conversion.color_space, ColorSpace::Bt601);
         assert_eq!(conversion.color_range, ColorRange::Full);
 
         profile.recording.codec = "libx264".to_string();
         let spec = VideoSpec::for_recording(&profile);
-        assert_eq!(spec.conversion().format, YuvFormat::I420);
+        assert_eq!(spec.conversion(), conversion);
     }
 
     #[test]

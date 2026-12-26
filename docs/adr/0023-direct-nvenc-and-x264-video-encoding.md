@@ -11,3 +11,5 @@ NVENC uses synchronous encoding (`enableEncodeAsync = 0`, `enablePTD = 1`) with 
 Amended by ADR 0024: the Own Recording path also moved in-process. The C shims gained a constant-quality mode (x264 CRF and NVENC VBR `targetQuality` with zero bitrate/VBV) to preserve `recording.cq`, and `RecordingSink` is now shared by Shared and Own Recordings.
 
 Amended by ADR 0025: x264's thread count is configurable through the optional `x264_threads` encoder key (absent or 0 = `max(1, logical CPUs / 2)`, otherwise 1–64) and is passed to `x264_param_t.i_threads`.
+
+Amended: all video encoders now take NV12 input. x264 uses `X264_CSP_NV12` for both the encoder parameter and its input picture, and the shim copies tightly packed Y and packed UV rows into the allocated picture planes using each plane's stride instead of copying I420 planes.

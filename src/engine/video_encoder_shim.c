@@ -169,7 +169,7 @@ static int x264_create(CamVideoEncoder *enc, const CamVideoConfig *cfg, char *er
     }
     param.i_width = cfg->width;
     param.i_height = cfg->height;
-    param.i_csp = X264_CSP_I420;
+    param.i_csp = X264_CSP_NV12;
     param.i_log_level = X264_LOG_ERROR;
     param.b_annexb = 1;
     param.b_repeat_headers = 0;
@@ -229,7 +229,7 @@ static int x264_create(CamVideoEncoder *enc, const CamVideoConfig *cfg, char *er
         set_error(err, err_len, "x264_encoder_open failed");
         return -1;
     }
-    if (x264_picture_alloc(&enc->x264_pic_in, X264_CSP_I420, cfg->width, cfg->height) < 0) {
+    if (x264_picture_alloc(&enc->x264_pic_in, X264_CSP_NV12, cfg->width, cfg->height) < 0) {
         set_error(err, err_len, "x264 picture allocation failed");
         return -1;
     }
@@ -288,17 +288,14 @@ static int x264_encode(CamVideoEncoder *enc, const uint8_t *frame, int64_t frame
                        size_t err_len) {
     x264_picture_t *pic_in = &enc->x264_pic_in;
     const uint8_t *y_plane = frame;
-    const uint8_t *u_plane = frame + (size_t)enc->width * (size_t)enc->height;
-    const uint8_t *v_plane = u_plane + (size_t)(enc->width / 2) * (size_t)(enc->height / 2);
+    const uint8_t *uv_plane = frame + (size_t)enc->width * (size_t)enc->height;
     for (int row = 0; row < enc->height; row++) {
         memcpy(pic_in->img.plane[0] + (size_t)row * (size_t)pic_in->img.i_stride[0],
                y_plane + (size_t)row * (size_t)enc->width, (size_t)enc->width);
     }
     for (int row = 0; row < enc->height / 2; row++) {
         memcpy(pic_in->img.plane[1] + (size_t)row * (size_t)pic_in->img.i_stride[1],
-               u_plane + (size_t)row * (size_t)(enc->width / 2), (size_t)(enc->width / 2));
-        memcpy(pic_in->img.plane[2] + (size_t)row * (size_t)pic_in->img.i_stride[2],
-               v_plane + (size_t)row * (size_t)(enc->width / 2), (size_t)(enc->width / 2));
+               uv_plane + (size_t)row * (size_t)enc->width, (size_t)enc->width);
     }
     pic_in->i_pts = frame_index;
     pic_in->i_type = X264_TYPE_AUTO;

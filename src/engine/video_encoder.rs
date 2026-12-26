@@ -961,4 +961,111 @@ mod tests {
         });
         assert!(out_of_range.is_err());
     }
+
+    #[test]
+    fn x264_encodes_packed_nv12_with_non_uniform_chroma() {
+        use crate::config::{EncoderConfig, EncoderOutput};
+        use std::process::Command;
+
+        fn flv_tag(out: &mut Vec<u8>, timestamp: u32, payload: &[u8]) {
+            let size = payload.len() as u32;
+            out.push(9);
+            out.extend_from_slice(&size.to_be_bytes()[1..]);
+            out.extend_from_slice(&timestamp.to_be_bytes()[1..]);
+            out.push((timestamp >> 24) as u8);
+            out.extend_from_slice(&[0, 0, 0]);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&(11 + size).to_be_bytes());
+        }
+
+        // Width deliberately not a multiple of 16 so x264's picture stride can
+        // differ from the packed frame row width.
+        let width = 324usize;
+        let height = 180usize;
+        let encoder_config = EncoderConfig {
+            tune: Some(EncoderTune::None),
+            b_frames: Some(0),
+            x264_threads: Some(2),
+            color_range: Some(ColorRange::Full),
+            ..Default::default()
+        };
+        let resolved = encoder_config.resolved(EncoderCodec::LibX264, EncoderOutput::Recording);
+        let params = EncoderParams {
+            codec: EncoderCodec::LibX264,
+            width: width as u32,
+            height: height as u32,
+            fps: 20,
+            bitrate_kbps: 0,
+            cq: Some(10),
+            keyframe_seconds: 1,
+            resolved,
+        };
+        let mut encoder = VideoEncoder::new(&params).unwrap();
+        let mut frame = vec![128u8; width * height * 3 / 2];
+        for y in 0..height {
+            for x in 0..width {
+                frame[y * width + x] = if x < width / 2 { 200 } else { 80 };
+            }
+        }
+        for y in 0..height / 2 {
+            for cx in 0..width / 2 {
+                let (u, v) = if cx < width / 4 {
+                    (64u8, 240u8)
+                } else {
+                    (200u8, 64u8)
+                };
+                let idx = width * height + y * width + cx * 2;
+                frame[idx] = u;
+                frame[idx + 1] = v;
+            }
+        }
+        let mut frames = Vec::new();
+        for index in 0..5u64 {
+            frames.extend(encoder.encode_frame(&frame, index).unwrap());
+        }
+        frames.extend(encoder.flush().unwrap());
+
+        let mut flv = Vec::new();
+        flv.extend_from_slice(&[b'F', b'L', b'V', 1, 5, 0, 0, 0, 9, 0, 0, 0, 0]);
+        flv_tag(&mut flv, 0, encoder.sequence_header_payload());
+        for encoded in &frames {
+            flv_tag(&mut flv, encoded.timestamp_ms, &encoded.payload);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "camerino-x264-nv12-test-{}.flv",
+            std::process::id()
+        ));
+        std::fs::write(&path, &flv).unwrap();
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            decode.status.success(),
+            "x264 NV12 decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+        assert_eq!(decode.stdout.len(), width * height * 3);
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * width + x) * 3;
+            [
+                decode.stdout[offset],
+                decode.stdout[offset + 1],
+                decode.stdout[offset + 2],
+            ]
+        };
+        let left = pixel(60, 90);
+        let right = pixel(280, 90);
+        assert!(
+            left[0] > 180 && left[2] < 130,
+            "left pixel should be reddish: {left:?}"
+        );
+        assert!(
+            right[2] > 160 && right[0] < 80,
+            "right pixel should be bluish: {right:?}"
+        );
+    }
 }

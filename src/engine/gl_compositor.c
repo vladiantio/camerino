@@ -1391,15 +1391,11 @@ static int draw_yuv_plane(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *s
 }
 
 int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
-                            CamerinoTarget *y, CamerinoTarget *u, CamerinoTarget *v,
-                            int format, int color_space, int color_range, int scale_filter,
+                            CamerinoTarget *y, CamerinoTarget *u,
+                            int color_space, int color_range, int scale_filter,
                             int out_w, int out_h)
 {
     if (!gl || !src || !y || !u || out_w < 2 || out_h < 2 || (out_w & 1) || (out_h & 1))
-        return 0;
-    if (format != CAM_YUV_NV12 && format != CAM_YUV_I420)
-        return 0;
-    if (format == CAM_YUV_I420 && !v)
         return 0;
     if (!gl->yuv_prog) {
         set_error("yuv shader program missing");
@@ -1415,15 +1411,8 @@ int camerino_gl_convert_yuv(CamerinoGL *gl, CamerinoTarget *src,
     int identity = (src->w == out_w && src->h == out_h) ? 1 : 0;
     if (!draw_yuv_plane(gl, y, src, 0, scale_filter, identity, kr, kb, full_range, out_w, out_h))
         return 0;
-    if (format == CAM_YUV_NV12) {
-        if (!draw_yuv_plane(gl, u, src, 1, scale_filter, identity, kr, kb, full_range, out_w, out_h))
-            return 0;
-    } else {
-        if (!draw_yuv_plane(gl, u, src, 2, scale_filter, identity, kr, kb, full_range, out_w, out_h))
-            return 0;
-        if (!draw_yuv_plane(gl, v, src, 3, scale_filter, identity, kr, kb, full_range, out_w, out_h))
-            return 0;
-    }
+    if (!draw_yuv_plane(gl, u, src, 1, scale_filter, identity, kr, kb, full_range, out_w, out_h))
+        return 0;
     return 1;
 }
 
@@ -1476,7 +1465,7 @@ void camerino_gl_pbo_destroy(CamerinoGL *gl, uint32_t pbo)
 }
 
 void *camerino_gl_read_planes_to_pbo(CamerinoGL *gl, CamerinoTarget *y,
-                                      CamerinoTarget *u, CamerinoTarget *v,
+                                      CamerinoTarget *u,
                                       uint32_t pbo, int frame_len)
 {
     if (!gl || !y || !u || !gl->async_readback || pbo == 0 || frame_len <= 0)
@@ -1485,8 +1474,8 @@ void *camerino_gl_read_planes_to_pbo(CamerinoGL *gl, CamerinoTarget *y,
     }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    CamerinoTarget *planes[3] = {y, u, v};
-    int count = v ? 3 : 2;
+    CamerinoTarget *planes[2] = {y, u};
+    int count = 2;
     int offset = 0;
     for (int i = 0; i < count; i++) {
         CamerinoTarget *t = planes[i];

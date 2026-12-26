@@ -3874,7 +3874,6 @@ mod tests {
     use crate::config::{
         ColorRange, ColorSpace, ScaleFilter, SourcePlacement, StrokeAlign, TransitionsConfig,
     };
-    use crate::engine::gl::YuvFormat;
 
     // GPU tests create independent EGL contexts and DMA-BUF exports; running them
     // concurrently on the same render node makes driver operations flaky.
@@ -4555,7 +4554,6 @@ mod tests {
         let spec = YuvConversionSpec {
             width: 4,
             height: 4,
-            format: YuvFormat::Nv12,
             color_space: ColorSpace::Bt709,
             color_range: ColorRange::Limited,
             scale_filter: ScaleFilter::Bilinear,
