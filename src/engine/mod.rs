@@ -10,7 +10,7 @@ pub mod stinger;
 pub mod video_encoder;
 
 use crate::audio::filter::SAMPLE_RATE;
-use crate::audio::mixer::{AudioEngine, AudioRing};
+use crate::audio::mixer::{AudioEngine, AudioRing, SceneAudioMix};
 use crate::bounds;
 use crate::capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
 use crate::capture::pw::PwCapture;
@@ -567,6 +567,44 @@ pub struct Engine {
     gl: Rc<GlEngine>,
 }
 
+fn scene_audio_mix_for_transition(
+    kind: u8,
+    progress: f32,
+    elapsed_ms: f64,
+    point_ms: u64,
+    from: String,
+    to: String,
+) -> SceneAudioMix {
+    match kind {
+        0 | 1 => {
+            let t = progress.clamp(0.0, 1.0);
+            SceneAudioMix {
+                from: Some(from),
+                to: Some(to),
+                from_gain: (t * std::f32::consts::FRAC_PI_2).cos(),
+                to_gain: (t * std::f32::consts::FRAC_PI_2).sin(),
+            }
+        }
+        _ => {
+            if elapsed_ms >= point_ms as f64 {
+                SceneAudioMix {
+                    from: None,
+                    to: Some(to),
+                    from_gain: 0.0,
+                    to_gain: 1.0,
+                }
+            } else {
+                SceneAudioMix {
+                    from: Some(from),
+                    to: None,
+                    from_gain: 1.0,
+                    to_gain: 0.0,
+                }
+            }
+        }
+    }
+}
+
 fn preview_dims(canvas_w: u32, canvas_h: u32, preview: &PreviewConfig) -> (u32, u32) {
     let preview = preview.clamped();
     let cw = canvas_w.max(2) as f32;
@@ -891,7 +929,28 @@ impl Engine {
         // Audio channels first so media sources get their rings.
         self.audio.sync_channels(profile);
         self.sync_sources(profile);
+        self.update_audio_scene_mix(Instant::now());
         self.apply_camera_controls(profile);
+    }
+
+    fn audio_scene_mix(&self, now: Instant) -> SceneAudioMix {
+        if let Some((kind, _dir, progress, elapsed_ms, point_ms, _duration)) =
+            self.transition_render_info(now)
+        {
+            let (from, to) = self.transition_scene_ids();
+            scene_audio_mix_for_transition(kind, progress, elapsed_ms, point_ms, from, to)
+        } else {
+            SceneAudioMix {
+                from: None,
+                to: Some(self.program_scene_id.clone()),
+                from_gain: 0.0,
+                to_gain: 1.0,
+            }
+        }
+    }
+
+    fn update_audio_scene_mix(&self, now: Instant) {
+        self.audio.set_scene_mix(self.audio_scene_mix(now));
     }
 
     fn apply_camera_controls(&mut self, profile: &Profile) {
@@ -1048,7 +1107,11 @@ impl Engine {
 
     fn sync_sources(&mut self, profile: &Profile) {
         self.gl.make_current();
-        let all_sources: Vec<&SourceConfig> = profile.sources.iter().collect();
+        let all_sources: Vec<&SourceConfig> = profile
+            .sources
+            .iter()
+            .filter(|source| !source.kind.is_audio())
+            .collect();
         let wanted: HashSet<String> = all_sources.iter().map(|s| s.id.clone()).collect();
 
         let stale: Vec<String> = self
@@ -1328,6 +1391,7 @@ impl Engine {
                 rt.token = restore_token.clone();
                 rt.capture_status = "No window selected".to_string();
             }
+            SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } => {}
         }
         rt
     }
@@ -1683,6 +1747,7 @@ impl Engine {
         self.cancel_transition();
         self.program_scene_id = scene_id.to_string();
         self.preview_scene_id = scene_id.to_string();
+        self.update_audio_scene_mix(Instant::now());
     }
 
     pub fn cut_to_preview(&mut self) {
@@ -1710,6 +1775,7 @@ impl Engine {
             self.stinger_tex_h = 0;
             self.stinger_uploaded_generation = 0;
         }
+        self.update_audio_scene_mix(Instant::now());
     }
 
     pub fn take_transition(&mut self) -> Result<(), String> {
@@ -1829,6 +1895,7 @@ impl Engine {
             self.stinger_tex_h = 0;
             self.stinger_uploaded_generation = 0;
         }
+        self.update_audio_scene_mix(Instant::now());
     }
 
     pub fn has_active_outputs(&self) -> bool {
@@ -2774,6 +2841,22 @@ impl Engine {
     }
 
     pub fn capture_status(&self, source_id: &str) -> Option<String> {
+        if self
+            .profile
+            .source(source_id)
+            .is_some_and(|source| source.kind.is_audio())
+        {
+            let channel_id = self
+                .profile
+                .audio_channels
+                .iter()
+                .find(|channel| channel.source_id.as_deref() == Some(source_id))
+                .map(|channel| channel.id.as_str())?;
+            return self
+                .audio
+                .device_status(channel_id)
+                .or_else(|| Some("Device unavailable".to_string()));
+        }
         self.sources
             .get(source_id)
             .map(|s| s.capture_status.clone())
@@ -2830,6 +2913,7 @@ impl Engine {
         self.poll_recording_error();
         self.poll_portal();
         self.poll_stream(now);
+        self.audio.poll_devices();
         let outputs_active = self.has_active_outputs();
 
         if outputs_active {
@@ -2851,6 +2935,7 @@ impl Engine {
         if transition_done {
             self.finish_transition();
         }
+        self.update_audio_scene_mix(now);
 
         if !outputs_active {
             self.program_target_fresh = false;
@@ -3004,6 +3089,9 @@ impl Engine {
         let preview_scale = preview_w as f32 / cw as f32;
         let now = Instant::now();
         let transition_info = self.transition_render_info(now);
+        if transition_info.is_some() {
+            self.update_audio_scene_mix(now);
+        }
 
         if !profile.studio_mode {
             if let Some((kind, dir, t, elapsed_ms, point_ms, _duration)) = transition_info {
@@ -3575,6 +3663,13 @@ impl Engine {
         self.gl.clear(0.0, 0.0, 0.0, 1.0);
         for placement in &scene.placements {
             if !placement.visible || placement.opacity <= 0.0 {
+                continue;
+            }
+            if self
+                .profile
+                .source(&placement.source_id)
+                .is_some_and(|source| source.kind.is_audio())
+            {
                 continue;
             }
             let opacity = placement.opacity.clamp(0.0, 1.0);
@@ -4689,6 +4784,34 @@ mod tests {
             PreviewConfig::default(),
         )
         .ok()
+    }
+
+    #[test]
+    fn transition_audio_mix_crossfades_and_switches_at_stinger_point() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let fade =
+            scene_audio_mix_for_transition(0, 0.5, 150.0, 0, "scene-1".into(), "scene-2".into());
+        assert_eq!(fade.from.as_deref(), Some("scene-1"));
+        assert_eq!(fade.to.as_deref(), Some("scene-2"));
+        assert!((fade.from_gain - half).abs() < 1e-6);
+        assert!((fade.to_gain - half).abs() < 1e-6);
+
+        let slide =
+            scene_audio_mix_for_transition(1, 0.0, 0.0, 0, "scene-1".into(), "scene-2".into());
+        assert_eq!(slide.from_gain, 1.0);
+        assert_eq!(slide.to_gain, 0.0);
+
+        let before =
+            scene_audio_mix_for_transition(2, 0.5, 400.0, 600, "scene-1".into(), "scene-2".into());
+        assert_eq!(before.from.as_deref(), Some("scene-1"));
+        assert!(before.to.is_none());
+        assert_eq!(before.from_gain, 1.0);
+
+        let after =
+            scene_audio_mix_for_transition(2, 0.7, 600.0, 600, "scene-1".into(), "scene-2".into());
+        assert!(after.from.is_none());
+        assert_eq!(after.to.as_deref(), Some("scene-2"));
+        assert_eq!(after.to_gain, 1.0);
     }
 
     #[test]

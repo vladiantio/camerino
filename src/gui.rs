@@ -1,5 +1,6 @@
 use crate::app::{
-    default_duplicate_scene_name, default_new_scene_name, outputs_active, validate_scene_name, App,
+    default_duplicate_scene_name, default_new_scene_name, outputs_active, unique_source_name,
+    validate_scene_name, App,
 };
 use crate::bounds;
 use crate::capture::v4l2 as camera_v4l2;
@@ -18,7 +19,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,6 +187,7 @@ pub struct Ui {
     last_editor_scene_sources: Vec<String>,
     last_selected_source: Option<String>,
     last_selected_channel: Option<String>,
+    last_mixer_signature: Vec<(String, bool, String)>,
     last_studio: bool,
     last_preview_enabled: bool,
     last_transition_active: bool,
@@ -644,6 +646,16 @@ fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             row_box.set_margin_bottom(3);
             row_box.set_margin_start(8);
             row_box.set_margin_end(8);
+            let is_audio = src.kind.is_audio();
+            if is_audio {
+                let icon_name = match src.kind {
+                    SourceKind::AudioInput { .. } => "audio-input-microphone-symbolic",
+                    _ => "audio-speakers-symbolic",
+                };
+                let icon = gtk4::Image::from_icon_name(icon_name);
+                icon.set_valign(gtk4::Align::Center);
+                row_box.append(&icon);
+            }
             let label = gtk4::Label::new(Some(&src.name));
             label.set_xalign(0.0);
             label.set_hexpand(true);
@@ -659,54 +671,81 @@ fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 shared.add_css_class("caption");
                 row_box.append(&shared);
             }
-            let lock_btn = gtk4::Button::from_icon_name(if placement.locked {
-                "changes-prevent-symbolic"
-            } else {
-                "changes-allow-symbolic"
-            });
-            lock_btn.add_css_class("flat");
-            lock_btn.add_css_class("source-row-button");
-            lock_btn.set_valign(gtk4::Align::Center);
-            lock_btn.set_tooltip_text(Some(if placement.locked {
-                "Unlock source"
-            } else {
-                "Lock source"
-            }));
-            {
-                let app_rc = app_rc.clone();
-                let id = src.id.clone();
-                lock_btn.connect_clicked(move |_| {
-                    let mut app = app_rc.borrow_mut();
-                    if update_placement(&mut app, &id, |p| p.locked = !p.locked) {
-                        app.commit_profile("Toggle Source Lock");
-                    }
+            if is_audio {
+                let speaker_btn = gtk4::Button::from_icon_name(if placement.visible {
+                    "audio-volume-high-symbolic"
+                } else {
+                    "audio-volume-muted-symbolic"
                 });
-            }
-            let eye_btn = gtk4::Button::from_icon_name(if placement.visible {
-                "view-reveal-symbolic"
+                speaker_btn.add_css_class("flat");
+                speaker_btn.add_css_class("source-row-button");
+                speaker_btn.set_valign(gtk4::Align::Center);
+                speaker_btn.set_tooltip_text(Some(if placement.visible {
+                    "Mute audio in this scene"
+                } else {
+                    "Unmute audio in this scene"
+                }));
+                {
+                    let app_rc = app_rc.clone();
+                    let id = src.id.clone();
+                    speaker_btn.connect_clicked(move |_| {
+                        let mut app = app_rc.borrow_mut();
+                        if update_placement(&mut app, &id, |p| p.visible = !p.visible) {
+                            app.commit_profile("Toggle Source Audio");
+                        }
+                    });
+                }
+                row_box.append(&speaker_btn);
             } else {
-                "view-conceal-symbolic"
-            });
-            eye_btn.add_css_class("flat");
-            eye_btn.add_css_class("source-row-button");
-            eye_btn.set_valign(gtk4::Align::Center);
-            eye_btn.set_tooltip_text(Some(if placement.visible {
-                "Hide source"
-            } else {
-                "Show source"
-            }));
-            {
-                let app_rc = app_rc.clone();
-                let id = src.id.clone();
-                eye_btn.connect_clicked(move |_| {
-                    let mut app = app_rc.borrow_mut();
-                    if update_placement(&mut app, &id, |p| p.visible = !p.visible) {
-                        app.commit_profile("Toggle Source Visibility");
-                    }
+                let lock_btn = gtk4::Button::from_icon_name(if placement.locked {
+                    "changes-prevent-symbolic"
+                } else {
+                    "changes-allow-symbolic"
                 });
+                lock_btn.add_css_class("flat");
+                lock_btn.add_css_class("source-row-button");
+                lock_btn.set_valign(gtk4::Align::Center);
+                lock_btn.set_tooltip_text(Some(if placement.locked {
+                    "Unlock source"
+                } else {
+                    "Lock source"
+                }));
+                {
+                    let app_rc = app_rc.clone();
+                    let id = src.id.clone();
+                    lock_btn.connect_clicked(move |_| {
+                        let mut app = app_rc.borrow_mut();
+                        if update_placement(&mut app, &id, |p| p.locked = !p.locked) {
+                            app.commit_profile("Toggle Source Lock");
+                        }
+                    });
+                }
+                let eye_btn = gtk4::Button::from_icon_name(if placement.visible {
+                    "view-reveal-symbolic"
+                } else {
+                    "view-conceal-symbolic"
+                });
+                eye_btn.add_css_class("flat");
+                eye_btn.add_css_class("source-row-button");
+                eye_btn.set_valign(gtk4::Align::Center);
+                eye_btn.set_tooltip_text(Some(if placement.visible {
+                    "Hide source"
+                } else {
+                    "Show source"
+                }));
+                {
+                    let app_rc = app_rc.clone();
+                    let id = src.id.clone();
+                    eye_btn.connect_clicked(move |_| {
+                        let mut app = app_rc.borrow_mut();
+                        if update_placement(&mut app, &id, |p| p.visible = !p.visible) {
+                            app.commit_profile("Toggle Source Visibility");
+                        }
+                    });
+                }
+                row_box.append(&lock_btn);
+                row_box.append(&eye_btn);
             }
-            row_box.append(&lock_btn);
-            row_box.append(&eye_btn);
             row.set_child(Some(&row_box));
             ui.sources_list.append(&row);
             source_ids.push(src.id.clone());
@@ -740,12 +779,32 @@ fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
 
 fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     clear_box(&ui.mixer_box);
-    let (channels, master_volume, master_muted) = {
+    let (channels, master_volume, master_muted, channel_states) = {
         let app = app_rc.borrow();
+        let channels = app.profile.audio_channels.clone();
+        let states: HashMap<String, (bool, String)> = channels
+            .iter()
+            .map(|ch| {
+                let active = app.engine.audio.channel_active_in_program(&ch.id);
+                let status = if matches!(
+                    ch.kind,
+                    AudioChannelKind::AudioInput | AudioChannelKind::AudioOutput
+                ) {
+                    app.engine
+                        .audio
+                        .device_status(&ch.id)
+                        .unwrap_or_else(|| "Device unavailable".to_string())
+                } else {
+                    String::new()
+                };
+                (ch.id.clone(), (active, status))
+            })
+            .collect();
         (
-            app.profile.audio_channels.clone(),
+            channels,
             app.profile.master_volume,
             app.profile.master_muted,
+            states,
         )
     };
     let mut vus: HashMap<String, Rc<Cell<f32>>> = HashMap::new();
@@ -758,6 +817,31 @@ fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         name.add_css_class("heading");
         strip.append(&name);
+        let is_device_source = matches!(
+            ch.kind,
+            AudioChannelKind::AudioInput | AudioChannelKind::AudioOutput
+        );
+        let (active_in_program, device_status) = channel_states
+            .get(&id)
+            .cloned()
+            .unwrap_or((true, String::new()));
+        if is_device_source && !active_in_program {
+            strip.set_opacity(0.62);
+            name.add_css_class("dim-label");
+            let inactive = gtk4::Label::new(Some("Not in Program"));
+            inactive.set_xalign(0.0);
+            inactive.add_css_class("dim-label");
+            inactive.add_css_class("caption");
+            strip.append(&inactive);
+        }
+        if is_device_source && !device_status.is_empty() && device_status != "Capturing" {
+            let status_label = gtk4::Label::new(Some(&device_status));
+            status_label.set_xalign(0.0);
+            status_label.set_wrap(true);
+            status_label.add_css_class("field-error");
+            status_label.add_css_class("caption");
+            strip.append(&status_label);
+        }
 
         let level = Rc::new(Cell::new(0.0f32));
         vus.insert(id.clone(), level.clone());
@@ -778,20 +862,20 @@ fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         monitor.set_active(ch.monitor);
         monitor.set_tooltip_text(Some("Monitor this channel"));
         let filters = gtk4::Button::with_label("Filters");
-        let remove = gtk4::Button::from_icon_name("user-trash-symbolic");
-        remove.set_tooltip_text(Some("Remove channel"));
         btn_row.append(&mute);
         btn_row.append(&monitor);
         btn_row.append(&filters);
-        btn_row.append(&remove);
-        strip.append(&btn_row);
-        {
+        if !is_device_source {
+            let remove = gtk4::Button::from_icon_name("user-trash-symbolic");
+            remove.set_tooltip_text(Some("Remove channel"));
+            btn_row.append(&remove);
             let app_rc = app_rc.clone();
             let id = id.clone();
             remove.connect_clicked(move |_| {
                 app_rc.borrow_mut().remove_audio_channel(&id);
             });
         }
+        strip.append(&btn_row);
 
         break_coalesce_on_focus_leave(&volume, app_rc);
         {
@@ -1315,10 +1399,17 @@ fn apply_drag_at(
     let snapping_cfg = app.global.snapping.clamped();
     let snap_enabled = snapping_cfg.enabled ^ ctrl;
     let mut placements: Vec<bounds::Rect> = Vec::new();
+    let audio_ids: HashSet<String> = app
+        .profile
+        .sources
+        .iter()
+        .filter(|source| source.kind.is_audio())
+        .map(|source| source.id.clone())
+        .collect();
     if snap_enabled && snapping_cfg.snap_to_placements {
         if let Some(scene) = app.profile.scene(&scene_id) {
             for p in &scene.placements {
-                if p.source_id != id && p.visible {
+                if p.source_id != id && p.visible && !audio_ids.contains(&p.source_id) {
                     placements.push(bounds::placement_box(p));
                 }
             }
@@ -1472,8 +1563,22 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             let name = e.text().to_string();
             {
                 let mut app = app_rc.borrow_mut();
-                if let Some(src) = app.profile.source_mut(&id) {
-                    src.name = name;
+                let is_audio = if let Some(src) = app.profile.source_mut(&id) {
+                    let is_audio = src.kind.is_audio();
+                    src.name = name.clone();
+                    is_audio
+                } else {
+                    false
+                };
+                if is_audio {
+                    if let Some(channel) = app
+                        .profile
+                        .audio_channels
+                        .iter_mut()
+                        .find(|channel| channel.source_id.as_deref() == Some(id.as_str()))
+                    {
+                        channel.name = name;
+                    }
                 }
                 let key = format!("source-name:{id}");
                 app.apply_live("Rename Source", Some(&key));
@@ -1482,6 +1587,96 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     }
     name_row.append(&name_entry);
     ui.inspector_box.append(&name_row);
+
+    if src.kind.is_audio() {
+        let (sources, sinks) = app_rc.borrow().list_audio_sources();
+        let is_input = matches!(src.kind, SourceKind::AudioInput { .. });
+        let current = match &src.kind {
+            SourceKind::AudioInput { device } | SourceKind::AudioOutput { device } => {
+                device.clone()
+            }
+            _ => None,
+        };
+        let mut options: Vec<(String, Option<String>)> = Vec::new();
+        options.push((
+            if is_input {
+                "Default input".to_string()
+            } else {
+                "Default output".to_string()
+            },
+            None,
+        ));
+        if is_input {
+            for device in sources.iter().filter(|source| !source.is_monitor) {
+                options.push((device.description.clone(), Some(device.name.clone())));
+            }
+        } else {
+            for sink in &sinks {
+                options.push((
+                    sink.description.clone(),
+                    Some(format!("{}.monitor", sink.name)),
+                ));
+            }
+        }
+        if let Some(device) = &current {
+            if !options
+                .iter()
+                .any(|(_, value)| value.as_deref() == Some(device.as_str()))
+            {
+                options.push((format!("Unavailable: {device}"), Some(device.clone())));
+            }
+        }
+        let current_index = options
+            .iter()
+            .position(|(_, value)| value == &current)
+            .unwrap_or(0);
+        let labels: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
+        let device_dropdown = gtk4::DropDown::from_strings(&labels);
+        device_dropdown.set_selected(current_index as u32);
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            let options = options.clone();
+            device_dropdown.connect_selected_notify(move |dropdown| {
+                let Some((_, value)) = options.get(dropdown.selected() as usize).cloned() else {
+                    return;
+                };
+                let mut app = app_rc.borrow_mut();
+                let mut changed = false;
+                if let Some(src) = app.profile.source_mut(&id) {
+                    match &mut src.kind {
+                        SourceKind::AudioInput { device } | SourceKind::AudioOutput { device }
+                            if *device != value =>
+                        {
+                            *device = value;
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if changed {
+                    app.commit_profile("Change Audio Device");
+                }
+            });
+        }
+        let device_label = gtk4::Label::new(Some("Device"));
+        device_label.set_xalign(0.0);
+        device_label.add_css_class("dim-label");
+        ui.inspector_box.append(&device_label);
+        ui.inspector_box.append(&device_dropdown);
+        let status_text = app_rc
+            .borrow()
+            .engine
+            .capture_status(&id)
+            .unwrap_or_else(|| "Device unavailable".to_string());
+        let status = gtk4::Label::new(Some(&status_text));
+        status.set_xalign(0.0);
+        status.set_wrap(true);
+        status.add_css_class("dim-label");
+        *ui.inspector_status.borrow_mut() = Some((id.clone(), status.clone()));
+        ui.inspector_box.append(&status);
+        return;
+    }
 
     let vis_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let vis_label = gtk4::Label::new(Some("Visible"));
@@ -2616,6 +2811,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 }
             }
         }
+        SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } => {}
     }
     let _ = (canvas_w, canvas_h);
 }
@@ -4643,6 +4839,8 @@ fn populate_source_popover(
         "Solid Color",
         "Media",
         "Browser",
+        "Microphone / Aux",
+        "System Audio",
     ]
     .iter()
     .enumerate()
@@ -5034,72 +5232,6 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     channel_pop_box.set_margin_start(6);
     channel_pop_box.set_margin_end(6);
     {
-        let (sources, sinks) = {
-            let app = app_rc.borrow();
-            app.list_audio_sources()
-        };
-        let app_rc_sys = app_rc.clone();
-        let overlay = toast_overlay.clone();
-        let add_sys = gtk4::Button::with_label("System audio (default output)");
-        add_sys.add_css_class("flat");
-        add_sys.connect_clicked(move |_| {
-            let res = {
-                let mut app = app_rc_sys.borrow_mut();
-                app.add_audio_channel(AudioChannelKind::System, "System Audio".to_string(), None)
-            };
-            if res.is_none() {
-                toast(&overlay, "Could not add system audio channel");
-            }
-        });
-        channel_pop_box.append(&add_sys);
-        for sink in &sinks {
-            let monitor = format!("{}.monitor", sink.name);
-            let label = format!("System: {}", sink.description);
-            let btn = gtk4::Button::with_label(&label);
-            btn.add_css_class("flat");
-            let app_rc = app_rc.clone();
-            let overlay = toast_overlay.clone();
-            let desc = sink.description.clone();
-            let name = format!("System: {}", truncate_chars(&desc, 26));
-            btn.connect_clicked(move |_| {
-                let res = {
-                    let mut app = app_rc.borrow_mut();
-                    app.add_audio_channel(
-                        AudioChannelKind::System,
-                        name.clone(),
-                        Some(monitor.clone()),
-                    )
-                };
-                if res.is_none() {
-                    toast(&overlay, "Could not add audio channel");
-                }
-            });
-            channel_pop_box.append(&btn);
-        }
-        for src in sources.iter().filter(|s| !s.is_monitor) {
-            let label = format!("Microphone: {}", src.description);
-            let btn = gtk4::Button::with_label(&label);
-            btn.add_css_class("flat");
-            let app_rc = app_rc.clone();
-            let overlay = toast_overlay.clone();
-            let desc = src.description.clone();
-            let name = truncate_chars(&desc, 26);
-            let device = src.name.clone();
-            btn.connect_clicked(move |_| {
-                let res = {
-                    let mut app = app_rc.borrow_mut();
-                    app.add_audio_channel(
-                        AudioChannelKind::Microphone,
-                        name.clone(),
-                        Some(device.clone()),
-                    )
-                };
-                if res.is_none() {
-                    toast(&overlay, "Could not add audio channel");
-                }
-            });
-            channel_pop_box.append(&btn);
-        }
         let add_browser = gtk4::Button::with_label("Browser audio");
         add_browser.add_css_class("flat");
         let app_rc = app_rc.clone();
@@ -5259,6 +5391,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         last_editor_scene_sources: Vec::new(),
         last_selected_source: None,
         last_selected_channel: None,
+        last_mixer_signature: Vec::new(),
         last_studio: !initial_studio,
         last_preview_enabled: initial_preview_enabled,
         last_transition_active: false,
@@ -5750,6 +5883,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             if !src.visible {
                 return;
             }
+            if let Some(source) = app_rc.borrow().profile.source(&src.source_id) {
+                if source.kind.is_audio() {
+                    return;
+                }
+            }
             let Some((scale, off_x, off_y)) =
                 preview_snap::view_transform(preview_rect.get(), canvas_w, canvas_h)
             else {
@@ -5815,9 +5953,16 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 let cx = (px - off_x) / scale;
                 let cy = (py - off_y) / scale;
                 let mut hit: Option<(String, f32, f32, f32, f32)> = None;
+                let audio_ids: HashSet<String> = app
+                    .profile
+                    .sources
+                    .iter()
+                    .filter(|source| source.kind.is_audio())
+                    .map(|source| source.id.clone())
+                    .collect();
                 if let Some(scene) = app.profile.scene(&editor_scene) {
                     for p in scene.placements.iter().rev() {
-                        if !p.visible || p.locked {
+                        if !p.visible || p.locked || audio_ids.contains(&p.source_id) {
                             continue;
                         }
                         let rect = bounds::placement_box(p);
@@ -6054,7 +6199,7 @@ fn add_source_by_index(app_rc: &Rc<RefCell<App>>, idx: usize) -> Result<(), Stri
             },
             "Media".to_string(),
         ),
-        _ => (
+        7 => (
             SourceKind::Browser {
                 url: String::new(),
                 css: String::new(),
@@ -6066,6 +6211,15 @@ fn add_source_by_index(app_rc: &Rc<RefCell<App>>, idx: usize) -> Result<(), Stri
             },
             "Browser".to_string(),
         ),
+        8 => (
+            SourceKind::AudioInput { device: None },
+            unique_source_name(&app.profile, "Microphone / Aux"),
+        ),
+        9 => (
+            SourceKind::AudioOutput { device: None },
+            unique_source_name(&app.profile, "System Audio"),
+        ),
+        _ => return Err("Unknown source type".to_string()),
     };
     let _ = (canvas_w, canvas_h);
     app.add_source_to_preview_scene(kind, &name)?;
@@ -6390,9 +6544,35 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         ui.last_studio = studio;
         ui.editor_overlay.queue_draw();
     }
-    if rev_changed || ui.last_selected_channel != selected_channel {
+    let mixer_signature: Vec<(String, bool, String)> = {
+        let app = app_rc.borrow();
+        app.profile
+            .audio_channels
+            .iter()
+            .map(|ch| {
+                let active = app.engine.audio.channel_active_in_program(&ch.id);
+                let status = if matches!(
+                    ch.kind,
+                    AudioChannelKind::AudioInput | AudioChannelKind::AudioOutput
+                ) {
+                    app.engine
+                        .audio
+                        .device_status(&ch.id)
+                        .unwrap_or_else(|| "Device unavailable".to_string())
+                } else {
+                    String::new()
+                };
+                (ch.id.clone(), active, status)
+            })
+            .collect()
+    };
+    if rev_changed
+        || ui.last_selected_channel != selected_channel
+        || mixer_signature != ui.last_mixer_signature
+    {
         rebuild_mixer(&ui, app_rc);
         ui.last_selected_channel = selected_channel;
+        ui.last_mixer_signature = mixer_signature;
     }
 
     // Studio mode + pane visibility

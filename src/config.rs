@@ -288,6 +288,20 @@ pub enum SourceKind {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         controls: BTreeMap<String, i64>,
     },
+    AudioInput {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
+    AudioOutput {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
+}
+
+impl SourceKind {
+    pub fn is_audio(&self) -> bool {
+        matches!(self, Self::AudioInput { .. } | Self::AudioOutput { .. })
+    }
 }
 
 fn default_color() -> String {
@@ -469,6 +483,7 @@ impl SourcePlacement {
         canvas_w: u32,
         canvas_h: u32,
     ) -> Self {
+        let audio = kind.is_audio();
         let (w, h) = match kind {
             SourceKind::Monitor { .. } | SourceKind::Window { .. } | SourceKind::Camera { .. } => {
                 (canvas_w as f32, canvas_h as f32)
@@ -482,13 +497,22 @@ impl SourcePlacement {
                 base_height,
                 ..
             } => (*base_width as f32, *base_height as f32),
+            SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } => (0.0, 0.0),
         };
         Self {
             source_id: source_id.into(),
             visible: true,
             locked: false,
-            x: ((canvas_w as f32 - w) / 2.0).max(0.0),
-            y: ((canvas_h as f32 - h) / 2.0).max(0.0),
+            x: if audio {
+                0.0
+            } else {
+                ((canvas_w as f32 - w) / 2.0).max(0.0)
+            },
+            y: if audio {
+                0.0
+            } else {
+                ((canvas_h as f32 - h) / 2.0).max(0.0)
+            },
             w,
             h,
             crop_left: 0.0,
@@ -603,13 +627,17 @@ impl FilterConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioChannelKind {
+    /// Legacy profile channel; migrated into an `AudioOutput` Source on load.
     System,
+    /// Legacy profile channel; migrated into an `AudioInput` Source on load.
     Microphone,
     Media,
     Browser,
+    AudioInput,
+    AudioOutput,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1642,10 +1670,112 @@ impl Profile {
         });
     }
 
+    /// Converts legacy profile-level System/Microphone audio channels into
+    /// audio-only Sources placed (visible) in every existing Scene, preserving
+    /// channel id, name, volume, mute, monitoring, filters and device binding.
+    pub fn migrate_legacy_audio_channels(&mut self) {
+        if !self.audio_channels.iter().any(|c| {
+            matches!(
+                c.kind,
+                AudioChannelKind::System | AudioChannelKind::Microphone
+            )
+        }) {
+            return;
+        }
+        let canvas_w = self.canvas.width;
+        let canvas_h = self.canvas.height;
+        let mut used_ids: HashSet<String> = self.sources.iter().map(|s| s.id.clone()).collect();
+        let mut next_idx = 1usize;
+        let mut migrated_sources = Vec::new();
+        let mut migrated_channels = Vec::with_capacity(self.audio_channels.len());
+        for mut channel in std::mem::take(&mut self.audio_channels) {
+            let source_channel_kind = match channel.kind {
+                AudioChannelKind::System => Some(AudioChannelKind::AudioOutput),
+                AudioChannelKind::Microphone => Some(AudioChannelKind::AudioInput),
+                _ => None,
+            };
+            if let Some(channel_kind) = source_channel_kind {
+                let mut source_id = format!("audio-src-{next_idx}");
+                while used_ids.contains(&source_id) {
+                    next_idx += 1;
+                    source_id = format!("audio-src-{next_idx}");
+                }
+                next_idx += 1;
+                used_ids.insert(source_id.clone());
+                let device = channel.device.take().filter(|d| !d.is_empty());
+                let kind = if channel_kind == AudioChannelKind::AudioOutput {
+                    SourceKind::AudioOutput { device }
+                } else {
+                    SourceKind::AudioInput { device }
+                };
+                migrated_sources.push(SourceConfig::new(
+                    source_id.clone(),
+                    channel.name.clone(),
+                    kind.clone(),
+                ));
+                for scene in &mut self.scenes {
+                    if !scene.placements.iter().any(|p| p.source_id == source_id) {
+                        scene.placements.push(SourcePlacement::new(
+                            source_id.clone(),
+                            &kind,
+                            canvas_w,
+                            canvas_h,
+                        ));
+                    }
+                }
+                channel.kind = channel_kind;
+                channel.device = None;
+                channel.source_id = Some(source_id);
+            }
+            migrated_channels.push(channel);
+        }
+        self.sources.extend(migrated_sources);
+        self.audio_channels = migrated_channels;
+    }
+
+    /// Ensures every audio-only Source owns an Audio Channel, creating a
+    /// default one for hand-edited profiles that omitted it.
+    fn ensure_audio_source_channels(&mut self) {
+        let missing: Vec<(String, String, AudioChannelKind)> = self
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let kind = match source.kind {
+                    SourceKind::AudioInput { .. } => AudioChannelKind::AudioInput,
+                    SourceKind::AudioOutput { .. } => AudioChannelKind::AudioOutput,
+                    _ => return None,
+                };
+                let has_channel = self
+                    .audio_channels
+                    .iter()
+                    .any(|c| c.source_id.as_deref() == Some(source.id.as_str()));
+                if has_channel {
+                    None
+                } else {
+                    Some((source.id.clone(), source.name.clone(), kind))
+                }
+            })
+            .collect();
+        for (source_id, name, kind) in missing {
+            let mut channel_id = format!("audio-{source_id}");
+            let mut suffix = 2usize;
+            while self.audio_channels.iter().any(|c| c.id == channel_id) {
+                channel_id = format!("audio-{source_id}-{suffix}");
+                suffix += 1;
+            }
+            let mut channel =
+                AudioChannelConfig::new(channel_id, name, kind, None, Some(source_id));
+            // Device lives on the Source for audio-only Sources.
+            channel.device = None;
+            self.audio_channels.push(channel);
+        }
+    }
+
     /// Enforces uniqueness invariants on a loaded profile: unique source ids,
     /// at most one placement per Source and Scene, no orphan Sources, and no
     /// audio channels referencing missing Sources.
     pub fn normalize(&mut self) {
+        self.migrate_legacy_audio_channels();
         let mut seen_sources = HashSet::new();
         self.sources.retain(|s| seen_sources.insert(s.id.clone()));
         let source_ids: HashSet<String> = self.sources.iter().map(|s| s.id.clone()).collect();
@@ -1673,6 +1803,7 @@ impl Profile {
                 }
             }
         }
+        self.ensure_audio_source_channels();
         self.prune_orphan_sources();
     }
 
@@ -2483,12 +2614,21 @@ mod tests {
         profile.scenes[0]
             .placements
             .push(SourcePlacement::new("src-2", &browser_kind, 1920, 1080));
+        let mic_kind = SourceKind::AudioInput {
+            device: Some("alsa_input.usb".into()),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-mic", "Microphone", mic_kind.clone()));
+        profile.scenes[0]
+            .placements
+            .push(SourcePlacement::new("src-mic", &mic_kind, 1920, 1080));
         profile.audio_channels.push(AudioChannelConfig::new(
             "mic".into(),
             "Microphone".into(),
-            AudioChannelKind::Microphone,
-            Some("alsa_input.usb".into()),
+            AudioChannelKind::AudioInput,
             None,
+            Some("src-mic".into()),
         ));
         profile.audio_channels[0]
             .filters
@@ -2713,6 +2853,106 @@ source_id = "src-2"
         assert!(!migrated.contains("[[scenes.sources]]"));
         let reparsed: Profile = toml::from_str(&migrated).unwrap();
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn legacy_audio_channels_migrate_to_scene_audio_sources() {
+        let legacy = r##"
+canvas = { width = 1280, height = 720, fps = 30 }
+
+[[scenes]]
+id = "scene-1"
+name = "Scene 1"
+
+[[scenes]]
+id = "scene-2"
+name = "Scene 2"
+
+[[audio_channels]]
+id = "system-1"
+name = "Speakers"
+type = "system"
+device = "alsa_output.speakers.monitor"
+volume = 0.75
+muted = true
+monitor = true
+
+[[audio_channels.filters]]
+type = "noise_gate"
+enabled = true
+threshold_db = -35.0
+attack_ms = 5.0
+release_ms = 120.0
+
+[[audio_channels]]
+id = "mic-1"
+name = "Mic"
+type = "microphone"
+volume = 1.25
+"##;
+        let parsed: Profile = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.audio_channels.len(), 2);
+        assert_eq!(parsed.sources.len(), 2);
+        let system_id = parsed.audio_channels[0].source_id.clone().unwrap();
+        let mic_id = parsed.audio_channels[1].source_id.clone().unwrap();
+        assert_eq!(parsed.audio_channels[0].kind, AudioChannelKind::AudioOutput);
+        assert_eq!(parsed.audio_channels[0].device, None);
+        assert_eq!(parsed.audio_channels[0].name, "Speakers");
+        assert_eq!(parsed.audio_channels[0].volume, 0.75);
+        assert!(parsed.audio_channels[0].muted);
+        assert!(parsed.audio_channels[0].monitor);
+        assert_eq!(parsed.audio_channels[0].filters.len(), 1);
+        assert_eq!(parsed.audio_channels[1].kind, AudioChannelKind::AudioInput);
+        assert_eq!(parsed.audio_channels[1].device, None);
+        assert_eq!(parsed.audio_channels[1].volume, 1.25);
+        assert_eq!(
+            parsed.source(&system_id).unwrap().kind,
+            SourceKind::AudioOutput {
+                device: Some("alsa_output.speakers.monitor".into())
+            }
+        );
+        assert_eq!(
+            parsed.source(&mic_id).unwrap().kind,
+            SourceKind::AudioInput { device: None }
+        );
+        for scene in &parsed.scenes {
+            for source_id in [&system_id, &mic_id] {
+                let placement = scene
+                    .placements
+                    .iter()
+                    .find(|placement| &placement.source_id == source_id)
+                    .unwrap();
+                assert!(placement.visible);
+                assert_eq!((placement.w, placement.h), (0.0, 0.0));
+            }
+        }
+        let saved = toml::to_string_pretty(&parsed).unwrap();
+        assert!(saved.contains("type = \"audio_input\""));
+        assert!(saved.contains("type = \"audio_output\""));
+        assert!(saved.contains("type = \"audio_output\"\n"));
+        let reparsed: Profile = toml::from_str(&saved).unwrap();
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn audio_source_without_channel_is_repaired_on_normalize() {
+        let mut profile = Profile::default();
+        let kind = SourceKind::AudioInput {
+            device: Some("alsa_input.mic".into()),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-mic", "Mic", kind.clone()));
+        profile.scenes[0]
+            .placements
+            .push(SourcePlacement::new("src-mic", &kind, 1920, 1080));
+        profile.normalize();
+        assert_eq!(profile.audio_channels.len(), 1);
+        let channel = &profile.audio_channels[0];
+        assert_eq!(channel.kind, AudioChannelKind::AudioInput);
+        assert_eq!(channel.source_id.as_deref(), Some("src-mic"));
+        assert_eq!(channel.name, "Mic");
+        assert_eq!(channel.device, None);
     }
 
     #[test]

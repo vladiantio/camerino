@@ -1,7 +1,7 @@
 use crate::audio::devices;
 use crate::audio::filter::{ChannelDsp, BLOCK_FRAMES, BLOCK_SAMPLES, SAMPLE_RATE};
 use crate::audio::pulse::{PulsePlayer, PulseRecorder};
-use crate::config::{AudioChannelKind, FilterConfig, Profile};
+use crate::config::{AudioChannelConfig, AudioChannelKind, FilterConfig, Profile, SourceKind};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -59,6 +59,14 @@ impl AudioRing {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SceneAudioMix {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub from_gain: f32,
+    pub to_gain: f32,
+}
+
 #[derive(Clone)]
 pub struct MixerChannel {
     pub id: String,
@@ -67,12 +75,16 @@ pub struct MixerChannel {
     pub monitor: bool,
     pub filters: Vec<FilterConfig>,
     pub ring: Arc<AudioRing>,
+    /// `None` for global channels (Media, Browser, legacy). Audio-only device
+    /// Sources list the Scenes where they are present and audible.
+    pub scene_ids: Option<Vec<String>>,
 }
 
 pub struct MixerState {
     pub channels: Vec<MixerChannel>,
     pub master_volume: f32,
     pub master_muted: bool,
+    pub scene_mix: SceneAudioMix,
 }
 
 pub struct OutputAudioSink {
@@ -102,6 +114,7 @@ impl MixerShared {
                 channels: Vec::new(),
                 master_volume: 1.0,
                 master_muted: false,
+                scene_mix: SceneAudioMix::default(),
             }),
             outputs: Mutex::new(Vec::new()),
             peaks: Mutex::new(PeakState::default()),
@@ -111,10 +124,19 @@ impl MixerShared {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CaptureSpec {
+    output_default: bool,
+    explicit: Option<String>,
+}
+
 pub struct AudioEngine {
     pub shared: Arc<MixerShared>,
     rings: HashMap<String, Arc<AudioRing>>,
     recorders: HashMap<String, (String, PulseRecorder)>,
+    capture_specs: HashMap<String, CaptureSpec>,
+    device_statuses: HashMap<String, String>,
+    last_device_poll: Option<Instant>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     pub real_default_sink: Option<String>,
@@ -135,6 +157,9 @@ impl AudioEngine {
             shared,
             rings: HashMap::new(),
             recorders: HashMap::new(),
+            capture_specs: HashMap::new(),
+            device_statuses: HashMap::new(),
+            last_device_poll: None,
             stop,
             thread: handle,
             real_default_sink: devices::default_sink(),
@@ -154,6 +179,7 @@ impl AudioEngine {
     pub fn sync_channels(&mut self, profile: &Profile) {
         let mut wanted_ids: Vec<String> = Vec::new();
         let mut channels: Vec<MixerChannel> = Vec::new();
+        let mut wanted_specs: HashMap<String, CaptureSpec> = HashMap::new();
         let mut any_monitor = false;
 
         for cfg in &profile.audio_channels {
@@ -164,49 +190,31 @@ impl AudioEngine {
                 .or_insert_with(|| Arc::new(AudioRing::new(SAMPLE_RATE as usize * 2)))
                 .clone();
 
-            let capture_device: Option<String> = match cfg.kind {
-                AudioChannelKind::System => Some(cfg.device.clone().unwrap_or_else(|| {
-                    format!(
-                        "{}.monitor",
-                        self.real_default_sink.clone().unwrap_or_default()
-                    )
-                })),
-                AudioChannelKind::Microphone => cfg
-                    .device
-                    .clone()
-                    .or_else(|| self.real_default_source.clone()),
-                AudioChannelKind::Browser => Some(
-                    cfg.device
-                        .clone()
-                        .unwrap_or_else(|| BROWSER_MONITOR_SOURCE.to_string()),
-                ),
-                AudioChannelKind::Media => None,
-            };
+            let scene_ids = channel_scene_ids(profile, cfg);
 
-            if let Some(device) = capture_device {
-                if device.is_empty() || device == ".monitor" {
-                    // invalid device; ensure no recorder
-                } else {
-                    let needs_restart = match self.recorders.get(&cfg.id) {
-                        Some((existing_device, _)) => existing_device != &device,
-                        None => true,
-                    };
-                    if needs_restart {
-                        if let Some((_, old)) = self.recorders.remove(&cfg.id) {
-                            old.stop();
-                        }
-                        let ring_for_cb = ring.clone();
-                        if let Some(rec) =
-                            PulseRecorder::start(Some(&device), SAMPLE_RATE, move |samples| {
-                                ring_for_cb.push(samples);
-                            })
-                        {
-                            self.recorders.insert(cfg.id.clone(), (device, rec));
-                        }
+            match capture_spec_for(profile, cfg) {
+                Some(spec) => {
+                    let device = resolve_capture_device(
+                        &spec,
+                        self.real_default_sink.as_deref(),
+                        self.real_default_source.as_deref(),
+                    );
+                    wanted_specs.insert(cfg.id.clone(), spec);
+                    self.apply_capture(&cfg.id, device, ring.clone());
+                }
+                None => {
+                    if let Some((_, old)) = self.recorders.remove(&cfg.id) {
+                        old.stop();
+                    }
+                    if matches!(
+                        cfg.kind,
+                        AudioChannelKind::AudioInput | AudioChannelKind::AudioOutput
+                    ) {
+                        self.set_device_status(&cfg.id, "Device unavailable".to_string());
+                    } else {
+                        self.remove_device_status(&cfg.id);
                     }
                 }
-            } else if let Some((_, old)) = self.recorders.remove(&cfg.id) {
-                old.stop();
             }
 
             if cfg.monitor {
@@ -219,8 +227,11 @@ impl AudioEngine {
                 monitor: cfg.monitor,
                 filters: cfg.filters.clone(),
                 ring,
+                scene_ids,
             });
         }
+
+        self.capture_specs = wanted_specs;
 
         // Stop removed recorders and drop removed rings.
         let removed: Vec<String> = self
@@ -235,6 +246,7 @@ impl AudioEngine {
             }
         }
         self.rings.retain(|id, _| wanted_ids.contains(id));
+        self.device_statuses.retain(|id, _| wanted_ids.contains(id));
 
         {
             let mut state = self.shared.state.lock().unwrap();
@@ -253,6 +265,114 @@ impl AudioEngine {
                 *player = None;
             }
         }
+    }
+
+    pub fn set_scene_mix(&self, scene_mix: SceneAudioMix) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.scene_mix = scene_mix;
+    }
+
+    pub fn channel_scene_gain(&self, channel_id: &str) -> f32 {
+        let state = self.shared.state.lock().unwrap();
+        state
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .map(|channel| scene_gate(channel.scene_ids.as_deref(), &state.scene_mix))
+            .unwrap_or(1.0)
+    }
+
+    pub fn channel_active_in_program(&self, channel_id: &str) -> bool {
+        self.channel_scene_gain(channel_id) > 0.0
+    }
+
+    pub fn device_status(&self, channel_id: &str) -> Option<String> {
+        self.device_statuses.get(channel_id).cloned()
+    }
+
+    /// Re-resolves dynamic default devices and retries captures whose device
+    /// was unavailable. Throttled to run at most every two seconds.
+    pub fn poll_devices(&mut self) {
+        if self.capture_specs.is_empty() {
+            return;
+        }
+        if self
+            .last_device_poll
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.last_device_poll = Some(Instant::now());
+        self.refresh_defaults();
+        let available = devices::list_source_names();
+        let ids: Vec<String> = self.capture_specs.keys().cloned().collect();
+        for id in ids {
+            let Some(spec) = self.capture_specs.get(&id).cloned() else {
+                continue;
+            };
+            let desired = resolve_capture_device(
+                &spec,
+                self.real_default_sink.as_deref(),
+                self.real_default_source.as_deref(),
+            );
+            let exists = match (&desired, &available) {
+                (Some(device), Some(names)) => names.iter().any(|name| name == device),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if exists {
+                if let Some(ring) = self.rings.get(&id).cloned() {
+                    self.apply_capture(&id, desired, ring);
+                }
+            } else {
+                if let Some((_, old)) = self.recorders.remove(&id) {
+                    old.stop();
+                }
+                self.set_device_status(&id, "Device unavailable".to_string());
+            }
+        }
+    }
+
+    fn apply_capture(&mut self, channel_id: &str, desired: Option<String>, ring: Arc<AudioRing>) {
+        let Some(device) = desired.filter(|d| !d.is_empty() && d != ".monitor") else {
+            if let Some((_, old)) = self.recorders.remove(channel_id) {
+                old.stop();
+            }
+            self.set_device_status(channel_id, "Device unavailable".to_string());
+            return;
+        };
+        let needs_restart = match self.recorders.get(channel_id) {
+            Some((existing_device, _)) => existing_device != &device,
+            None => true,
+        };
+        if needs_restart {
+            if let Some((_, old)) = self.recorders.remove(channel_id) {
+                old.stop();
+            }
+            let ring_for_cb = ring;
+            if let Some(rec) = PulseRecorder::start(Some(&device), SAMPLE_RATE, move |samples| {
+                ring_for_cb.push(samples);
+            }) {
+                self.recorders.insert(channel_id.to_string(), (device, rec));
+            }
+        }
+        let status = if self.recorders.contains_key(channel_id) {
+            "Capturing"
+        } else {
+            "Device unavailable"
+        };
+        self.set_device_status(channel_id, status.to_string());
+    }
+
+    fn set_device_status(&mut self, channel_id: &str, status: String) {
+        if self.device_statuses.get(channel_id) == Some(&status) {
+            return;
+        }
+        self.device_statuses.insert(channel_id.to_string(), status);
+    }
+
+    fn remove_device_status(&mut self, channel_id: &str) {
+        self.device_statuses.remove(channel_id);
     }
 
     pub fn add_output_sink(
@@ -300,6 +420,121 @@ impl Drop for AudioEngine {
     }
 }
 
+fn channel_scene_ids(profile: &Profile, cfg: &AudioChannelConfig) -> Option<Vec<String>> {
+    match cfg.kind {
+        AudioChannelKind::AudioInput | AudioChannelKind::AudioOutput => {
+            let source_id = cfg.source_id.as_deref();
+            Some(
+                profile
+                    .scenes
+                    .iter()
+                    .filter(|scene| {
+                        scene.placements.iter().any(|placement| {
+                            placement.visible && source_id == Some(placement.source_id.as_str())
+                        })
+                    })
+                    .map(|scene| scene.id.clone())
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn capture_spec_for(profile: &Profile, cfg: &AudioChannelConfig) -> Option<CaptureSpec> {
+    match cfg.kind {
+        AudioChannelKind::System => Some(CaptureSpec {
+            output_default: true,
+            explicit: cfg.device.clone().filter(|d| !d.is_empty()),
+        }),
+        AudioChannelKind::Microphone => Some(CaptureSpec {
+            output_default: false,
+            explicit: cfg.device.clone().filter(|d| !d.is_empty()),
+        }),
+        AudioChannelKind::Browser => Some(CaptureSpec {
+            output_default: false,
+            explicit: Some(
+                cfg.device
+                    .clone()
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or_else(|| BROWSER_MONITOR_SOURCE.to_string()),
+            ),
+        }),
+        AudioChannelKind::Media => None,
+        AudioChannelKind::AudioInput => {
+            let source = cfg
+                .source_id
+                .as_deref()
+                .and_then(|id| profile.source(id))
+                .map(|source| &source.kind);
+            match source {
+                Some(SourceKind::AudioInput { device }) => Some(CaptureSpec {
+                    output_default: false,
+                    explicit: device.clone().filter(|d| !d.is_empty()),
+                }),
+                _ => None,
+            }
+        }
+        AudioChannelKind::AudioOutput => {
+            let source = cfg
+                .source_id
+                .as_deref()
+                .and_then(|id| profile.source(id))
+                .map(|source| &source.kind);
+            match source {
+                Some(SourceKind::AudioOutput { device }) => Some(CaptureSpec {
+                    output_default: true,
+                    explicit: device.clone().filter(|d| !d.is_empty()),
+                }),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn resolve_capture_device(
+    spec: &CaptureSpec,
+    default_sink: Option<&str>,
+    default_source: Option<&str>,
+) -> Option<String> {
+    if let Some(explicit) = spec.explicit.as_ref().filter(|d| !d.is_empty()) {
+        return Some(explicit.clone());
+    }
+    if spec.output_default {
+        default_sink
+            .filter(|sink| !sink.is_empty())
+            .map(|sink| format!("{sink}.monitor"))
+            .filter(|device| device != ".monitor")
+    } else {
+        default_source
+            .filter(|source| !source.is_empty())
+            .map(str::to_string)
+    }
+}
+
+fn scene_gate(scene_ids: Option<&[String]>, scene_mix: &SceneAudioMix) -> f32 {
+    let Some(scene_ids) = scene_ids else {
+        return 1.0;
+    };
+    let in_from = scene_mix
+        .from
+        .as_ref()
+        .is_some_and(|scene| scene_ids.iter().any(|id| id == scene));
+    let in_to = scene_mix
+        .to
+        .as_ref()
+        .is_some_and(|scene| scene_ids.iter().any(|id| id == scene));
+    if in_from && in_to {
+        1.0
+    } else if in_from {
+        scene_mix.from_gain
+    } else if in_to {
+        scene_mix.to_gain
+    } else {
+        0.0
+    }
+}
+
 fn mixer_loop(shared: Arc<MixerShared>, stop: Arc<AtomicBool>) {
     let mut dsps: HashMap<String, ChannelDsp> = HashMap::new();
     let period = Duration::from_millis(10);
@@ -323,6 +558,7 @@ fn mix_step(shared: &MixerShared, dsps: &mut HashMap<String, ChannelDsp>) {
         channels: Vec<MixerChannel>,
         master_volume: f32,
         master_muted: bool,
+        scene_mix: SceneAudioMix,
     }
     let snap = {
         let state = shared.state.lock().unwrap();
@@ -330,6 +566,7 @@ fn mix_step(shared: &MixerShared, dsps: &mut HashMap<String, ChannelDsp>) {
             channels: state.channels.clone(),
             master_volume: state.master_volume,
             master_muted: state.master_muted,
+            scene_mix: state.scene_mix.clone(),
         }
     };
 
@@ -345,12 +582,14 @@ fn mix_step(shared: &MixerShared, dsps: &mut HashMap<String, ChannelDsp>) {
         ch.ring.pop_block(&mut block);
         let dsp = dsps.entry(ch.id.clone()).or_default();
         dsp.process(&ch.filters, &mut block);
+        let scene_gain = scene_gate(ch.scene_ids.as_deref(), &snap.scene_mix);
         let mut peak = 0.0f32;
-        if ch.muted || ch.volume <= 0.0 {
+        if ch.muted || ch.volume <= 0.0 || scene_gain <= 0.0001 {
             block.fill(0.0);
         } else {
+            let gain = ch.volume * scene_gain;
             for s in block.iter_mut() {
-                *s *= ch.volume;
+                *s *= gain;
                 let a = s.abs();
                 if a > peak {
                     peak = a;
@@ -452,5 +691,101 @@ mod tests {
         assert_eq!(out[4], 4.0);
         assert_eq!(out[6], 5.0);
         assert_eq!(out[8], 0.0);
+    }
+
+    #[test]
+    fn scene_gate_follows_program_scene_and_transitions() {
+        use crate::config::{SceneConfig, SourceConfig, SourceKind, SourcePlacement};
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let rest = SceneAudioMix {
+            from: None,
+            to: Some("scene-1".into()),
+            from_gain: 0.0,
+            to_gain: 1.0,
+        };
+        assert_eq!(scene_gate(None, &rest), 1.0);
+        assert_eq!(scene_gate(Some(&ids(&["scene-1"])), &rest), 1.0);
+        assert_eq!(scene_gate(Some(&ids(&["scene-2"])), &rest), 0.0);
+        assert_eq!(scene_gate(Some(&[]), &rest), 0.0);
+
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let fade = SceneAudioMix {
+            from: Some("scene-1".into()),
+            to: Some("scene-2".into()),
+            from_gain: half,
+            to_gain: half,
+        };
+        assert!((scene_gate(Some(&ids(&["scene-1"])), &fade) - half).abs() < 1e-6);
+        assert!((scene_gate(Some(&ids(&["scene-2"])), &fade) - half).abs() < 1e-6);
+        assert_eq!(scene_gate(Some(&ids(&["scene-1", "scene-2"])), &fade), 1.0);
+        assert_eq!(scene_gate(Some(&ids(&["scene-3"])), &fade), 0.0);
+
+        let stinger_before = SceneAudioMix {
+            from: Some("scene-1".into()),
+            to: None,
+            from_gain: 1.0,
+            to_gain: 0.0,
+        };
+        assert_eq!(scene_gate(Some(&ids(&["scene-1"])), &stinger_before), 1.0);
+        assert_eq!(scene_gate(Some(&ids(&["scene-2"])), &stinger_before), 0.0);
+
+        let mut profile = Profile::default();
+        profile.scenes.push(SceneConfig::new("scene-2", "Scene 2"));
+        let input = SourceKind::AudioInput { device: None };
+        profile
+            .sources
+            .push(SourceConfig::new("src-mic", "Mic", input.clone()));
+        profile.audio_channels.push(AudioChannelConfig::new(
+            "audio-mic".into(),
+            "Mic".into(),
+            AudioChannelKind::AudioInput,
+            None,
+            Some("src-mic".into()),
+        ));
+        let spec = capture_spec_for(&profile, &profile.audio_channels[0]).unwrap();
+        assert_eq!(
+            resolve_capture_device(&spec, Some("out"), Some("in")),
+            Some("in".to_string())
+        );
+        let output = SourceKind::AudioOutput {
+            device: Some("sink.monitor".into()),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-sys", "System", output.clone()));
+        profile.audio_channels.push(AudioChannelConfig::new(
+            "audio-sys".into(),
+            "System".into(),
+            AudioChannelKind::AudioOutput,
+            None,
+            Some("src-sys".into()),
+        ));
+        let spec = capture_spec_for(&profile, &profile.audio_channels[1]).unwrap();
+        assert_eq!(
+            resolve_capture_device(&spec, Some("out"), Some("in")),
+            Some("sink.monitor".to_string())
+        );
+        assert_eq!(
+            channel_scene_ids(&profile, &profile.audio_channels[0]),
+            Some(Vec::new())
+        );
+        let mut placement = SourcePlacement::new("src-mic", &input, 1920, 1080);
+        profile.scenes[0].placements.push(placement.clone());
+        profile.scenes[1].placements.push(placement.clone());
+        assert_eq!(
+            channel_scene_ids(&profile, &profile.audio_channels[0]),
+            Some(vec!["scene-1".to_string(), "scene-2".to_string()])
+        );
+        profile.scenes[1].placements[0].visible = false;
+        assert_eq!(
+            channel_scene_ids(&profile, &profile.audio_channels[0]),
+            Some(vec!["scene-1".to_string()])
+        );
+        placement.visible = true;
+        profile.scenes[0].placements[0] = placement;
+        assert_eq!(
+            channel_scene_ids(&profile, &profile.audio_channels[1]),
+            Some(Vec::new())
+        );
     }
 }

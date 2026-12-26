@@ -20,6 +20,24 @@ fn run_pactl(args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Names of all PipeWire sources, including sink monitors, from one `pactl`
+/// call. Returns `None` when `pactl` cannot be queried.
+pub fn list_source_names() -> Option<Vec<String>> {
+    let text = run_pactl(&["list", "short", "sources"])?;
+    Some(parse_short_source_names(&text))
+}
+
+/// Parses `pactl list short sources`, whose columns are
+/// `<index>\t<name>\t<driver>\t<spec>\t<state>`. The source name is the second
+/// column, not the first (which is the numeric index).
+fn parse_short_source_names(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn default_sink() -> Option<String> {
     run_pactl(&["get-default-sink"])
         .map(|s| s.trim().to_string())
@@ -142,5 +160,23 @@ pub fn load_null_sink(name: &str) -> Option<String> {
 pub fn unload_module(id: &str) {
     if !id.is_empty() {
         let _ = run_pactl(&["unload-module", id]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_short_source_names_not_numeric_indices() {
+        let output = "59\talsa_output.hdmi.monitor\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n\
+                      60\talsa_input.usb-mic.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n";
+        assert_eq!(
+            parse_short_source_names(output),
+            vec![
+                "alsa_output.hdmi.monitor".to_string(),
+                "alsa_input.usb-mic.analog-stereo".to_string(),
+            ]
+        );
     }
 }

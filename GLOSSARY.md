@@ -11,10 +11,10 @@ The recording and streaming application described in this repository.
 The global composition area, with configurable resolution and frame rate, shared by all scenes. Each output may scale it to its own resolution.
 
 **Scene**:
-An ordered set of Source Placements that is composed as a unit and can appear in Preview or Program. Scenes have unique names within the Profile.
+An ordered set of Source Placements that is composed as a unit and can appear in Preview or Program. Scenes have unique names within the Profile. Audio-only Sources contribute audio only while their Scene is the active Program Scene.
 
 **Source**:
-A reusable visual element defined in a Profile, shared by every Source Placement that references it. Types: Monitor, Window, Camera, Image, Text, Solid Color, Media, Browser.
+A reusable element defined in a Profile, shared by every Source Placement that references it. Visual types: Monitor, Window, Camera, Image, Text, Solid Color, Media, Browser. Audio-only types: Microphone / Aux, System Audio.
 _Avoid_: Input, audio source (for visual elements)
 
 **Source Placement**:
@@ -74,6 +74,14 @@ _Avoid_: Video source, clip
 A source that renders a web page with optional custom CSS and JavaScript. Its audio feeds the shared Browser Audio Channel.
 _Avoid_: Web source, webview
 
+**Microphone / Aux**:
+An audio-only Source that captures a PipeWire input device (microphone, line or auxiliary input) and feeds an Audio Channel. Its device can be the dynamic Default input or a specific device. It has no Canvas geometry; its Speaker button in a Scene controls whether it sounds in that Scene, and its device, volume, mute, monitoring and filters are shared across Scenes.
+_Avoid_: Audio input source (for a Scene placement)
+
+**System Audio**:
+An audio-only Source that captures the monitor of a PipeWire output sink and feeds an Audio Channel. Its device can be the dynamic Default output or a specific sink monitor. It has no Canvas geometry; its Speaker button in a Scene controls whether it sounds in that Scene, and its device, volume, mute, monitoring and filters are shared across Scenes.
+_Avoid_: Desktop audio, output capture (use System Audio)
+
 **Preview**:
 In Studio Mode, the scene being prepared or edited that is not yet on Program.
 
@@ -84,7 +92,7 @@ The composed signal currently being sent to the outputs.
 Editing mode with separate Preview and Program canvases, where changes move from Preview to Program through an explicit Transition.
 
 **Transition**:
-Animation applied when Program changes from one scene to another, both in Studio Mode and when changing Scenes directly outside Studio Mode. Types: Cut, Fade, Slide, Random, Stinger.
+Animation applied when Program changes from one scene to another, both in Studio Mode and when changing Scenes directly outside Studio Mode. Types: Cut, Fade, Slide, Random, Stinger. Fade and Slide crossfade Scene audio from Microphone / Aux and System Audio Sources (a Source present in both Scenes stays continuous), Stinger switches it at its transition point, and Cut switches instantly.
 
 **Cut**:
 An instantaneous Transition with no animation.
@@ -102,11 +110,11 @@ A Transition that picks at random among the enabled transitions, without repeati
 Transition played as a video animation with a configurable transition point at which Program switches scenes; its audio is optional.
 
 **Audio Channel**:
-An input of the Audio Mixer coming from system audio, a microphone, a Media source or Browser audio.
+An input of the Audio Mixer coming from a Microphone / Aux Source, a System Audio Source, a Media source or Browser audio. Audio-only Sources own one channel each with shared device, volume, mute, monitoring and filters; Media and Browser channels remain global.
 _Avoid_: Audio source, track (for a mixer input)
 
 **Audio Mixer**:
-The part of Camerino that combines audio channels, applies volume, mute and a reorderable chain of audio filters, and produces the mix sent to the outputs.
+The part of Camerino that combines audio channels, applies volume, mute and a reorderable chain of audio filters, and produces the mix sent to the outputs. Channels belonging to audio-only Sources are gated by the active Program Scene, crossfaded during Fade and Slide Transitions, still listed when inactive (dimmed and silent) and recorded as silent on their separate recording tracks.
 
 **Monitoring**:
 Sending a channel's post-filter, post-volume signal to the default audio output for listening.

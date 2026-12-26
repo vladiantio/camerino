@@ -62,6 +62,24 @@ pub fn default_duplicate_scene_name(profile: &Profile, scene_id: &str) -> Option
     Some(next_numbered_scene_name(profile, scene.name.trim(), 2))
 }
 
+pub fn unique_source_name(profile: &Profile, base: &str) -> String {
+    if !profile.sources.iter().any(|source| source.name == base) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base} {n}");
+        if !profile
+            .sources
+            .iter()
+            .any(|source| source.name == candidate)
+        {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 pub fn validate_scene_name(
     profile: &Profile,
     exclude_scene_id: Option<&str>,
@@ -532,6 +550,21 @@ impl App {
                 ));
             }
             SourceKind::Browser { .. } => self.profile.ensure_browser_channel(),
+            SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } => {
+                let channel_id = next_id("audio");
+                let channel_kind = if matches!(kind, SourceKind::AudioInput { .. }) {
+                    AudioChannelKind::AudioInput
+                } else {
+                    AudioChannelKind::AudioOutput
+                };
+                self.profile.audio_channels.push(AudioChannelConfig::new(
+                    channel_id,
+                    name.to_string(),
+                    channel_kind,
+                    None,
+                    Some(id.clone()),
+                ));
+            }
             _ => {}
         }
         self.selected_source_id = Some(id.clone());
@@ -1212,6 +1245,30 @@ mod tests {
 
         assert!(insert_duplicate_scene(&mut profile, "scene-1", "Scene 1").is_err());
         assert_eq!(profile.scenes.len(), 3);
+    }
+
+    #[test]
+    fn unique_source_name_adds_suffix_only_on_collision() {
+        let mut profile = Profile::default();
+        assert_eq!(unique_source_name(&profile, "System Audio"), "System Audio");
+        profile.sources.push(SourceConfig::new(
+            "src-audio-1",
+            "System Audio",
+            SourceKind::AudioOutput { device: None },
+        ));
+        assert_eq!(
+            unique_source_name(&profile, "System Audio"),
+            "System Audio 2"
+        );
+        profile.sources.push(SourceConfig::new(
+            "src-audio-2",
+            "System Audio 2",
+            SourceKind::AudioOutput { device: None },
+        ));
+        assert_eq!(
+            unique_source_name(&profile, "System Audio"),
+            "System Audio 3"
+        );
     }
 
     #[test]
