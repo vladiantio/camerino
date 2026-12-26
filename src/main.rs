@@ -9,6 +9,7 @@ mod history;
 mod ipc;
 mod metrics;
 mod notify;
+mod preview_snap;
 mod secrets;
 mod snapping;
 mod tray;
@@ -106,7 +107,8 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
         // Publish the preview before the engine queues Output conversion and
         // readback in this iteration, so preview presentation never waits on
         // Output GPU work.
-        if now >= next_preview.get() {
+        let transition_driven = crate::gui::sync_transition_preview_driver(&app_rc_timer);
+        if !transition_driven && now >= next_preview.get() {
             let period = crate::gui::preview_frame_interval(&app_rc_timer);
             let mut next = next_preview.get() + period;
             if next + period < now {

@@ -27,6 +27,7 @@ const char *camerino_gl_drm_render_node(CamerinoGL *gl);
 #define CAM_TARGET_RGBA8 0
 #define CAM_TARGET_R8 1
 #define CAM_TARGET_RG8 2
+#define CAM_TARGET_RGB8 3
 
 #define CAM_YUV_NV12 0
 #define CAM_YUV_I420 1

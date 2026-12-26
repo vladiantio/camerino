@@ -12,6 +12,11 @@ pub const FLAG_FLIP: c_int = 4;
 pub const FLAG_OPAQUE: c_int = 8;
 pub const FLAG_COPY: c_int = 16;
 
+/// Target format kind for `camerino_gl_target_new_format`: opaque RGB8.
+/// Exported as an X-like DRM format (no alpha) so `GtkGraphicsOffload` can
+/// hand it to the compositor directly instead of sampling it through GSK.
+pub const TARGET_RGB8: c_int = 3;
+
 #[repr(C)]
 pub struct CamerinoGL {
     _private: [u8; 0],

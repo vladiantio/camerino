@@ -11,6 +11,7 @@ use crate::config::{
 };
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use crate::engine::{ExportedPreview, PreviewExportError};
+use crate::preview_snap::{self, PreviewRect, SnappedPreview};
 use crate::secrets;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -152,6 +153,8 @@ pub struct Ui {
     source_ids: Rc<RefCell<Vec<String>>>,
     preview_picture: gtk4::Picture,
     program_picture: gtk4::Picture,
+    preview_snapped: SnappedPreview,
+    program_snapped: SnappedPreview,
     preview_backdrop: gtk4::Box,
     preview_disabled_controls: gtk4::Box,
     program_backdrop: gtk4::Box,
@@ -172,6 +175,7 @@ pub struct Ui {
     syncing_toggle: Rc<Cell<bool>>,
     syncing_preview_toggle: Rc<Cell<bool>>,
     syncing_transition: Rc<Cell<bool>>,
+    transition_tick_active: Rc<Cell<bool>>,
     drag_state: Rc<RefCell<DragState>>,
     inspector_status: Rc<RefCell<Option<(String, gtk4::Label)>>>,
     last_rev: u64,
@@ -183,6 +187,7 @@ pub struct Ui {
     last_selected_channel: Option<String>,
     last_studio: bool,
     last_preview_enabled: bool,
+    last_transition_active: bool,
     monitor_refresh_mhz: i32,
     dmabuf_disabled: bool,
     dmabuf_warned: bool,
@@ -196,7 +201,7 @@ pub struct Ui {
     fps_measured: f64,
     cpu_percent: Option<f64>,
     ram_mb: Option<u64>,
-    system_sampler: crate::metrics::SystemSampler,
+    system_monitor: crate::metrics::SystemMonitor,
     gpu_monitor: crate::metrics::GpuMonitor,
 }
 
@@ -4504,7 +4509,15 @@ fn populate_source_popover(
 }
 
 pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
-    let (application, initial_studio, profile_name, initial_preview_enabled, initial_canvas_fps) = {
+    let (
+        application,
+        initial_studio,
+        profile_name,
+        initial_preview_enabled,
+        initial_canvas_fps,
+        initial_canvas_width,
+        initial_canvas_height,
+    ) = {
         let app = app_rc.borrow();
         let app_obj = app
             .application
@@ -4516,6 +4529,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             app.profile_name.clone(),
             app.global.preview.enabled,
             app.profile.canvas.fps.max(1) as f64,
+            app.profile.canvas.width.max(1),
+            app.profile.canvas.height.max(1),
         )
     };
     {
@@ -4689,11 +4704,19 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     preview_title.add_css_class("dim-label");
     preview_title.set_xalign(0.0);
     let preview_picture = gtk4::Picture::new();
-    preview_picture.set_content_fit(gtk4::ContentFit::Contain);
+    preview_picture.set_content_fit(gtk4::ContentFit::Fill);
     preview_picture.set_can_shrink(true);
     preview_picture.set_hexpand(true);
     preview_picture.set_vexpand(true);
     preview_picture.set_size_request(300, 170);
+    let preview_offload = gtk4::GraphicsOffload::new(Some(&preview_picture));
+    let preview_rect = Rc::new(Cell::new(PreviewRect::default()));
+    let preview_snapped = SnappedPreview::new();
+    preview_snapped.set_aspect(initial_canvas_width, initial_canvas_height);
+    preview_snapped.set_rect_sink(preview_rect.clone());
+    preview_snapped.set_child(&preview_offload);
+    preview_snapped.set_hexpand(true);
+    preview_snapped.set_vexpand(true);
     let editor_overlay = gtk4::DrawingArea::new();
     editor_overlay.set_hexpand(true);
     editor_overlay.set_vexpand(true);
@@ -4703,7 +4726,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     let preview_disabled_controls = build_preview_disabled_controls(app_rc, &toast_overlay);
     preview_disabled_controls.set_visible(!initial_preview_enabled);
     let preview_overlay = gtk4::Overlay::new();
-    preview_overlay.set_child(Some(&preview_picture));
+    preview_overlay.set_child(Some(&preview_snapped));
     preview_overlay.add_overlay(&preview_backdrop);
     preview_overlay.add_overlay(&editor_overlay);
     preview_overlay.add_overlay(&preview_disabled_controls);
@@ -4720,17 +4743,23 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     program_title.add_css_class("dim-label");
     program_title.set_xalign(0.0);
     let program_picture = gtk4::Picture::new();
-    program_picture.set_content_fit(gtk4::ContentFit::Contain);
+    program_picture.set_content_fit(gtk4::ContentFit::Fill);
     program_picture.set_can_shrink(true);
     program_picture.set_hexpand(true);
     program_picture.set_vexpand(true);
     program_picture.set_size_request(300, 170);
+    let program_offload = gtk4::GraphicsOffload::new(Some(&program_picture));
+    let program_snapped = SnappedPreview::new();
+    program_snapped.set_aspect(initial_canvas_width, initial_canvas_height);
+    program_snapped.set_child(&program_offload);
+    program_snapped.set_hexpand(true);
+    program_snapped.set_vexpand(true);
     let program_backdrop = preview_disabled_backdrop();
     program_backdrop.set_visible(!initial_preview_enabled);
     let program_disabled_controls = build_preview_disabled_controls(app_rc, &toast_overlay);
     program_disabled_controls.set_visible(!initial_preview_enabled);
     let program_overlay = gtk4::Overlay::new();
-    program_overlay.set_child(Some(&program_picture));
+    program_overlay.set_child(Some(&program_snapped));
     program_overlay.add_overlay(&program_backdrop);
     program_overlay.add_overlay(&program_disabled_controls);
     program_overlay.set_hexpand(true);
@@ -4996,6 +5025,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         source_ids: Rc::new(RefCell::new(Vec::new())),
         preview_picture: preview_picture.clone(),
         program_picture: program_picture.clone(),
+        preview_snapped: preview_snapped.clone(),
+        program_snapped: program_snapped.clone(),
         preview_backdrop: preview_backdrop.clone(),
         preview_disabled_controls: preview_disabled_controls.clone(),
         program_backdrop: program_backdrop.clone(),
@@ -5016,6 +5047,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         syncing_toggle: Rc::new(Cell::new(false)),
         syncing_preview_toggle: Rc::new(Cell::new(false)),
         syncing_transition: Rc::new(Cell::new(false)),
+        transition_tick_active: Rc::new(Cell::new(false)),
         drag_state: Rc::new(RefCell::new(DragState::default())),
         inspector_status: Rc::new(RefCell::new(None)),
         last_rev: u64::MAX,
@@ -5027,6 +5059,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         last_selected_channel: None,
         last_studio: !initial_studio,
         last_preview_enabled: initial_preview_enabled,
+        last_transition_active: false,
         monitor_refresh_mhz: 0,
         dmabuf_disabled: std::env::var("GSK_RENDERER")
             .map(|r| r.eq_ignore_ascii_case("cairo"))
@@ -5044,7 +5077,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         fps_measured: 0.0,
         cpu_percent: None,
         ram_mb: None,
-        system_sampler: crate::metrics::SystemSampler::new(),
+        system_monitor: crate::metrics::SystemMonitor::start(),
         gpu_monitor: crate::metrics::GpuMonitor::start(),
     };
 
@@ -5485,7 +5518,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     {
         let app_rc = app_rc.clone();
         let drag = ui.drag_state.clone();
-        editor_overlay.set_draw_func(move |_, cr, w, h| {
+        let preview_rect = preview_rect.clone();
+        editor_overlay.set_draw_func(move |_, cr, _w, _h| {
             let guides = drag.borrow().guides;
             let (placement, canvas_w, canvas_h, preview_enabled, transition_active) = {
                 let app = app_rc.borrow();
@@ -5514,11 +5548,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             if !src.visible {
                 return;
             }
-            let aw = w as f64;
-            let ah = h as f64;
-            let scale = (aw / canvas_w).min(ah / canvas_h).max(1e-6);
-            let off_x = (aw - canvas_w * scale) / 2.0;
-            let off_y = (ah - canvas_h * scale) / 2.0;
+            let Some((scale, off_x, off_y)) =
+                preview_snap::view_transform(preview_rect.get(), canvas_w, canvas_h)
+            else {
+                return;
+            };
             let rect = bounds::placement_box(&src);
             let x = off_x + rect.x as f64 * scale;
             let y = off_y + rect.y as f64 * scale;
@@ -5553,6 +5587,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let app_rc = app_rc.clone();
         let drag = ui.drag_state.clone();
         let area = editor_overlay.clone();
+        let preview_rect_pressed = preview_rect.clone();
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(1);
         let app_rc_pressed = app_rc.clone();
@@ -5565,16 +5600,16 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     return;
                 }
             }
-            let (source_hit, selected_before) = {
+            let (source_hit, selected_before, transform) = {
                 let mut app = app_rc_pressed.borrow_mut();
                 let editor_scene = app.editor_scene_id();
                 let cw = app.profile.canvas.width as f64;
                 let ch = app.profile.canvas.height as f64;
-                let aw = area_pressed.width() as f64;
-                let ah = area_pressed.height() as f64;
-                let scale = (aw / cw).min(ah / ch).max(1e-6);
-                let off_x = (aw - cw * scale) / 2.0;
-                let off_y = (ah - ch * scale) / 2.0;
+                let Some((scale, off_x, off_y)) =
+                    preview_snap::view_transform(preview_rect_pressed.get(), cw, ch)
+                else {
+                    return;
+                };
                 let cx = (px - off_x) / scale;
                 let cy = (py - off_y) / scale;
                 let mut hit: Option<(String, f32, f32, f32, f32)> = None;
@@ -5601,22 +5636,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     }
                     app.selected_source_id = Some(id.clone());
                 }
-                (hit, selected_before)
+                (hit, selected_before, (scale, off_x, off_y))
             };
             let _ = selected_before;
             if let Some((id, sx, sy, sw, sh)) = source_hit {
-                let (cw, ch) = {
-                    let app = app_rc_pressed.borrow();
-                    (
-                        app.profile.canvas.width as f64,
-                        app.profile.canvas.height as f64,
-                    )
-                };
-                let aw = area_pressed.width() as f64;
-                let ah = area_pressed.height() as f64;
-                let scale = (aw / cw).min(ah / ch).max(1e-6);
-                let off_x = (aw - cw * scale) / 2.0;
-                let off_y = (ah - ch * scale) / 2.0;
+                let (scale, off_x, off_y) = transform;
                 let cx = (px - off_x) / scale;
                 let cy = (py - off_y) / scale;
                 let near_handle = (cx as f32 - (sx + sw)).abs() <= 24.0 / scale as f32
@@ -5645,6 +5669,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let app_rc = app_rc.clone();
         let drag = ui.drag_state.clone();
         let area = editor_overlay.clone();
+        let preview_rect_motion = preview_rect.clone();
         let motion = gtk4::EventControllerMotion::new();
         motion.connect_motion(move |_, px, py| {
             {
@@ -5675,11 +5700,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     app.profile.canvas.height as f64,
                 )
             };
-            let aw = area.width() as f64;
-            let ah = area.height() as f64;
-            let scale = (aw / cw).min(ah / ch).max(1e-6);
-            let off_x = (aw - cw * scale) / 2.0;
-            let off_y = (ah - ch * scale) / 2.0;
+            let Some((scale, off_x, off_y)) =
+                preview_snap::view_transform(preview_rect_motion.get(), cw, ch)
+            else {
+                return;
+            };
             let cx = ((px - off_x) / scale) as f32;
             let cy = ((py - off_y) / scale) as f32;
             apply_drag_at(&app_rc, &drag, &area, cx, cy, ctrl_held());
@@ -5886,6 +5911,44 @@ pub fn preview_frame_interval(app_rc: &Rc<RefCell<App>>) -> Duration {
     preview_period(fps, refresh_mhz)
 }
 
+/// While a Transition is active, drives `tick_preview()` from GTK's frame
+/// clock (one presentation per compositor frame) instead of the normal
+/// low-rate preview timer. Returns true when the frame-clock driver owns
+/// preview presentation in this main-loop iteration.
+pub fn sync_transition_preview_driver(app_rc: &Rc<RefCell<App>>) -> bool {
+    let (active, window, flag) = {
+        let app = app_rc.borrow();
+        let Some(ui) = app.ui.as_ref() else {
+            return false;
+        };
+        (
+            app.engine.transition_active(),
+            ui.window.clone(),
+            ui.transition_tick_active.clone(),
+        )
+    };
+    if !active {
+        return false;
+    }
+    if !flag.get() {
+        flag.set(true);
+        let app_rc_tick = app_rc.clone();
+        let flag_tick = flag.clone();
+        window.add_tick_callback(move |_widget, _frame_clock| {
+            let active = app_rc_tick.borrow().engine.transition_active();
+            if active {
+                tick_preview(&app_rc_tick);
+                glib::ControlFlow::Continue
+            } else {
+                flag_tick.set(false);
+                tick_preview(&app_rc_tick);
+                glib::ControlFlow::Break
+            }
+        });
+    }
+    true
+}
+
 struct DmabufRelease {
     fd: i32,
     released: Arc<AtomicBool>,
@@ -5927,7 +5990,7 @@ fn present_dmabuf_picture(
         .set_n_planes(1)
         .set_offset(0, parts.info.offset)
         .set_stride(0, parts.info.stride)
-        .set_premultiplied(true);
+        .set_premultiplied(false);
     // SAFETY: the builder does not own the fd; `release` closes it and frees
     // the ring slot when GTK drops the texture, and is idempotent on failure.
     let builder = unsafe { builder.set_fd(0, parts.fd) };
@@ -6045,7 +6108,6 @@ pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
             }
         }
     }
-    ui.editor_overlay.queue_draw();
     app_rc.borrow_mut().ui = Some(ui);
 }
 
@@ -6079,6 +6141,14 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             app.profile.clone(),
         )
     };
+    ui.preview_snapped.set_aspect(
+        profile_snapshot.canvas.width,
+        profile_snapshot.canvas.height,
+    );
+    ui.program_snapped.set_aspect(
+        profile_snapshot.canvas.width,
+        profile_snapshot.canvas.height,
+    );
     let editor_scene_id = preview_id.clone();
     let editor_sources: Vec<String> = profile_snapshot
         .scene(&editor_scene_id)
@@ -6133,6 +6203,10 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     ui.cut_button.set_visible(studio);
     ui.transition_button.set_visible(studio);
     ui.studio_toggle.set_sensitive(!transition_active);
+    if transition_active != ui.last_transition_active {
+        ui.last_transition_active = transition_active;
+        ui.editor_overlay.queue_draw();
+    }
     let studio_tip = if transition_active {
         "Studio Mode is locked during a transition"
     } else {
@@ -6307,7 +6381,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     if visible_now != ui.metrics_active {
         ui.metrics_active = visible_now;
         ui.gpu_monitor.set_active(visible_now);
-        ui.system_sampler.reset();
+        ui.system_monitor.set_active(visible_now);
         if visible_now {
             ui.last_metrics_tick = now - Duration::from_secs(1);
         }
@@ -6315,9 +6389,10 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     let outputs_active = rec_active || stream_active;
     if visible_now && now.duration_since(ui.last_metrics_tick) >= Duration::from_secs(1) {
         ui.last_metrics_tick = now;
-        let snapshot = ui.system_sampler.sample(now);
-        ui.cpu_percent = snapshot.cpu_percent;
-        ui.ram_mb = snapshot.ram_mb;
+        if let Some(snapshot) = ui.system_monitor.latest() {
+            ui.cpu_percent = snapshot.cpu_percent;
+            ui.ram_mb = snapshot.ram_mb;
+        }
         if outputs_active {
             ui.fps_measured = app_rc.borrow().engine.measured_output_fps(now);
         }

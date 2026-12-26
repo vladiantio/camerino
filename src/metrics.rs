@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -125,6 +125,7 @@ pub fn format_ram(ram_mb: Option<u64>) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct SystemSnapshot {
     pub cpu_percent: Option<f64>,
     pub ram_mb: Option<u64>,
@@ -159,6 +160,83 @@ impl SystemSampler {
             cpu_percent,
             ram_mb,
         }
+    }
+}
+
+/// Background sampler for the status-bar CPU/RAM metrics. Reading the
+/// process table and summing PSS takes ~10 ms, so doing it on the GTK main
+/// thread once per second stalls preview presentation and can skip a frame.
+pub struct SystemMonitor {
+    state: Arc<Mutex<Option<SystemSnapshot>>>,
+    active: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SystemMonitor {
+    pub fn start() -> Self {
+        let state = Arc::new(Mutex::new(None));
+        let active = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_state = state.clone();
+        let thread_active = active.clone();
+        let thread_stop = stop.clone();
+        let handle = thread::Builder::new()
+            .name("camerino-system-metrics".to_string())
+            .spawn(move || system_metrics_loop(thread_state, thread_active, thread_stop))
+            .ok();
+        Self {
+            state,
+            active,
+            stop,
+            handle,
+        }
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn latest(&self) -> Option<SystemSnapshot> {
+        self.state.lock().ok().and_then(|guard| *guard)
+    }
+}
+
+impl Drop for SystemMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn system_metrics_loop(
+    state: Arc<Mutex<Option<SystemSnapshot>>>,
+    active: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut sampler = SystemSampler::new();
+    let mut next_poll = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if !active.load(Ordering::Relaxed) {
+            sampler.reset();
+            if let Ok(mut guard) = state.lock() {
+                *guard = None;
+            }
+            next_poll = Instant::now();
+            sleep_cooperative(&stop, Duration::from_millis(100));
+            continue;
+        }
+        let now = Instant::now();
+        if now >= next_poll {
+            let snapshot = sampler.sample(now);
+            if let Ok(mut guard) = state.lock() {
+                *guard = Some(snapshot);
+            }
+            next_poll = now + Duration::from_secs(1);
+        }
+        sleep_cooperative(&stop, Duration::from_millis(100));
     }
 }
 
@@ -920,5 +998,23 @@ mod tests {
         assert!(cpu_ticks_from_table(&table).is_some());
         let snapshot = sampler.sample(Instant::now());
         assert!(snapshot.ram_mb.unwrap() > 0);
+    }
+
+    #[test]
+    fn system_monitor_samples_in_background() {
+        let monitor = SystemMonitor::start();
+        monitor.set_active(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(snapshot) = monitor.latest() {
+                assert!(snapshot.ram_mb.unwrap_or(0) > 0);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background system sample"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

@@ -5,3 +5,5 @@ The engine presents the on-screen Preview and Program panes by exporting each re
 This amends ADR 0004. Considered alternatives were keeping the Cairo renderer with asynchronous PBO readback (still copies every frame through the CPU and is slower at full-resolution high-rate previews) and reducing the preview render resolution like OBS (rejected because preview sharpness must not depend on a reduced render resolution).
 
 Amended by ADR 0025: export flushes the EGL context with `glFlush` instead of blocking on `glFinish`, relying on DMA-BUF implicit synchronization, and the preview ring has six targets.
+
+Amended by ADR 0026: preview targets export as opaque `XB24/RGBX8` and are presented through `GtkGraphicsOffload` with device-pixel-aligned geometry so GTK can bypass GSK sampling; GSK and CPU readback remain automatic fallbacks.

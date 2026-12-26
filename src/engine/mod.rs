@@ -22,7 +22,7 @@ use crate::config::{
 use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{
     GlEngine, GlTarget, YuvConversionSpec, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE,
-    FLAG_PREMULT, FLAG_SWIZZLE,
+    FLAG_PREMULT, FLAG_SWIZZLE, TARGET_RGB8,
 };
 use crate::engine::media::MediaRuntime;
 use crate::engine::output::{
@@ -447,7 +447,12 @@ struct PreviewDmabufRing {
 impl PreviewDmabufRing {
     fn new(gl: Rc<GlEngine>, w: u32, h: u32) -> Self {
         let targets = (0..PREVIEW_RING_SLOTS)
-            .map(|_| gl.target_new(w, h))
+            .map(|_| {
+                // Opaque targets export as XB24/RGBX8; alpha-bearing fourccs
+                // are rejected by GtkGraphicsOffload even when alpha is unused.
+                gl.target_new_format(w, h, TARGET_RGB8)
+                    .unwrap_or_else(|| gl.target_new(w, h))
+            })
             .collect();
         Self {
             targets,

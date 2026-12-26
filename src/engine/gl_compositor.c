@@ -25,6 +25,9 @@
 #ifndef GL_RG8
 #define GL_RG8 0x822B
 #endif
+#ifndef GL_RGB8
+#define GL_RGB8 0x8051
+#endif
 #ifndef GL_PIXEL_PACK_BUFFER
 #define GL_PIXEL_PACK_BUFFER 0x88EB
 #endif
@@ -563,6 +566,11 @@ static void target_format_params(int format_kind, GLenum *internal_format, GLenu
         *internal_format = GL_RG8;
         *format = GL_RG;
         *channels = 2;
+        break;
+    case CAM_TARGET_RGB8:
+        *internal_format = GL_RGB8;
+        *format = GL_RGB;
+        *channels = 3;
         break;
     default:
         *internal_format = GL_RGBA;
