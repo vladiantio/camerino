@@ -62,6 +62,34 @@ extern "C" {
 
     fn camerino_gl_bind_target(gl: *mut CamerinoGL, target: *mut CamerinoTarget);
     fn camerino_gl_clear(gl: *mut CamerinoGL, r: f32, g: f32, b: f32, a: f32);
+    fn camerino_gl_draw_rect(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+    );
+    fn camerino_gl_draw_rect_stroke(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        inner: f32,
+        outer: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+    );
     fn camerino_gl_draw_texture(
         gl: *mut CamerinoGL,
         target: *mut CamerinoTarget,
@@ -580,6 +608,48 @@ impl GlEngine {
     pub fn clear(&self, r: f32, g: f32, b: f32, a: f32) {
         unsafe {
             camerino_gl_clear(self.ptr, r, g, b, a);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rect(
+        &self,
+        target: &GlTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_rect(self.ptr, target.ptr, x, y, w, h, r, g, b, a, scale);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rect_stroke(
+        &self,
+        target: &GlTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        inner: f32,
+        outer: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_rect_stroke(
+                self.ptr, target.ptr, x, y, w, h, inner, outer, r, g, b, a, scale,
+            );
         }
     }
 

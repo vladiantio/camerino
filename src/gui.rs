@@ -7,7 +7,8 @@ use crate::config::{
     self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, CameraFormat, ColorRange,
     ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput,
     EncoderPreset, EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign,
-    ScaleFilter, SourceKind, SourcePlacement, VerticalAlign, WindowClose, MAX_X264_THREADS,
+    ScaleFilter, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign, WindowClose,
+    MAX_X264_THREADS,
 };
 use crate::engine::output::{MIN_OUTPUT_HEIGHT, MIN_OUTPUT_WIDTH};
 use crate::engine::{ExportedPreview, PreviewExportError};
@@ -1865,6 +1866,139 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         });
     }
     ui.inspector_box.append(&filter_grid);
+
+    // Fill
+    let fill_title = gtk4::Label::new(Some("Fill"));
+    fill_title.set_xalign(0.0);
+    fill_title.add_css_class("dim-label");
+    ui.inspector_box.append(&fill_title);
+    let fill_grid = helper_grid();
+    let fill_switch = gtk4::Switch::new();
+    fill_switch.set_active(placement.fill_enabled);
+    fill_switch.set_halign(gtk4::Align::Start);
+    fill_switch.set_tooltip_text(Some("Paint a solid color behind the source content"));
+    attach_row(&fill_grid, 0, "Enabled", &fill_switch);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        fill_switch.connect_state_set(move |_, active| {
+            let mut app = app_rc.borrow_mut();
+            if update_placement(&mut app, &id, |p| p.fill_enabled = active) {
+                app.commit_profile("Toggle Fill");
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    let fill_color_entry = gtk4::Entry::new();
+    fill_color_entry.set_text(&placement.fill_color);
+    fill_color_entry.set_placeholder_text(Some("#RRGGBB"));
+    fill_color_entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
+    fill_color_entry.set_sensitive(placement.fill_enabled);
+    attach_row(&fill_grid, 1, "Color", &fill_color_entry);
+    break_coalesce_on_focus_leave(&fill_color_entry, app_rc);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        fill_color_entry.connect_changed(move |entry| {
+            let color = entry.text().to_string();
+            let mut app = app_rc.borrow_mut();
+            update_placement(&mut app, &id, |p| p.fill_color = color);
+            let key = format!("fill-color:{}:{id}", app.editor_scene_id());
+            app.apply_live("Change Fill Color", Some(&key));
+        });
+    }
+    ui.inspector_box.append(&fill_grid);
+
+    // Stroke
+    let stroke_title = gtk4::Label::new(Some("Stroke"));
+    stroke_title.set_xalign(0.0);
+    stroke_title.add_css_class("dim-label");
+    ui.inspector_box.append(&stroke_title);
+    let stroke_grid = helper_grid();
+    let stroke_switch = gtk4::Switch::new();
+    stroke_switch.set_active(placement.stroke_enabled);
+    stroke_switch.set_halign(gtk4::Align::Start);
+    stroke_switch.set_tooltip_text(Some("Draw a solid border around the placement frame"));
+    attach_row(&stroke_grid, 0, "Enabled", &stroke_switch);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        stroke_switch.connect_state_set(move |_, active| {
+            let mut app = app_rc.borrow_mut();
+            if update_placement(&mut app, &id, |p| p.stroke_enabled = active) {
+                app.commit_profile("Toggle Stroke");
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    let stroke_color_entry = gtk4::Entry::new();
+    stroke_color_entry.set_text(&placement.stroke_color);
+    stroke_color_entry.set_placeholder_text(Some("#RRGGBB"));
+    stroke_color_entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
+    stroke_color_entry.set_sensitive(placement.stroke_enabled);
+    attach_row(&stroke_grid, 1, "Color", &stroke_color_entry);
+    break_coalesce_on_focus_leave(&stroke_color_entry, app_rc);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        stroke_color_entry.connect_changed(move |entry| {
+            let color = entry.text().to_string();
+            let mut app = app_rc.borrow_mut();
+            update_placement(&mut app, &id, |p| p.stroke_color = color);
+            let key = format!("stroke-color:{}:{id}", app.editor_scene_id());
+            app.apply_live("Change Stroke Color", Some(&key));
+        });
+    }
+    let stroke_width_spin = spin_new(0.1, 500.0, 0.1, 1);
+    let stroke_width_display = if placement.stroke_width.is_finite() {
+        placement.stroke_width.clamp(0.1, 500.0)
+    } else {
+        4.0
+    };
+    stroke_width_spin.set_value(stroke_width_display as f64);
+    stroke_width_spin.set_sensitive(placement.stroke_enabled);
+    stroke_width_spin.set_tooltip_text(Some("Stroke thickness in canvas pixels"));
+    attach_row(&stroke_grid, 2, "Width", &stroke_width_spin);
+    break_coalesce_on_focus_leave(&stroke_width_spin, app_rc);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        stroke_width_spin.connect_value_changed(move |spin| {
+            let width = spin.value() as f32;
+            let mut app = app_rc.borrow_mut();
+            update_placement(&mut app, &id, |p| p.stroke_width = width);
+            let key = format!("stroke-width:{}:{id}", app.editor_scene_id());
+            app.apply_live("Change Stroke Width", Some(&key));
+        });
+    }
+    let stroke_align_dropdown = dropdown_from_options(StrokeAlign::options(), |v| v.label());
+    let stroke_align_index = StrokeAlign::options()
+        .iter()
+        .position(|align| *align == placement.stroke_align)
+        .unwrap_or(0) as u32;
+    stroke_align_dropdown.set_selected(stroke_align_index);
+    stroke_align_dropdown.set_sensitive(placement.stroke_enabled);
+    stroke_align_dropdown.set_tooltip_text(Some(
+        "Where the stroke thickness grows relative to the placement frame",
+    ));
+    attach_row(&stroke_grid, 3, "Alignment", &stroke_align_dropdown);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        stroke_align_dropdown.connect_selected_notify(move |dropdown| {
+            let Some(align) = StrokeAlign::options()
+                .get(dropdown.selected() as usize)
+                .copied()
+            else {
+                return;
+            };
+            let mut app = app_rc.borrow_mut();
+            if update_placement(&mut app, &id, |p| p.stroke_align = align) {
+                app.apply_live("Change Stroke Alignment", None);
+            }
+        });
+    }
+    ui.inspector_box.append(&stroke_grid);
 
     let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
     ui.inspector_box.append(&sep);

@@ -1,4 +1,6 @@
-use crate::config::{BoundsMode, HorizontalAlign, SourceKind, SourcePlacement, VerticalAlign};
+use crate::config::{
+    BoundsMode, HorizontalAlign, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign,
+};
 
 /// Axis-aligned canvas rectangle in canvas pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -72,6 +74,37 @@ pub fn placement_box(placement: &SourcePlacement) -> Rect {
             h,
         }
     }
+}
+
+/// Frame painted by Fill and Stroke: the Bounds box when Bounds is active, the
+/// direct transform otherwise. Returns `None` when the frame is not drawable.
+pub fn decoration_frame(placement: &SourcePlacement) -> Option<Rect> {
+    let rect = placement_box(placement);
+    if rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.w.is_finite()
+        && rect.h.is_finite()
+        && rect.w > 0.0
+        && rect.h > 0.0
+    {
+        Some(rect)
+    } else {
+        None
+    }
+}
+
+/// Signed-distance bounds `(inner, outer)` of a Stroke relative to the
+/// Placement frame, in canvas pixels: negative distances lie inside the frame,
+/// positive distances outside. Returns `None` when the thickness draws nothing.
+pub fn stroke_distances(width: f32, align: StrokeAlign) -> Option<(f32, f32)> {
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    Some(match align {
+        StrokeAlign::Inside => (-width, 0.0),
+        StrokeAlign::Center => (-width * 0.5, width * 0.5),
+        StrokeAlign::Outside => (0.0, width),
+    })
 }
 
 /// Intrinsic source size used by Bounds, after runtime lookup. Solid Color has
@@ -747,5 +780,58 @@ h = 200.0
         p.crop_left = 1000.0;
         p.crop_right = 1000.0;
         assert!(placement_geometry(&p, Some((1920.0, 1080.0))).is_none());
+    }
+
+    #[test]
+    fn decoration_frame_uses_bounds_box_and_skips_invalid_frames() {
+        let mut p = placement();
+        assert_eq!(
+            decoration_frame(&p),
+            Some(Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 800.0,
+                h: 600.0
+            })
+        );
+        p.bounds_mode = BoundsMode::Fit;
+        p.bounds_w = 500.0;
+        p.bounds_h = 400.0;
+        assert_eq!(
+            decoration_frame(&p),
+            Some(Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 500.0,
+                h: 400.0
+            })
+        );
+        p.bounds_mode = BoundsMode::Auto;
+        p.w = 0.0;
+        assert_eq!(decoration_frame(&p), None);
+        p.w = -10.0;
+        assert_eq!(decoration_frame(&p), None);
+        p.w = f32::NAN;
+        assert_eq!(decoration_frame(&p), None);
+    }
+
+    #[test]
+    fn stroke_distances_cover_alignments_and_invalid_widths() {
+        assert_eq!(stroke_distances(0.0, StrokeAlign::Inside), None);
+        assert_eq!(stroke_distances(-3.0, StrokeAlign::Inside), None);
+        assert_eq!(stroke_distances(f32::NAN, StrokeAlign::Inside), None);
+        assert_eq!(stroke_distances(f32::INFINITY, StrokeAlign::Inside), None);
+        assert_eq!(
+            stroke_distances(8.0, StrokeAlign::Inside),
+            Some((-8.0, 0.0))
+        );
+        assert_eq!(
+            stroke_distances(8.0, StrokeAlign::Center),
+            Some((-4.0, 4.0))
+        );
+        assert_eq!(
+            stroke_distances(8.0, StrokeAlign::Outside),
+            Some((0.0, 8.0))
+        );
     }
 }

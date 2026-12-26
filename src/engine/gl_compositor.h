@@ -53,6 +53,13 @@ int camerino_gl_target_height(CamerinoTarget *target);
 
 void camerino_gl_bind_target(CamerinoGL *gl, CamerinoTarget *target);
 void camerino_gl_clear(CamerinoGL *gl, float r, float g, float b, float a);
+void camerino_gl_draw_rect(CamerinoGL *gl, CamerinoTarget *target,
+                           float x, float y, float w, float h,
+                           float r, float g, float b, float a, float scale);
+void camerino_gl_draw_rect_stroke(CamerinoGL *gl, CamerinoTarget *target,
+                                  float x, float y, float w, float h,
+                                  float inner, float outer,
+                                  float r, float g, float b, float a, float scale);
 void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
                               uint32_t texture, float tex_w, float tex_h,
                               float x, float y, float w, float h,

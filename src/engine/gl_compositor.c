@@ -7,6 +7,7 @@
 #include <GLES2/gl2ext.h>
 #include <fcntl.h>
 #include <gbm.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +86,16 @@ struct CamerinoGL {
     GLint u_footprint;
     GLint u_filter;
     GLuint vbo;
+    GLuint shape_prog;
+    GLint shape_a_pos;
+    GLint shape_a_canvas;
+    GLint shape_u_center;
+    GLint shape_u_half;
+    GLint shape_u_color;
+    GLint shape_u_inner;
+    GLint shape_u_outer;
+    GLint shape_u_hollow;
+    GLint shape_u_aa;
     GLuint yuv_prog;
     GLint yuv_a_pos;
     GLint yuv_u_tex;
@@ -297,6 +308,72 @@ static int init_shader(CamerinoGL *gl)
     gl->u_footprint = glGetUniformLocation(gl->prog, "u_footprint");
     gl->u_filter = glGetUniformLocation(gl->prog, "u_filter");
     glGenBuffers(1, &gl->vbo);
+    return 1;
+}
+
+static int init_shape_shader(CamerinoGL *gl)
+{
+    static const char *vs =
+        "attribute vec2 a_pos;\n"
+        "attribute vec2 a_canvas;\n"
+        "varying vec2 v_canvas;\n"
+        "void main() {\n"
+        "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+        "  v_canvas = a_canvas;\n"
+        "}\n";
+    static const char *fs =
+        "precision mediump float;\n"
+        "uniform vec2 u_center;\n"
+        "uniform vec2 u_half;\n"
+        "uniform vec4 u_color;\n"
+        "uniform float u_inner;\n"
+        "uniform float u_outer;\n"
+        "uniform float u_hollow;\n"
+        "uniform float u_aa;\n"
+        "varying vec2 v_canvas;\n"
+        "void main() {\n"
+        "  vec2 q = abs(v_canvas - u_center) - u_half;\n"
+        "  float d = max(q.x, q.y);\n"
+        "  float cov = 1.0 - smoothstep(u_outer - u_aa, u_outer + u_aa, d);\n"
+        "  if (u_hollow > 0.5) {\n"
+        "    cov *= smoothstep(u_inner - u_aa, u_inner + u_aa, d);\n"
+        "  }\n"
+        "  if (cov <= 0.0) discard;\n"
+        "  gl_FragColor = vec4(u_color.rgb, u_color.a * cov);\n"
+        "}\n";
+    GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
+    if (!v)
+        return 0;
+    GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);
+    if (!f) {
+        glDeleteShader(v);
+        return 0;
+    }
+    gl->shape_prog = glCreateProgram();
+    glAttachShader(gl->shape_prog, v);
+    glAttachShader(gl->shape_prog, f);
+    glLinkProgram(gl->shape_prog);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(gl->shape_prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetProgramInfoLog(gl->shape_prog, sizeof(log), NULL, log);
+        set_error("shape shader link failed: %s", log);
+        glDeleteProgram(gl->shape_prog);
+        gl->shape_prog = 0;
+        return 0;
+    }
+    gl->shape_a_pos = glGetAttribLocation(gl->shape_prog, "a_pos");
+    gl->shape_a_canvas = glGetAttribLocation(gl->shape_prog, "a_canvas");
+    gl->shape_u_center = glGetUniformLocation(gl->shape_prog, "u_center");
+    gl->shape_u_half = glGetUniformLocation(gl->shape_prog, "u_half");
+    gl->shape_u_color = glGetUniformLocation(gl->shape_prog, "u_color");
+    gl->shape_u_inner = glGetUniformLocation(gl->shape_prog, "u_inner");
+    gl->shape_u_outer = glGetUniformLocation(gl->shape_prog, "u_outer");
+    gl->shape_u_hollow = glGetUniformLocation(gl->shape_prog, "u_hollow");
+    gl->shape_u_aa = glGetUniformLocation(gl->shape_prog, "u_aa");
     return 1;
 }
 
@@ -592,7 +669,7 @@ CamerinoGL *camerino_gl_create(const char *render_node)
     gl->delete_sync = (CAMPFNGLDELETESYNC)eglGetProcAddress("glDeleteSync");
     gl->async_readback = gl->map_buffer_range && gl->unmap_buffer && gl->fence_sync &&
                          gl->client_wait_sync && gl->delete_sync;
-    if (!init_shader(gl) || !init_yuv_shader(gl)) {
+    if (!init_shader(gl) || !init_yuv_shader(gl) || !init_shape_shader(gl)) {
         camerino_gl_destroy(gl);
         return NULL;
     }
@@ -885,6 +962,81 @@ void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
               (flags & CAM_FLAG_FLIP) ? 1 : 0,
               (flags & CAM_FLAG_COPY) ? 1 : 0,
               scale, scale_filter);
+}
+
+static void draw_shape(CamerinoGL *gl, CamerinoTarget *target,
+                       float x, float y, float w, float h,
+                       float inner, float outer, int hollow,
+                       float r, float g, float b, float a, float scale)
+{
+    if (!gl || !gl->shape_prog || !target || target->w <= 0 || target->h <= 0)
+        return;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) ||
+        !isfinite(inner) || !isfinite(outer) || !isfinite(scale) || !isfinite(a))
+        return;
+    if (!(w > 0.0f) || !(h > 0.0f) || !(scale > 0.0f) || !(a > 0.0f))
+        return;
+    float expand = outer > 0.0f ? outer : 0.0f;
+    float qx = x - expand;
+    float qy = y - expand;
+    float qw = w + expand * 2.0f;
+    float qh = h + expand * 2.0f;
+    float tw = (float)target->w;
+    float th = (float)target->h;
+    float dx0 = qx * scale;
+    float dy0 = qy * scale;
+    float dx1 = (qx + qw) * scale;
+    float dy1 = (qy + qh) * scale;
+    float nx0 = dx0 / tw * 2.0f - 1.0f;
+    float nx1 = dx1 / tw * 2.0f - 1.0f;
+    float ny0 = 1.0f - dy0 / th * 2.0f;
+    float ny1 = 1.0f - dy1 / th * 2.0f;
+
+    float verts[16] = {
+        nx0, ny0, qx, qy,
+        nx1, ny0, qx + qw, qy,
+        nx0, ny1, qx, qy + qh,
+        nx1, ny1, qx + qw, qy + qh,
+    };
+
+    glUseProgram(gl->shape_prog);
+    glBindBuffer(GL_ARRAY_BUFFER, gl->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+    glEnableVertexAttribArray((GLuint)gl->shape_a_pos);
+    glEnableVertexAttribArray((GLuint)gl->shape_a_canvas);
+    glVertexAttribPointer((GLuint)gl->shape_a_pos, 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(float), (void *)0);
+    glVertexAttribPointer((GLuint)gl->shape_a_canvas, 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(float), (void *)(2 * sizeof(float)));
+    glUniform2f(gl->shape_u_center, x + w * 0.5f, y + h * 0.5f);
+    glUniform2f(gl->shape_u_half, w * 0.5f, h * 0.5f);
+    glUniform4f(gl->shape_u_color, r, g, b, a);
+    glUniform1f(gl->shape_u_inner, inner);
+    glUniform1f(gl->shape_u_outer, outer);
+    glUniform1f(gl->shape_u_hollow, hollow ? 1.0f : 0.0f);
+    glUniform1f(gl->shape_u_aa, 0.5f / scale);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                        GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray((GLuint)gl->shape_a_pos);
+    glDisableVertexAttribArray((GLuint)gl->shape_a_canvas);
+    glDisable(GL_BLEND);
+}
+
+void camerino_gl_draw_rect(CamerinoGL *gl, CamerinoTarget *target,
+                           float x, float y, float w, float h,
+                           float r, float g, float b, float a, float scale)
+{
+    draw_shape(gl, target, x, y, w, h, 0.0f, 0.0f, 0, r, g, b, a, scale);
+}
+
+void camerino_gl_draw_rect_stroke(CamerinoGL *gl, CamerinoTarget *target,
+                                  float x, float y, float w, float h,
+                                  float inner, float outer,
+                                  float r, float g, float b, float a, float scale)
+{
+    draw_shape(gl, target, x, y, w, h, inner, outer, 1, r, g, b, a, scale);
 }
 
 void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,

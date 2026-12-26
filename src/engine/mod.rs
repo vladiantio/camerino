@@ -3577,106 +3577,145 @@ impl Engine {
             if !placement.visible || placement.opacity <= 0.0 {
                 continue;
             }
-            let Some(rt) = self.sources.get(&placement.source_id) else {
-                continue;
-            };
-            let kind = self
-                .profile
-                .source(&placement.source_id)
-                .map(|source| &source.kind);
-            let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
             let opacity = placement.opacity.clamp(0.0, 1.0);
-            match &rt.texture {
-                SourceTexture::None => {}
-                SourceTexture::Texture {
-                    texture,
-                    width,
-                    height,
-                    flags,
-                } => {
-                    if *texture == 0 {
-                        continue;
-                    }
-                    let runtime_dims = Some((*width as f32, *height as f32));
-                    let intrinsic =
-                        kind.and_then(|k| bounds::intrinsic_size(k, placement, runtime_dims));
-                    let Some(geometry) = bounds::placement_geometry(placement, intrinsic) else {
-                        continue;
-                    };
-                    let visible = geometry.visible;
-                    if solid && placement.bounds_mode.is_active() {
-                        // Solid Color is a uniform 1x1 texture; bounds geometry uses
-                        // the stored Auto size as its reference aspect, while the draw
-                        // samples the full 1x1 texture into the computed rectangle.
-                        self.gl.draw_texture_filtered(
-                            target,
-                            *texture,
-                            1.0,
-                            1.0,
-                            visible.x,
-                            visible.y,
-                            visible.w,
-                            visible.h,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            opacity,
-                            *flags,
-                            scale,
-                            placement.scale_filter,
-                        );
-                    } else {
-                        self.gl.draw_texture_filtered(
-                            target,
-                            *texture,
-                            *width as f32,
-                            *height as f32,
-                            visible.x,
-                            visible.y,
-                            visible.w,
-                            visible.h,
-                            geometry.crop_left,
-                            geometry.crop_top,
-                            geometry.crop_right,
-                            geometry.crop_bottom,
-                            opacity,
-                            *flags,
-                            scale,
-                            placement.scale_filter,
-                        );
-                    }
+            let frame = bounds::decoration_frame(placement);
+            if placement.fill_enabled {
+                if let Some(frame) = frame {
+                    let [r, g, b, a] = color_to_rgb(&placement.fill_color);
+                    self.gl.draw_rect(
+                        target,
+                        frame.x,
+                        frame.y,
+                        frame.w,
+                        frame.h,
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        (a as f32 / 255.0) * opacity,
+                        scale,
+                    );
                 }
-                SourceTexture::Browser => {
-                    if let Some(browser) = rt.browser.as_ref() {
-                        if let Ok(gpu) = browser.shared.try_borrow() {
-                            let runtime_dims =
-                                Some((gpu.target.width as f32, gpu.target.height as f32));
+            }
+            if let Some(rt) = self.sources.get(&placement.source_id) {
+                let kind = self
+                    .profile
+                    .source(&placement.source_id)
+                    .map(|source| &source.kind);
+                let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
+                match &rt.texture {
+                    SourceTexture::None => {}
+                    SourceTexture::Texture {
+                        texture,
+                        width,
+                        height,
+                        flags,
+                    } => {
+                        if *texture != 0 {
+                            let runtime_dims = Some((*width as f32, *height as f32));
                             let intrinsic = kind
                                 .and_then(|k| bounds::intrinsic_size(k, placement, runtime_dims));
-                            let Some(geometry) = bounds::placement_geometry(placement, intrinsic)
-                            else {
-                                continue;
-                            };
-                            let visible = geometry.visible;
-                            self.gl.draw_target_ex_filtered(
-                                target,
-                                &gpu.target,
-                                visible.x,
-                                visible.y,
-                                visible.w,
-                                visible.h,
-                                geometry.crop_left,
-                                geometry.crop_top,
-                                geometry.crop_right,
-                                geometry.crop_bottom,
-                                opacity,
-                                FLAG_FLIP | FLAG_PREMULT,
-                                scale,
-                                placement.scale_filter,
-                            );
+                            if let Some(geometry) = bounds::placement_geometry(placement, intrinsic)
+                            {
+                                let visible = geometry.visible;
+                                if solid && placement.bounds_mode.is_active() {
+                                    // Solid Color is a uniform 1x1 texture; bounds geometry uses
+                                    // the stored Auto size as its reference aspect, while the draw
+                                    // samples the full 1x1 texture into the computed rectangle.
+                                    self.gl.draw_texture_filtered(
+                                        target,
+                                        *texture,
+                                        1.0,
+                                        1.0,
+                                        visible.x,
+                                        visible.y,
+                                        visible.w,
+                                        visible.h,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        opacity,
+                                        *flags,
+                                        scale,
+                                        placement.scale_filter,
+                                    );
+                                } else {
+                                    self.gl.draw_texture_filtered(
+                                        target,
+                                        *texture,
+                                        *width as f32,
+                                        *height as f32,
+                                        visible.x,
+                                        visible.y,
+                                        visible.w,
+                                        visible.h,
+                                        geometry.crop_left,
+                                        geometry.crop_top,
+                                        geometry.crop_right,
+                                        geometry.crop_bottom,
+                                        opacity,
+                                        *flags,
+                                        scale,
+                                        placement.scale_filter,
+                                    );
+                                }
+                            }
                         }
                     }
+                    SourceTexture::Browser => {
+                        if let Some(browser) = rt.browser.as_ref() {
+                            if let Ok(gpu) = browser.shared.try_borrow() {
+                                let runtime_dims =
+                                    Some((gpu.target.width as f32, gpu.target.height as f32));
+                                let intrinsic = kind.and_then(|k| {
+                                    bounds::intrinsic_size(k, placement, runtime_dims)
+                                });
+                                if let Some(geometry) =
+                                    bounds::placement_geometry(placement, intrinsic)
+                                {
+                                    let visible = geometry.visible;
+                                    self.gl.draw_target_ex_filtered(
+                                        target,
+                                        &gpu.target,
+                                        visible.x,
+                                        visible.y,
+                                        visible.w,
+                                        visible.h,
+                                        geometry.crop_left,
+                                        geometry.crop_top,
+                                        geometry.crop_right,
+                                        geometry.crop_bottom,
+                                        opacity,
+                                        FLAG_FLIP | FLAG_PREMULT,
+                                        scale,
+                                        placement.scale_filter,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if placement.stroke_enabled {
+                if let (Some(frame), Some((inner, outer))) = (
+                    frame,
+                    bounds::stroke_distances(placement.stroke_width, placement.stroke_align),
+                ) {
+                    let [r, g, b, a] = color_to_rgb(&placement.stroke_color);
+                    self.gl.draw_rect_stroke(
+                        target,
+                        frame.x,
+                        frame.y,
+                        frame.w,
+                        frame.h,
+                        inner,
+                        outer,
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        (a as f32 / 255.0) * opacity,
+                        scale,
+                    );
                 }
             }
         }
@@ -3724,8 +3763,18 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ColorRange, ColorSpace, ScaleFilter, TransitionsConfig};
+    use crate::config::{
+        ColorRange, ColorSpace, ScaleFilter, SourcePlacement, StrokeAlign, TransitionsConfig,
+    };
     use crate::engine::gl::YuvFormat;
+
+    // GPU tests create independent EGL contexts and DMA-BUF exports; running them
+    // concurrently on the same render node makes driver operations flaky.
+    static GL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn gl_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        GL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn preview_dims_fits_box_and_caps_to_canvas() {
@@ -3757,6 +3806,7 @@ mod tests {
 
     #[test]
     fn tick_without_outputs_invalidates_program_target_reuse() {
+        let _gl_guard = gl_test_lock();
         let Some(mut engine) = transition_test_engine(false) else {
             return;
         };
@@ -3767,6 +3817,7 @@ mod tests {
 
     #[test]
     fn dmabuf_export_roundtrip_preserves_orientation() {
+        let _gl_guard = gl_test_lock();
         let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
             "/dev/dri/renderD129"
         } else {
@@ -3893,6 +3944,7 @@ mod tests {
 
     #[test]
     fn placement_scale_filters_sample_and_clamp_to_crop() {
+        let _gl_guard = gl_test_lock();
         let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
             "/dev/dri/renderD129"
         } else {
@@ -4026,7 +4078,145 @@ mod tests {
     }
 
     #[test]
+    fn gpu_rect_and_stroke_render_fill_and_alignment() {
+        let _gl_guard = gl_test_lock();
+        let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+            "/dev/dri/renderD129"
+        } else {
+            "/dev/dri/renderD128"
+        };
+        let Ok(gl) = GlEngine::new(render_node) else {
+            return;
+        };
+        gl.make_current();
+        let dst = gl.target_new(12, 12);
+        let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 12 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let render = |draw: &dyn Fn()| -> Vec<u8> {
+            gl.bind_target(Some(&dst));
+            gl.clear(0.0, 0.0, 0.0, 1.0);
+            draw();
+            let mut buf = vec![0u8; 12 * 12 * 4];
+            assert!(gl.read_target(&dst, &mut buf));
+            buf
+        };
+
+        let fill = render(&|| {
+            gl.draw_rect(&dst, 2.0, 2.0, 8.0, 8.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+        });
+        let inside = pixel(&fill, 2, 2);
+        assert!(
+            inside[0] > 240 && inside[1] < 15 && inside[2] < 15,
+            "{inside:?}"
+        );
+        let outside = pixel(&fill, 1, 1);
+        assert!(
+            outside[0] < 15 && outside[1] < 15 && outside[2] < 15,
+            "{outside:?}"
+        );
+
+        let alpha = render(&|| {
+            gl.draw_rect(&dst, 0.0, 0.0, 4.0, 4.0, 1.0, 0.0, 0.0, 0.5, 1.0);
+        });
+        let half = pixel(&alpha, 2, 2);
+        assert!(
+            (100..=155).contains(&half[0]),
+            "alpha blend should halve red: {half:?}"
+        );
+
+        let inside_stroke = render(&|| {
+            gl.draw_rect(&dst, 2.0, 2.0, 8.0, 8.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+            gl.draw_rect_stroke(&dst, 2.0, 2.0, 8.0, 8.0, -2.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
+        });
+        let border = pixel(&inside_stroke, 2, 2);
+        assert!(border[1] > 240 && border[0] < 15, "{border:?}");
+        let center = pixel(&inside_stroke, 6, 6);
+        assert!(center[0] > 240 && center[1] < 15, "{center:?}");
+
+        let outside_stroke = render(&|| {
+            gl.draw_rect_stroke(&dst, 4.0, 4.0, 4.0, 4.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+        });
+        let outer_ring = pixel(&outside_stroke, 2, 2);
+        assert!(outer_ring[2] > 240 && outer_ring[0] < 15, "{outer_ring:?}");
+        let outer_limit = pixel(&outside_stroke, 1, 1);
+        assert!(
+            outer_limit[2] < 15 && outer_limit[0] < 15,
+            "{outer_limit:?}"
+        );
+        let inner = pixel(&outside_stroke, 5, 5);
+        assert!(inner[2] < 15 && inner[0] < 15, "{inner:?}");
+
+        let center_stroke = render(&|| {
+            gl.draw_rect_stroke(&dst, 3.0, 3.0, 6.0, 6.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+        });
+        let centered = pixel(&center_stroke, 3, 5);
+        assert!(centered[2] > 240 && centered[0] < 15, "{centered:?}");
+        let centered_out = pixel(&center_stroke, 2, 5);
+        assert!(
+            centered_out[2] > 240 && centered_out[0] < 15,
+            "{centered_out:?}"
+        );
+        let centered_in = pixel(&center_stroke, 5, 5);
+        assert!(
+            centered_in[2] < 15 && centered_in[0] < 15,
+            "{centered_in:?}"
+        );
+    }
+
+    #[test]
+    fn render_scene_draws_placement_fill_and_stroke_without_texture() {
+        let _gl_guard = gl_test_lock();
+        let mut profile = Profile::default();
+        profile.canvas.width = 160;
+        profile.canvas.height = 90;
+        profile.canvas.fps = 30;
+        let kind = SourceKind::Image {
+            path: "/nonexistent/camerino-missing.png".into(),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Missing", kind.clone()));
+        let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+        placement.x = 20.0;
+        placement.y = 10.0;
+        placement.w = 80.0;
+        placement.h = 60.0;
+        placement.fill_enabled = true;
+        placement.fill_color = "#ff0000".into();
+        placement.stroke_enabled = true;
+        placement.stroke_color = "#0000ff".into();
+        placement.stroke_width = 10.0;
+        placement.stroke_align = StrokeAlign::Inside;
+        profile.scenes[0].placements.push(placement);
+        let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+            return;
+        };
+        let scene = engine.profile.scenes[0].clone();
+        let dst = engine.gl.target_new(160, 90);
+        engine.gl.make_current();
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 160 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let center = pixel(60, 40);
+        assert!(center[0] > 240 && center[2] < 15, "fill missing {center:?}");
+        let border = pixel(20, 10);
+        assert!(
+            border[2] > 240 && border[0] < 15,
+            "stroke missing {border:?}"
+        );
+        let outside = pixel(10, 5);
+        assert!(outside[0] < 15 && outside[2] < 15, "outside {outside:?}");
+    }
+
+    #[test]
     fn gpu_yuv_conversion_preserves_orientation_and_color() {
+        let _gl_guard = gl_test_lock();
         let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
             "/dev/dri/renderD129"
         } else {
@@ -4313,6 +4503,7 @@ mod tests {
 
     #[test]
     fn non_studio_scene_selection_transitions_and_repeat_is_noop() {
+        let _gl_guard = gl_test_lock();
         let Some(mut engine) = transition_test_engine(false) else {
             return;
         };
@@ -4331,6 +4522,7 @@ mod tests {
 
     #[test]
     fn non_studio_transition_survives_profile_edits_and_finishes_on_tick() {
+        let _gl_guard = gl_test_lock();
         let Some(mut engine) = transition_test_engine(false) else {
             return;
         };
@@ -4354,6 +4546,7 @@ mod tests {
 
     #[test]
     fn non_studio_scene_change_mid_transition_commits_then_transitions() {
+        let _gl_guard = gl_test_lock();
         let Some(mut engine) = transition_test_engine(false) else {
             return;
         };
@@ -4375,6 +4568,7 @@ mod tests {
 
     #[test]
     fn non_studio_failed_stinger_restores_current_scene() {
+        let _gl_guard = gl_test_lock();
         let Some(mut engine) = transition_test_engine(false) else {
             return;
         };
@@ -4395,6 +4589,7 @@ mod tests {
 
     #[test]
     fn studio_mode_scene_change_still_transitions() {
+        let _gl_guard = gl_test_lock();
         let Some(mut engine) = transition_test_engine(true) else {
             return;
         };

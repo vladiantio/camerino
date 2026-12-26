@@ -376,6 +376,37 @@ pub enum VerticalAlign {
     Bottom,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeAlign {
+    #[default]
+    Inside,
+    Center,
+    Outside,
+}
+
+impl StrokeAlign {
+    pub fn options() -> &'static [StrokeAlign] {
+        &[Self::Inside, Self::Center, Self::Outside]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inside => "Inside",
+            Self::Center => "Center",
+            Self::Outside => "Outside",
+        }
+    }
+}
+
+fn default_placement_color() -> String {
+    "#000000".to_string()
+}
+
+fn default_stroke_width() -> f32 {
+    4.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SourcePlacement {
     pub source_id: String,
@@ -415,6 +446,18 @@ pub struct SourcePlacement {
     pub bounds_h: f32,
     #[serde(default)]
     pub crop_to_bounds: bool,
+    #[serde(default)]
+    pub fill_enabled: bool,
+    #[serde(default = "default_placement_color")]
+    pub fill_color: String,
+    #[serde(default)]
+    pub stroke_enabled: bool,
+    #[serde(default = "default_placement_color")]
+    pub stroke_color: String,
+    #[serde(default = "default_stroke_width")]
+    pub stroke_width: f32,
+    #[serde(default)]
+    pub stroke_align: StrokeAlign,
 }
 
 impl SourcePlacement {
@@ -458,6 +501,12 @@ impl SourcePlacement {
             bounds_w: 0.0,
             bounds_h: 0.0,
             crop_to_bounds: false,
+            fill_enabled: false,
+            fill_color: default_placement_color(),
+            stroke_enabled: false,
+            stroke_color: default_placement_color(),
+            stroke_width: default_stroke_width(),
+            stroke_align: StrokeAlign::Inside,
         }
     }
 }
@@ -1477,6 +1526,12 @@ impl From<ProfileDe> for Profile {
                     bounds_w: 0.0,
                     bounds_h: 0.0,
                     crop_to_bounds: false,
+                    fill_enabled: false,
+                    fill_color: default_placement_color(),
+                    stroke_enabled: false,
+                    stroke_color: default_placement_color(),
+                    stroke_width: default_stroke_width(),
+                    stroke_align: StrokeAlign::Inside,
                 });
             }
             scenes.push(SceneConfig {
@@ -2470,6 +2525,12 @@ mod tests {
         assert_eq!(placement.bounds_align_x, HorizontalAlign::Center);
         assert_eq!(placement.bounds_align_y, VerticalAlign::Center);
         assert!(!placement.crop_to_bounds);
+        assert!(!placement.fill_enabled);
+        assert_eq!(placement.fill_color, "#000000");
+        assert!(!placement.stroke_enabled);
+        assert_eq!(placement.stroke_color, "#000000");
+        assert_eq!(placement.stroke_width, 4.0);
+        assert_eq!(placement.stroke_align, StrokeAlign::Inside);
     }
 
     #[test]
@@ -2517,6 +2578,37 @@ h = 360.0
         let legacy = "source_id = \"src-1\"\n";
         let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
         assert_eq!(parsed.scale_filter, ScaleFilter::Bilinear);
+    }
+
+    #[test]
+    fn placement_fill_and_stroke_serialize_and_default() {
+        let legacy = "source_id = \"src-1\"\n";
+        let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
+        assert!(!parsed.fill_enabled);
+        assert_eq!(parsed.fill_color, "#000000");
+        assert!(!parsed.stroke_enabled);
+        assert_eq!(parsed.stroke_color, "#000000");
+        assert_eq!(parsed.stroke_width, 4.0);
+        assert_eq!(parsed.stroke_align, StrokeAlign::Inside);
+
+        let kind = SourceKind::SolidColor {
+            color: "#112233".into(),
+        };
+        let mut placement = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        placement.fill_enabled = true;
+        placement.fill_color = "#11223380".into();
+        placement.stroke_enabled = true;
+        placement.stroke_color = "#445566".into();
+        placement.stroke_width = 12.5;
+        placement.stroke_align = StrokeAlign::Outside;
+        let text = toml::to_string(&placement).unwrap();
+        assert!(text.contains("fill_enabled = true"));
+        assert!(text.contains("fill_color = \"#11223380\""));
+        assert!(text.contains("stroke_enabled = true"));
+        assert!(text.contains("stroke_width = 12.5"));
+        assert!(text.contains("stroke_align = \"outside\""));
+        let parsed: SourcePlacement = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, placement);
     }
 
     #[test]
