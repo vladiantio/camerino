@@ -18,7 +18,7 @@ A reusable visual element defined in a Profile, shared by every Source Placement
 _Avoid_: Input, audio source (for visual elements)
 
 **Source Placement**:
-The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility, lock, bounds, scaling filter, fill, stroke and layer order.
+The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility, lock, bounds, scaling filter, fill, stroke, corner radius and layer order.
 _Avoid_: Scene item, source instance, clone
 
 **Scaling Filter**:
@@ -40,6 +40,10 @@ The optional solid-color backdrop of a Source Placement painted behind its conte
 
 **Stroke**:
 The optional solid-color border of a Source Placement painted over its content along the Placement Frame, with its own color and alpha, thickness in canvas pixels and alignment (Inside, Center or Outside), multiplied by the Placement's Opacity.
+
+**Corner Radius**:
+The optional rounded-corner radius of a Source Placement, in canvas pixels, clamped to half the shorter side of each painted rectangle. It clips the Source content, Fill and Stroke with circular arcs; the same radius applies to the content's visible rectangle and to the Placement Frame, and `0` disables rounding.
+_Avoid_: border radius, rounding
 
 **Snapping**:
 The canvas editing aid that aligns a dragged or resized Source Placement to the edges and center of the Canvas and to the edges and centers of other visible Source Placements, within a configurable screen-pixel threshold. Controlled by the global `[snapping]` settings and inverted temporarily by holding `Ctrl` during a drag; it does not affect inspector fields.

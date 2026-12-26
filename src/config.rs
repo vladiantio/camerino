@@ -458,6 +458,8 @@ pub struct SourcePlacement {
     pub stroke_width: f32,
     #[serde(default)]
     pub stroke_align: StrokeAlign,
+    #[serde(default)]
+    pub corner_radius: f32,
 }
 
 impl SourcePlacement {
@@ -507,6 +509,7 @@ impl SourcePlacement {
             stroke_color: default_placement_color(),
             stroke_width: default_stroke_width(),
             stroke_align: StrokeAlign::Inside,
+            corner_radius: 0.0,
         }
     }
 }
@@ -1532,6 +1535,7 @@ impl From<ProfileDe> for Profile {
                     stroke_color: default_placement_color(),
                     stroke_width: default_stroke_width(),
                     stroke_align: StrokeAlign::Inside,
+                    corner_radius: 0.0,
                 });
             }
             scenes.push(SceneConfig {
@@ -2531,6 +2535,24 @@ mod tests {
         assert_eq!(placement.stroke_color, "#000000");
         assert_eq!(placement.stroke_width, 4.0);
         assert_eq!(placement.stroke_align, StrokeAlign::Inside);
+        assert_eq!(placement.corner_radius, 0.0);
+    }
+
+    #[test]
+    fn placement_corner_radius_serializes_and_defaults_to_zero() {
+        let legacy = "source_id = \"src-1\"\n";
+        let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.corner_radius, 0.0);
+
+        let kind = SourceKind::SolidColor {
+            color: "#112233".into(),
+        };
+        let mut placement = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        placement.corner_radius = 24.5;
+        let text = toml::to_string(&placement).unwrap();
+        assert!(text.contains("corner_radius = 24.5"));
+        let parsed: SourcePlacement = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, placement);
     }
 
     #[test]

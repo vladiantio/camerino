@@ -3582,12 +3582,14 @@ impl Engine {
             if placement.fill_enabled {
                 if let Some(frame) = frame {
                     let [r, g, b, a] = color_to_rgb(&placement.fill_color);
+                    let radius = bounds::clamped_corner_radius(placement.corner_radius, frame);
                     self.gl.draw_rect(
                         target,
                         frame.x,
                         frame.y,
                         frame.w,
                         frame.h,
+                        radius,
                         r as f32 / 255.0,
                         g as f32 / 255.0,
                         b as f32 / 255.0,
@@ -3617,6 +3619,8 @@ impl Engine {
                             if let Some(geometry) = bounds::placement_geometry(placement, intrinsic)
                             {
                                 let visible = geometry.visible;
+                                let radius =
+                                    bounds::clamped_corner_radius(placement.corner_radius, visible);
                                 if solid && placement.bounds_mode.is_active() {
                                     // Solid Color is a uniform 1x1 texture; bounds geometry uses
                                     // the stored Auto size as its reference aspect, while the draw
@@ -3630,6 +3634,7 @@ impl Engine {
                                         visible.y,
                                         visible.w,
                                         visible.h,
+                                        radius,
                                         0.0,
                                         0.0,
                                         0.0,
@@ -3649,6 +3654,7 @@ impl Engine {
                                         visible.y,
                                         visible.w,
                                         visible.h,
+                                        radius,
                                         geometry.crop_left,
                                         geometry.crop_top,
                                         geometry.crop_right,
@@ -3674,6 +3680,10 @@ impl Engine {
                                     bounds::placement_geometry(placement, intrinsic)
                                 {
                                     let visible = geometry.visible;
+                                    let radius = bounds::clamped_corner_radius(
+                                        placement.corner_radius,
+                                        visible,
+                                    );
                                     self.gl.draw_target_ex_filtered(
                                         target,
                                         &gpu.target,
@@ -3681,6 +3691,7 @@ impl Engine {
                                         visible.y,
                                         visible.w,
                                         visible.h,
+                                        radius,
                                         geometry.crop_left,
                                         geometry.crop_top,
                                         geometry.crop_right,
@@ -3702,12 +3713,14 @@ impl Engine {
                     bounds::stroke_distances(placement.stroke_width, placement.stroke_align),
                 ) {
                     let [r, g, b, a] = color_to_rgb(&placement.stroke_color);
+                    let radius = bounds::clamped_corner_radius(placement.corner_radius, frame);
                     self.gl.draw_rect_stroke(
                         target,
                         frame.x,
                         frame.y,
                         frame.w,
                         frame.h,
+                        radius,
                         inner,
                         outer,
                         r as f32 / 255.0,
@@ -3976,6 +3989,7 @@ mod tests {
                 0.0,
                 0.0,
                 0.0,
+                0.0,
                 1.0,
                 FLAG_OPAQUE,
                 1.0,
@@ -4019,6 +4033,7 @@ mod tests {
             0.0,
             0.0,
             0.0,
+            0.0,
             1.0,
             FLAG_OPAQUE,
             1.0,
@@ -4055,6 +4070,7 @@ mod tests {
                 0.0,
                 6.0,
                 1.0,
+                0.0,
                 1.0,
                 0.0,
                 1.0,
@@ -4104,7 +4120,7 @@ mod tests {
         };
 
         let fill = render(&|| {
-            gl.draw_rect(&dst, 2.0, 2.0, 8.0, 8.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+            gl.draw_rect(&dst, 2.0, 2.0, 8.0, 8.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
         });
         let inside = pixel(&fill, 2, 2);
         assert!(
@@ -4118,7 +4134,7 @@ mod tests {
         );
 
         let alpha = render(&|| {
-            gl.draw_rect(&dst, 0.0, 0.0, 4.0, 4.0, 1.0, 0.0, 0.0, 0.5, 1.0);
+            gl.draw_rect(&dst, 0.0, 0.0, 4.0, 4.0, 0.0, 1.0, 0.0, 0.0, 0.5, 1.0);
         });
         let half = pixel(&alpha, 2, 2);
         assert!(
@@ -4127,8 +4143,10 @@ mod tests {
         );
 
         let inside_stroke = render(&|| {
-            gl.draw_rect(&dst, 2.0, 2.0, 8.0, 8.0, 1.0, 0.0, 0.0, 1.0, 1.0);
-            gl.draw_rect_stroke(&dst, 2.0, 2.0, 8.0, 8.0, -2.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
+            gl.draw_rect(&dst, 2.0, 2.0, 8.0, 8.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+            gl.draw_rect_stroke(
+                &dst, 2.0, 2.0, 8.0, 8.0, 0.0, -2.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+            );
         });
         let border = pixel(&inside_stroke, 2, 2);
         assert!(border[1] > 240 && border[0] < 15, "{border:?}");
@@ -4136,7 +4154,9 @@ mod tests {
         assert!(center[0] > 240 && center[1] < 15, "{center:?}");
 
         let outside_stroke = render(&|| {
-            gl.draw_rect_stroke(&dst, 4.0, 4.0, 4.0, 4.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+            gl.draw_rect_stroke(
+                &dst, 4.0, 4.0, 4.0, 4.0, 0.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            );
         });
         let outer_ring = pixel(&outside_stroke, 2, 2);
         assert!(outer_ring[2] > 240 && outer_ring[0] < 15, "{outer_ring:?}");
@@ -4149,7 +4169,9 @@ mod tests {
         assert!(inner[2] < 15 && inner[0] < 15, "{inner:?}");
 
         let center_stroke = render(&|| {
-            gl.draw_rect_stroke(&dst, 3.0, 3.0, 6.0, 6.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+            gl.draw_rect_stroke(
+                &dst, 3.0, 3.0, 6.0, 6.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            );
         });
         let centered = pixel(&center_stroke, 3, 5);
         assert!(centered[2] > 240 && centered[0] < 15, "{centered:?}");
@@ -4163,6 +4185,113 @@ mod tests {
             centered_in[2] < 15 && centered_in[0] < 15,
             "{centered_in:?}"
         );
+    }
+
+    #[test]
+    fn gpu_rounded_rect_stroke_and_texture_clip_corners() {
+        let _gl_guard = gl_test_lock();
+        let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+            "/dev/dri/renderD129"
+        } else {
+            "/dev/dri/renderD128"
+        };
+        let Ok(gl) = GlEngine::new(render_node) else {
+            return;
+        };
+        gl.make_current();
+        let dst = gl.target_new(20, 20);
+        let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 20 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let render = |draw: &dyn Fn()| -> Vec<u8> {
+            gl.bind_target(Some(&dst));
+            gl.clear(0.0, 0.0, 0.0, 1.0);
+            draw();
+            let mut buf = vec![0u8; 20 * 20 * 4];
+            assert!(gl.read_target(&dst, &mut buf));
+            buf
+        };
+
+        let fill = render(&|| {
+            gl.draw_rect(&dst, 2.0, 2.0, 16.0, 16.0, 8.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+        });
+        let corner = pixel(&fill, 3, 3);
+        assert!(
+            corner[0] < 15 && corner[1] < 15 && corner[2] < 15,
+            "rounded fill corner not clipped {corner:?}"
+        );
+        let center = pixel(&fill, 10, 10);
+        assert!(
+            center[0] > 240 && center[1] < 15,
+            "rounded fill center {center:?}"
+        );
+        let near_corner = pixel(&fill, 6, 6);
+        assert!(
+            near_corner[0] > 240 && near_corner[1] < 15,
+            "rounded fill interior {near_corner:?}"
+        );
+
+        let stroke = render(&|| {
+            gl.draw_rect_stroke(
+                &dst, 4.0, 4.0, 12.0, 12.0, 4.0, -2.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            );
+        });
+        let outer_corner = pixel(&stroke, 4, 4);
+        assert!(
+            outer_corner[2] < 15 && outer_corner[1] < 15,
+            "rounded stroke corner not clipped {outer_corner:?}"
+        );
+        let curved = pixel(&stroke, 5, 5);
+        assert!(
+            curved[2] > 240 && curved[1] < 15,
+            "rounded stroke curve {curved:?}"
+        );
+        let top = pixel(&stroke, 10, 4);
+        assert!(
+            top[2] > 240 && top[1] < 15,
+            "rounded stroke straight edge {top:?}"
+        );
+        let hollow = pixel(&stroke, 10, 10);
+        assert!(
+            hollow[2] < 15 && hollow[1] < 15,
+            "rounded stroke center {hollow:?}"
+        );
+
+        let red = [255u8, 0, 0, 255];
+        let tex = gl.texture_create(1, 1, &red);
+        let texture = render(&|| {
+            gl.draw_texture_filtered(
+                &dst,
+                tex,
+                1.0,
+                1.0,
+                2.0,
+                2.0,
+                16.0,
+                16.0,
+                8.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                FLAG_OPAQUE,
+                1.0,
+                ScaleFilter::Bilinear,
+            );
+        });
+        let texture_corner = pixel(&texture, 3, 3);
+        assert!(
+            texture_corner[0] < 15 && texture_corner[1] < 15 && texture_corner[2] < 15,
+            "rounded texture corner not clipped {texture_corner:?}"
+        );
+        let texture_center = pixel(&texture, 10, 10);
+        assert!(
+            texture_center[0] > 240 && texture_center[1] < 15,
+            "rounded texture center {texture_center:?}"
+        );
+        gl.texture_destroy(tex);
     }
 
     #[test]
@@ -4212,6 +4341,67 @@ mod tests {
         );
         let outside = pixel(10, 5);
         assert!(outside[0] < 15 && outside[2] < 15, "outside {outside:?}");
+    }
+
+    #[test]
+    fn render_scene_rounds_content_fill_and_stroke_corners() {
+        let _gl_guard = gl_test_lock();
+        let mut profile = Profile::default();
+        profile.canvas.width = 160;
+        profile.canvas.height = 90;
+        profile.canvas.fps = 30;
+        let kind = SourceKind::SolidColor {
+            color: "#00ff00".into(),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Green", kind.clone()));
+        let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+        placement.x = 20.0;
+        placement.y = 10.0;
+        placement.w = 80.0;
+        placement.h = 60.0;
+        placement.fill_enabled = true;
+        placement.fill_color = "#ff0000".into();
+        placement.stroke_enabled = true;
+        placement.stroke_color = "#0000ff".into();
+        placement.stroke_width = 10.0;
+        placement.stroke_align = StrokeAlign::Inside;
+        placement.corner_radius = 30.0;
+        profile.scenes[0].placements.push(placement);
+        let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+            return;
+        };
+        let scene = engine.profile.scenes[0].clone();
+        let dst = engine.gl.target_new(160, 90);
+        engine.gl.make_current();
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 160 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let center = pixel(60, 40);
+        assert!(
+            center[1] > 240 && center[0] < 15 && center[2] < 15,
+            "content missing {center:?}"
+        );
+        let top_border = pixel(60, 10);
+        assert!(
+            top_border[2] > 240 && top_border[0] < 15 && top_border[1] < 15,
+            "stroke missing {top_border:?}"
+        );
+        let corner = pixel(20, 10);
+        assert!(
+            corner[0] < 15 && corner[1] < 15 && corner[2] < 15,
+            "rounded corner should be clipped away {corner:?}"
+        );
+        let inner = pixel(40, 30);
+        assert!(
+            inner[1] > 240 && inner[0] < 15 && inner[2] < 15,
+            "content missing inside rounded corner {inner:?}"
+        );
     }
 
     #[test]

@@ -69,6 +69,7 @@ extern "C" {
         y: f32,
         w: f32,
         h: f32,
+        radius: f32,
         r: f32,
         g: f32,
         b: f32,
@@ -82,6 +83,7 @@ extern "C" {
         y: f32,
         w: f32,
         h: f32,
+        radius: f32,
         inner: f32,
         outer: f32,
         r: f32,
@@ -118,6 +120,7 @@ extern "C" {
         y: f32,
         w: f32,
         h: f32,
+        corner_radius: f32,
         crop_l: f32,
         crop_t: f32,
         crop_r: f32,
@@ -151,6 +154,7 @@ extern "C" {
         y: f32,
         w: f32,
         h: f32,
+        corner_radius: f32,
         crop_l: f32,
         crop_t: f32,
         crop_r: f32,
@@ -619,6 +623,7 @@ impl GlEngine {
         y: f32,
         w: f32,
         h: f32,
+        radius: f32,
         r: f32,
         g: f32,
         b: f32,
@@ -626,7 +631,7 @@ impl GlEngine {
         scale: f32,
     ) {
         unsafe {
-            camerino_gl_draw_rect(self.ptr, target.ptr, x, y, w, h, r, g, b, a, scale);
+            camerino_gl_draw_rect(self.ptr, target.ptr, x, y, w, h, radius, r, g, b, a, scale);
         }
     }
 
@@ -638,6 +643,7 @@ impl GlEngine {
         y: f32,
         w: f32,
         h: f32,
+        radius: f32,
         inner: f32,
         outer: f32,
         r: f32,
@@ -648,7 +654,7 @@ impl GlEngine {
     ) {
         unsafe {
             camerino_gl_draw_rect_stroke(
-                self.ptr, target.ptr, x, y, w, h, inner, outer, r, g, b, a, scale,
+                self.ptr, target.ptr, x, y, w, h, radius, inner, outer, r, g, b, a, scale,
             );
         }
     }
@@ -691,6 +697,7 @@ impl GlEngine {
         y: f32,
         w: f32,
         h: f32,
+        corner_radius: f32,
         crop_l: f32,
         crop_t: f32,
         crop_r: f32,
@@ -711,6 +718,7 @@ impl GlEngine {
                 y,
                 w,
                 h,
+                corner_radius,
                 crop_l,
                 crop_t,
                 crop_r,
@@ -757,6 +765,7 @@ impl GlEngine {
         y: f32,
         w: f32,
         h: f32,
+        corner_radius: f32,
         crop_l: f32,
         crop_t: f32,
         crop_r: f32,
@@ -775,6 +784,7 @@ impl GlEngine {
                 y,
                 w,
                 h,
+                corner_radius,
                 crop_l,
                 crop_t,
                 crop_r,

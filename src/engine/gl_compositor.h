@@ -54,10 +54,10 @@ int camerino_gl_target_height(CamerinoTarget *target);
 void camerino_gl_bind_target(CamerinoGL *gl, CamerinoTarget *target);
 void camerino_gl_clear(CamerinoGL *gl, float r, float g, float b, float a);
 void camerino_gl_draw_rect(CamerinoGL *gl, CamerinoTarget *target,
-                           float x, float y, float w, float h,
+                           float x, float y, float w, float h, float radius,
                            float r, float g, float b, float a, float scale);
 void camerino_gl_draw_rect_stroke(CamerinoGL *gl, CamerinoTarget *target,
-                                  float x, float y, float w, float h,
+                                  float x, float y, float w, float h, float radius,
                                   float inner, float outer,
                                   float r, float g, float b, float a, float scale);
 void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
@@ -67,7 +67,7 @@ void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
                               float opacity, int flags, float scale);
 void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
                                        uint32_t texture, float tex_w, float tex_h,
-                                       float x, float y, float w, float h,
+                                       float x, float y, float w, float h, float corner_radius,
                                        float crop_l, float crop_t, float crop_r, float crop_b,
                                        float opacity, int flags, float scale, int scale_filter);
 void camerino_gl_draw_target(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
@@ -78,7 +78,7 @@ void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, Camerino
                                 float opacity, int flags, float scale);
 void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
                                          CamerinoTarget *source,
-                                         float x, float y, float w, float h,
+                                         float x, float y, float w, float h, float corner_radius,
                                          float crop_l, float crop_t, float crop_r, float crop_b,
                                          float opacity, int flags, float scale, int scale_filter);
 

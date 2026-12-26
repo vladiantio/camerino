@@ -75,6 +75,7 @@ struct CamerinoGL {
     GLuint prog;
     GLint a_pos;
     GLint a_uv;
+    GLint a_canvas;
     GLint u_tex;
     GLint u_swizzle;
     GLint u_opacity;
@@ -85,6 +86,10 @@ struct CamerinoGL {
     GLint u_crop_max;
     GLint u_footprint;
     GLint u_filter;
+    GLint u_rect_min;
+    GLint u_rect_size;
+    GLint u_radius;
+    GLint u_corner_aa;
     GLuint vbo;
     GLuint shape_prog;
     GLint shape_a_pos;
@@ -96,6 +101,7 @@ struct CamerinoGL {
     GLint shape_u_outer;
     GLint shape_u_hollow;
     GLint shape_u_aa;
+    GLint shape_u_radius;
     GLuint yuv_prog;
     GLint yuv_a_pos;
     GLint yuv_u_tex;
@@ -168,10 +174,13 @@ static int init_shader(CamerinoGL *gl)
     static const char *vs =
         "attribute vec2 a_pos;\n"
         "attribute vec2 a_uv;\n"
+        "attribute vec2 a_canvas;\n"
         "varying vec2 v_uv;\n"
+        "varying vec2 v_canvas;\n"
         "void main() {\n"
         "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
         "  v_uv = a_uv;\n"
+        "  v_canvas = a_canvas;\n"
         "}\n";
     static const char *fs =
         "precision mediump float;\n"
@@ -181,11 +190,16 @@ static int init_shader(CamerinoGL *gl)
         "uniform vec2 u_crop_max;\n"
         "uniform vec2 u_footprint;\n"
         "uniform int u_filter;\n"
+        "uniform vec2 u_rect_min;\n"
+        "uniform vec2 u_rect_size;\n"
+        "uniform float u_radius;\n"
+        "uniform float u_corner_aa;\n"
         "uniform float u_swizzle;\n"
         "uniform float u_opacity;\n"
         "uniform float u_premult;\n"
         "uniform float u_opaque;\n"
         "varying vec2 v_uv;\n"
+        "varying vec2 v_canvas;\n"
         "vec4 sample_tex(vec2 p) {\n"
         "  return texture2D(u_tex, p / u_tex_size);\n"
         "}\n"
@@ -266,9 +280,19 @@ static int init_shader(CamerinoGL *gl)
         "    c = sample_tap(p);\n"
         "  }\n"
         "  c.rgb = mix(c.rgb, c.bgr, u_swizzle);\n"
+        "  float cov = 1.0;\n"
+        "  if (u_radius > 0.0) {\n"
+        "    vec2 half_size = u_rect_size * 0.5;\n"
+        "    vec2 center = u_rect_min + half_size;\n"
+        "    float r = min(u_radius, min(half_size.x, half_size.y));\n"
+        "    vec2 q = abs(v_canvas - center) - (half_size - vec2(r));\n"
+        "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n"
+        "    cov = 1.0 - smoothstep(-u_corner_aa, u_corner_aa, d);\n"
+        "  }\n"
         "  c.a = mix(c.a, 1.0, u_opaque);\n"
-        "  c.a *= u_opacity;\n"
-        "  if (u_premult > 0.5) c.rgb *= u_opacity;\n"
+        "  float alpha = u_opacity * cov;\n"
+        "  c.a *= alpha;\n"
+        "  if (u_premult > 0.5) c.rgb *= alpha;\n"
         "  gl_FragColor = c;\n"
         "}\n";
     GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
@@ -297,6 +321,7 @@ static int init_shader(CamerinoGL *gl)
     }
     gl->a_pos = glGetAttribLocation(gl->prog, "a_pos");
     gl->a_uv = glGetAttribLocation(gl->prog, "a_uv");
+    gl->a_canvas = glGetAttribLocation(gl->prog, "a_canvas");
     gl->u_tex = glGetUniformLocation(gl->prog, "u_tex");
     gl->u_swizzle = glGetUniformLocation(gl->prog, "u_swizzle");
     gl->u_opacity = glGetUniformLocation(gl->prog, "u_opacity");
@@ -307,6 +332,10 @@ static int init_shader(CamerinoGL *gl)
     gl->u_crop_max = glGetUniformLocation(gl->prog, "u_crop_max");
     gl->u_footprint = glGetUniformLocation(gl->prog, "u_footprint");
     gl->u_filter = glGetUniformLocation(gl->prog, "u_filter");
+    gl->u_rect_min = glGetUniformLocation(gl->prog, "u_rect_min");
+    gl->u_rect_size = glGetUniformLocation(gl->prog, "u_rect_size");
+    gl->u_radius = glGetUniformLocation(gl->prog, "u_radius");
+    gl->u_corner_aa = glGetUniformLocation(gl->prog, "u_corner_aa");
     glGenBuffers(1, &gl->vbo);
     return 1;
 }
@@ -330,10 +359,18 @@ static int init_shape_shader(CamerinoGL *gl)
         "uniform float u_outer;\n"
         "uniform float u_hollow;\n"
         "uniform float u_aa;\n"
+        "uniform float u_radius;\n"
         "varying vec2 v_canvas;\n"
         "void main() {\n"
-        "  vec2 q = abs(v_canvas - u_center) - u_half;\n"
-        "  float d = max(q.x, q.y);\n"
+        "  float d;\n"
+        "  if (u_radius > 0.0) {\n"
+        "    float r = clamp(u_radius, 0.0, min(u_half.x, u_half.y));\n"
+        "    vec2 q = abs(v_canvas - u_center) - (u_half - vec2(r));\n"
+        "    d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n"
+        "  } else {\n"
+        "    vec2 q = abs(v_canvas - u_center) - u_half;\n"
+        "    d = max(q.x, q.y);\n"
+        "  }\n"
         "  float cov = 1.0 - smoothstep(u_outer - u_aa, u_outer + u_aa, d);\n"
         "  if (u_hollow > 0.5) {\n"
         "    cov *= smoothstep(u_inner - u_aa, u_inner + u_aa, d);\n"
@@ -374,6 +411,7 @@ static int init_shape_shader(CamerinoGL *gl)
     gl->shape_u_outer = glGetUniformLocation(gl->shape_prog, "u_outer");
     gl->shape_u_hollow = glGetUniformLocation(gl->shape_prog, "u_hollow");
     gl->shape_u_aa = glGetUniformLocation(gl->shape_prog, "u_aa");
+    gl->shape_u_radius = glGetUniformLocation(gl->shape_prog, "u_radius");
     return 1;
 }
 
@@ -854,7 +892,7 @@ void camerino_gl_clear(CamerinoGL *gl, float r, float g, float b, float a)
 
 static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
                       uint32_t texture, float tex_w, float tex_h,
-                      float x, float y, float w, float h,
+                      float x, float y, float w, float h, float corner_radius,
                       float crop_l, float crop_t, float crop_r, float crop_b,
                       float opacity, float swizzle, float premult, float opaque, int flip,
                       int copy, float scale, int scale_filter)
@@ -863,6 +901,7 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
         return;
     if (tex_w <= 0.0f || tex_h <= 0.0f)
         return;
+    float radius = (isfinite(corner_radius) && corner_radius > 0.0f) ? corner_radius : 0.0f;
     float tw = (float)target->w;
     float th = (float)target->h;
     float dx0 = x * scale;
@@ -899,11 +938,11 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     float v_top = flip ? 1.0f - (sy0 / tex_h) : (sy0 / tex_h);
     float v_bot = flip ? 1.0f - (sy1 / tex_h) : (sy1 / tex_h);
 
-    float verts[16] = {
-        nx0, ny0, u0, v_top,
-        nx1, ny0, u1, v_top,
-        nx0, ny1, u0, v_bot,
-        nx1, ny1, u1, v_bot,
+    float verts[24] = {
+        nx0, ny0, u0, v_top, x, y,
+        nx1, ny0, u1, v_top, x + w, y,
+        nx0, ny1, u0, v_bot, x, y + h,
+        nx1, ny1, u1, v_bot, x + w, y + h,
     };
 
     glUseProgram(gl->prog);
@@ -911,8 +950,10 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
     glEnableVertexAttribArray((GLuint)gl->a_pos);
     glEnableVertexAttribArray((GLuint)gl->a_uv);
-    glVertexAttribPointer((GLuint)gl->a_pos, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)0);
-    glVertexAttribPointer((GLuint)gl->a_uv, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)(2 * sizeof(float)));
+    glEnableVertexAttribArray((GLuint)gl->a_canvas);
+    glVertexAttribPointer((GLuint)gl->a_pos, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void *)0);
+    glVertexAttribPointer((GLuint)gl->a_uv, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void *)(2 * sizeof(float)));
+    glVertexAttribPointer((GLuint)gl->a_canvas, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void *)(4 * sizeof(float)));
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture);
@@ -927,6 +968,10 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     glUniform2f(gl->u_crop_max, clamp_max_x, clamp_max_y);
     glUniform2f(gl->u_footprint, footprint_x, footprint_y);
     glUniform1i(gl->u_filter, scale_filter);
+    glUniform2f(gl->u_rect_min, x, y);
+    glUniform2f(gl->u_rect_size, w, h);
+    glUniform1f(gl->u_radius, radius);
+    glUniform1f(gl->u_corner_aa, 0.5f / (scale > 0.0f ? scale : 1.0f));
     glUniform1f(gl->u_swizzle, swizzle);
     glUniform1f(gl->u_opacity, opacity);
     glUniform1f(gl->u_premult, premult);
@@ -944,17 +989,19 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray((GLuint)gl->a_pos);
     glDisableVertexAttribArray((GLuint)gl->a_uv);
+    glDisableVertexAttribArray((GLuint)gl->a_canvas);
     glDisable(GL_BLEND);
 }
 
 void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
                                        uint32_t texture, float tex_w, float tex_h,
-                                       float x, float y, float w, float h,
+                                       float x, float y, float w, float h, float corner_radius,
                                        float crop_l, float crop_t, float crop_r, float crop_b,
                                        float opacity, int flags, float scale, int scale_filter)
 {
     (void)gl;
-    draw_quad(gl, target, texture, tex_w, tex_h, x, y, w, h, crop_l, crop_t, crop_r, crop_b,
+    draw_quad(gl, target, texture, tex_w, tex_h, x, y, w, h, corner_radius,
+              crop_l, crop_t, crop_r, crop_b,
               opacity,
               (flags & CAM_FLAG_SWIZZLE) ? 1.0f : 0.0f,
               (flags & CAM_FLAG_PREMULT) ? 1.0f : 0.0f,
@@ -965,7 +1012,7 @@ void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
 }
 
 static void draw_shape(CamerinoGL *gl, CamerinoTarget *target,
-                       float x, float y, float w, float h,
+                       float x, float y, float w, float h, float radius,
                        float inner, float outer, int hollow,
                        float r, float g, float b, float a, float scale)
 {
@@ -976,6 +1023,10 @@ static void draw_shape(CamerinoGL *gl, CamerinoTarget *target,
         return;
     if (!(w > 0.0f) || !(h > 0.0f) || !(scale > 0.0f) || !(a > 0.0f))
         return;
+    float corner = (isfinite(radius) && radius > 0.0f) ? radius : 0.0f;
+    float max_corner = (w < h ? w : h) * 0.5f;
+    if (corner > max_corner)
+        corner = max_corner;
     float expand = outer > 0.0f ? outer : 0.0f;
     float qx = x - expand;
     float qy = y - expand;
@@ -1015,6 +1066,7 @@ static void draw_shape(CamerinoGL *gl, CamerinoTarget *target,
     glUniform1f(gl->shape_u_outer, outer);
     glUniform1f(gl->shape_u_hollow, hollow ? 1.0f : 0.0f);
     glUniform1f(gl->shape_u_aa, 0.5f / scale);
+    glUniform1f(gl->shape_u_radius, corner);
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
                         GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -1025,18 +1077,18 @@ static void draw_shape(CamerinoGL *gl, CamerinoTarget *target,
 }
 
 void camerino_gl_draw_rect(CamerinoGL *gl, CamerinoTarget *target,
-                           float x, float y, float w, float h,
+                           float x, float y, float w, float h, float radius,
                            float r, float g, float b, float a, float scale)
 {
-    draw_shape(gl, target, x, y, w, h, 0.0f, 0.0f, 0, r, g, b, a, scale);
+    draw_shape(gl, target, x, y, w, h, radius, 0.0f, 0.0f, 0, r, g, b, a, scale);
 }
 
 void camerino_gl_draw_rect_stroke(CamerinoGL *gl, CamerinoTarget *target,
-                                  float x, float y, float w, float h,
+                                  float x, float y, float w, float h, float radius,
                                   float inner, float outer,
                                   float r, float g, float b, float a, float scale)
 {
-    draw_shape(gl, target, x, y, w, h, inner, outer, 1, r, g, b, a, scale);
+    draw_shape(gl, target, x, y, w, h, radius, inner, outer, 1, r, g, b, a, scale);
 }
 
 void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
@@ -1045,7 +1097,7 @@ void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
                               float crop_l, float crop_t, float crop_r, float crop_b,
                               float opacity, int flags, float scale)
 {
-    camerino_gl_draw_texture_filtered(gl, target, texture, tex_w, tex_h, x, y, w, h,
+    camerino_gl_draw_texture_filtered(gl, target, texture, tex_w, tex_h, x, y, w, h, 0.0f,
                                       crop_l, crop_t, crop_r, crop_b, opacity, flags, scale,
                                       CAM_SCALE_BILINEAR);
 }
@@ -1056,20 +1108,20 @@ void camerino_gl_draw_target(CamerinoGL *gl, CamerinoTarget *target, CamerinoTar
     if (!source)
         return;
     draw_quad(gl, target, source->tex, (float)source->w, (float)source->h,
-              x, y, w, h, 0.0f, 0.0f, 0.0f, 0.0f, opacity,
+              x, y, w, h, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, opacity,
               0.0f, 0.0f, 1.0f, 1, 0, scale, CAM_SCALE_BILINEAR);
 }
 
 void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
                                          CamerinoTarget *source,
-                                         float x, float y, float w, float h,
+                                         float x, float y, float w, float h, float corner_radius,
                                          float crop_l, float crop_t, float crop_r, float crop_b,
                                          float opacity, int flags, float scale, int scale_filter)
 {
     if (!source)
         return;
     draw_quad(gl, target, source->tex, (float)source->w, (float)source->h,
-              x, y, w, h, crop_l, crop_t, crop_r, crop_b, opacity,
+              x, y, w, h, corner_radius, crop_l, crop_t, crop_r, crop_b, opacity,
               (flags & CAM_FLAG_SWIZZLE) ? 1.0f : 0.0f,
               (flags & CAM_FLAG_PREMULT) ? 1.0f : 0.0f,
               (flags & CAM_FLAG_OPAQUE) ? 1.0f : 0.0f,
@@ -1083,7 +1135,7 @@ void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, Camerino
                                 float crop_l, float crop_t, float crop_r, float crop_b,
                                 float opacity, int flags, float scale)
 {
-    camerino_gl_draw_target_ex_filtered(gl, target, source, x, y, w, h,
+    camerino_gl_draw_target_ex_filtered(gl, target, source, x, y, w, h, 0.0f,
                                         crop_l, crop_t, crop_r, crop_b, opacity, flags, scale,
                                         CAM_SCALE_BILINEAR);
 }

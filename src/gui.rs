@@ -2000,6 +2000,36 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     }
     ui.inspector_box.append(&stroke_grid);
 
+    // Corners
+    let corners_title = gtk4::Label::new(Some("Corners"));
+    corners_title.set_xalign(0.0);
+    corners_title.add_css_class("dim-label");
+    ui.inspector_box.append(&corners_title);
+    let corners_grid = helper_grid();
+    let corner_radius_spin = spin_new(0.0, 1000.0, 0.1, 1);
+    let corner_radius_display = if placement.corner_radius.is_finite() {
+        placement.corner_radius.clamp(0.0, 1000.0)
+    } else {
+        0.0
+    };
+    corner_radius_spin.set_value(corner_radius_display as f64);
+    corner_radius_spin
+        .set_tooltip_text(Some("Corner radius in canvas pixels (0 disables rounding)"));
+    attach_row(&corners_grid, 0, "Radius", &corner_radius_spin);
+    break_coalesce_on_focus_leave(&corner_radius_spin, app_rc);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        corner_radius_spin.connect_value_changed(move |spin| {
+            let radius = spin.value() as f32;
+            let mut app = app_rc.borrow_mut();
+            update_placement(&mut app, &id, |p| p.corner_radius = radius);
+            let key = format!("corner-radius:{}:{id}", app.editor_scene_id());
+            app.apply_live("Change Corner Radius", Some(&key));
+        });
+    }
+    ui.inspector_box.append(&corners_grid);
+
     let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
     ui.inspector_box.append(&sep);
 

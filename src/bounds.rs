@@ -93,6 +93,16 @@ pub fn decoration_frame(placement: &SourcePlacement) -> Option<Rect> {
     }
 }
 
+/// Sanitizes a Corner Radius and clamps it to half the shorter side of `rect`,
+/// so an oversized radius becomes a pill/stadium shape.
+pub fn clamped_corner_radius(radius: f32, rect: Rect) -> f32 {
+    if !radius.is_finite() || radius <= 0.0 {
+        return 0.0;
+    }
+    let limit = rect.w.abs().min(rect.h.abs()) * 0.5;
+    radius.min(limit.max(0.0))
+}
+
 /// Signed-distance bounds `(inner, outer)` of a Stroke relative to the
 /// Placement frame, in canvas pixels: negative distances lie inside the frame,
 /// positive distances outside. Returns `None` when the thickness draws nothing.
@@ -813,6 +823,29 @@ h = 200.0
         assert_eq!(decoration_frame(&p), None);
         p.w = f32::NAN;
         assert_eq!(decoration_frame(&p), None);
+    }
+
+    #[test]
+    fn clamped_corner_radius_sanitizes_and_limits_to_half_the_shorter_side() {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 40.0,
+        };
+        assert_eq!(clamped_corner_radius(0.0, rect), 0.0);
+        assert_eq!(clamped_corner_radius(-4.0, rect), 0.0);
+        assert_eq!(clamped_corner_radius(f32::NAN, rect), 0.0);
+        assert_eq!(clamped_corner_radius(f32::INFINITY, rect), 0.0);
+        assert_eq!(clamped_corner_radius(12.5, rect), 12.5);
+        assert_eq!(clamped_corner_radius(500.0, rect), 20.0);
+        let degenerate = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 40.0,
+        };
+        assert_eq!(clamped_corner_radius(10.0, degenerate), 0.0);
     }
 
     #[test]
