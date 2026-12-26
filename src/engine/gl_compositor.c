@@ -102,6 +102,18 @@ struct CamerinoGL {
     GLint shape_u_hollow;
     GLint shape_u_aa;
     GLint shape_u_radius;
+    GLuint shadow_prog;
+    GLint shadow_a_pos;
+    GLint shadow_a_canvas;
+    GLint shadow_u_center;
+    GLint shadow_u_half;
+    GLint shadow_u_radius;
+    GLint shadow_u_offset;
+    GLint shadow_u_blur;
+    GLint shadow_u_spread;
+    GLint shadow_u_inner;
+    GLint shadow_u_aa;
+    GLint shadow_u_color;
     GLuint yuv_prog;
     GLint yuv_a_pos;
     GLint yuv_u_tex;
@@ -415,6 +427,114 @@ static int init_shape_shader(CamerinoGL *gl)
     return 1;
 }
 
+static int init_shadow_shader(CamerinoGL *gl)
+{
+    static const char *vs =
+        "attribute vec2 a_pos;\n"
+        "attribute vec2 a_canvas;\n"
+        "varying vec2 v_canvas;\n"
+        "void main() {\n"
+        "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+        "  v_canvas = a_canvas;\n"
+        "}\n";
+    static const char *fs =
+        "precision highp float;\n"
+        "uniform vec2 u_center;\n"
+        "uniform vec2 u_half;\n"
+        "uniform float u_radius;\n"
+        "uniform vec2 u_offset;\n"
+        "uniform float u_blur;\n"
+        "uniform float u_spread;\n"
+        "uniform float u_inner;\n"
+        "uniform float u_aa;\n"
+        "uniform vec4 u_color;\n"
+        "varying vec2 v_canvas;\n"
+        "float sd_round_rect(vec2 p, vec2 center, vec2 half_size, float radius) {\n"
+        "  vec2 q = abs(p - center) - (half_size - vec2(radius));\n"
+        "  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
+        "}\n"
+        // Abramowitz & Stegun 7.1.26; GLSL ES 1.00 has no erf().
+        "float erf_approx(float x) {\n"
+        "  float s = sign(x);\n"
+        "  float ax = abs(x);\n"
+        "  float t = 1.0 / (1.0 + 0.3275911 * ax);\n"
+        "  float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t\n"
+        "      - 0.284496736) * t + 0.254829592) * t * exp(-ax * ax);\n"
+        "  return s * y;\n"
+        "}\n"
+        "float inside_coverage(float d, float sigma, float aa) {\n"
+        "  if (sigma <= 0.0) {\n"
+        "    return 1.0 - smoothstep(-aa, aa, d);\n"
+        "  }\n"
+        "  return 0.5 * (1.0 - erf_approx(d / (sigma * 1.41421356)));\n"
+        "}\n"
+        "void main() {\n"
+        "  float corner = clamp(u_radius, 0.0, min(u_half.x, u_half.y));\n"
+        "  float sd_sil = sd_round_rect(v_canvas, u_center, u_half, corner);\n"
+        "  float sigma = u_blur > 0.0 ? max(u_blur * 0.5, u_aa * 0.7071) : 0.0;\n"
+        "  float cov;\n"
+        "  if (u_inner > 0.5) {\n"
+        "    float clip = 1.0 - smoothstep(-u_aa, u_aa, sd_sil);\n"
+        "    vec2 half_hole = u_half - vec2(u_spread);\n"
+        "    if (half_hole.x <= 0.0 || half_hole.y <= 0.0) {\n"
+        "      cov = 1.0;\n"
+        "    } else {\n"
+        "      float r_hole = clamp(corner - u_spread, 0.0, min(half_hole.x, half_hole.y));\n"
+        "      float d_hole = sd_round_rect(v_canvas, u_center + u_offset, half_hole, r_hole);\n"
+        "      cov = 1.0 - inside_coverage(d_hole, sigma, u_aa);\n"
+        "    }\n"
+        "    cov *= clip;\n"
+        "  } else {\n"
+        "    vec2 half_shape = u_half + vec2(u_spread);\n"
+        "    if (half_shape.x <= 0.0 || half_shape.y <= 0.0) {\n"
+        "      discard;\n"
+        "    }\n"
+        "    float r_shape = clamp(corner + u_spread, 0.0, min(half_shape.x, half_shape.y));\n"
+        "    float d_shape = sd_round_rect(v_canvas, u_center + u_offset, half_shape, r_shape);\n"
+        "    float clip = smoothstep(-u_aa, u_aa, sd_sil);\n"
+        "    cov = inside_coverage(d_shape, sigma, u_aa) * clip;\n"
+        "  }\n"
+        "  if (cov <= 0.0) discard;\n"
+        "  gl_FragColor = vec4(u_color.rgb, u_color.a * cov);\n"
+        "}\n";
+    GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
+    if (!v)
+        return 0;
+    GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);
+    if (!f) {
+        glDeleteShader(v);
+        return 0;
+    }
+    gl->shadow_prog = glCreateProgram();
+    glAttachShader(gl->shadow_prog, v);
+    glAttachShader(gl->shadow_prog, f);
+    glLinkProgram(gl->shadow_prog);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(gl->shadow_prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetProgramInfoLog(gl->shadow_prog, sizeof(log), NULL, log);
+        set_error("shadow shader link failed: %s", log);
+        glDeleteProgram(gl->shadow_prog);
+        gl->shadow_prog = 0;
+        return 0;
+    }
+    gl->shadow_a_pos = glGetAttribLocation(gl->shadow_prog, "a_pos");
+    gl->shadow_a_canvas = glGetAttribLocation(gl->shadow_prog, "a_canvas");
+    gl->shadow_u_center = glGetUniformLocation(gl->shadow_prog, "u_center");
+    gl->shadow_u_half = glGetUniformLocation(gl->shadow_prog, "u_half");
+    gl->shadow_u_radius = glGetUniformLocation(gl->shadow_prog, "u_radius");
+    gl->shadow_u_offset = glGetUniformLocation(gl->shadow_prog, "u_offset");
+    gl->shadow_u_blur = glGetUniformLocation(gl->shadow_prog, "u_blur");
+    gl->shadow_u_spread = glGetUniformLocation(gl->shadow_prog, "u_spread");
+    gl->shadow_u_inner = glGetUniformLocation(gl->shadow_prog, "u_inner");
+    gl->shadow_u_aa = glGetUniformLocation(gl->shadow_prog, "u_aa");
+    gl->shadow_u_color = glGetUniformLocation(gl->shadow_prog, "u_color");
+    return 1;
+}
+
 static int init_yuv_shader(CamerinoGL *gl)
 {
     static const char *vs =
@@ -620,7 +740,8 @@ CamerinoGL *camerino_gl_create(const char *render_node)
     gl->delete_sync = (CAMPFNGLDELETESYNC)eglGetProcAddress("glDeleteSync");
     gl->async_readback = gl->map_buffer_range && gl->unmap_buffer && gl->fence_sync &&
                          gl->client_wait_sync && gl->delete_sync;
-    if (!init_shader(gl) || !init_yuv_shader(gl) || !init_shape_shader(gl)) {
+    if (!init_shader(gl) || !init_yuv_shader(gl) || !init_shape_shader(gl) ||
+        !init_shadow_shader(gl)) {
         camerino_gl_destroy(gl);
         return NULL;
     }
@@ -1002,6 +1123,102 @@ void camerino_gl_draw_rect_stroke(CamerinoGL *gl, CamerinoTarget *target,
                                   float r, float g, float b, float a, float scale)
 {
     draw_shape(gl, target, x, y, w, h, radius, inner, outer, 1, r, g, b, a, scale);
+}
+
+void camerino_gl_draw_shadow(CamerinoGL *gl, CamerinoTarget *target,
+                             float x, float y, float w, float h, float radius,
+                             int inner, float offset_x, float offset_y,
+                             float blur, float spread,
+                             float r, float g, float b, float a, float scale)
+{
+    if (!gl || !gl->shadow_prog || !target || target->w <= 0 || target->h <= 0)
+        return;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) ||
+        !isfinite(radius) || !isfinite(scale) || !isfinite(a))
+        return;
+    if (!(w > 0.0f) || !(h > 0.0f) || !(scale > 0.0f) || !(a > 0.0f))
+        return;
+    if (!isfinite(offset_x))
+        offset_x = 0.0f;
+    if (!isfinite(offset_y))
+        offset_y = 0.0f;
+    if (!isfinite(blur) || blur < 0.0f)
+        blur = 0.0f;
+    if (!isfinite(spread))
+        spread = 0.0f;
+    float corner = (radius > 0.0f) ? radius : 0.0f;
+    float max_corner = (w < h ? w : h) * 0.5f;
+    if (corner > max_corner)
+        corner = max_corner;
+    float aa = 0.5f / scale;
+    float half_w = w * 0.5f;
+    float half_h = h * 0.5f;
+    float cx = x + half_w;
+    float cy = y + half_h;
+    float qx, qy, qw, qh;
+    if (inner) {
+        float margin = aa * 2.0f + 0.5f;
+        qx = x - margin;
+        qy = y - margin;
+        qw = w + margin * 2.0f;
+        qh = h + margin * 2.0f;
+    } else {
+        float half_shape_w = half_w + spread;
+        float half_shape_h = half_h + spread;
+        if (half_shape_w <= 0.0f || half_shape_h <= 0.0f)
+            return;
+        float sigma = blur * 0.5f;
+        float margin = (sigma > 0.0f ? sigma * 3.0f : aa) + aa * 2.0f + 0.5f;
+        cx += offset_x;
+        cy += offset_y;
+        qx = cx - half_shape_w - margin;
+        qy = cy - half_shape_h - margin;
+        qw = (half_shape_w + margin) * 2.0f;
+        qh = (half_shape_h + margin) * 2.0f;
+    }
+    float tw = (float)target->w;
+    float th = (float)target->h;
+    float dx0 = qx * scale;
+    float dy0 = qy * scale;
+    float dx1 = (qx + qw) * scale;
+    float dy1 = (qy + qh) * scale;
+    float nx0 = dx0 / tw * 2.0f - 1.0f;
+    float nx1 = dx1 / tw * 2.0f - 1.0f;
+    float ny0 = 1.0f - dy0 / th * 2.0f;
+    float ny1 = 1.0f - dy1 / th * 2.0f;
+
+    float verts[16] = {
+        nx0, ny0, qx, qy,
+        nx1, ny0, qx + qw, qy,
+        nx0, ny1, qx, qy + qh,
+        nx1, ny1, qx + qw, qy + qh,
+    };
+
+    glUseProgram(gl->shadow_prog);
+    glBindBuffer(GL_ARRAY_BUFFER, gl->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+    glEnableVertexAttribArray((GLuint)gl->shadow_a_pos);
+    glEnableVertexAttribArray((GLuint)gl->shadow_a_canvas);
+    glVertexAttribPointer((GLuint)gl->shadow_a_pos, 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(float), (void *)0);
+    glVertexAttribPointer((GLuint)gl->shadow_a_canvas, 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(float), (void *)(2 * sizeof(float)));
+    glUniform2f(gl->shadow_u_center, x + half_w, y + half_h);
+    glUniform2f(gl->shadow_u_half, half_w, half_h);
+    glUniform1f(gl->shadow_u_radius, corner);
+    glUniform2f(gl->shadow_u_offset, offset_x, offset_y);
+    glUniform1f(gl->shadow_u_blur, blur);
+    glUniform1f(gl->shadow_u_spread, spread);
+    glUniform1f(gl->shadow_u_inner, inner ? 1.0f : 0.0f);
+    glUniform1f(gl->shadow_u_aa, aa);
+    glUniform4f(gl->shadow_u_color, r, g, b, a);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                        GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray((GLuint)gl->shadow_a_pos);
+    glDisableVertexAttribArray((GLuint)gl->shadow_a_canvas);
+    glDisable(GL_BLEND);
 }
 
 void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,

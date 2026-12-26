@@ -45,6 +45,10 @@ The optional solid-color border of a Source Placement painted over its content a
 The optional rounded-corner radius of a Source Placement, in canvas pixels, clamped to half the shorter side of each painted rectangle. It clips the Source content, Fill and Stroke with circular arcs; the same radius applies to the content's visible rectangle and to the Placement Frame, and `0` disables rounding.
 _Avoid_: border radius, rounding
 
+**Shadow**:
+An optional effect of a Source Placement that paints an analytic rounded-rectangle shadow outside or inside its silhouette (the Placement Frame when Fill or Stroke is enabled, otherwise the visible content rectangle), following Corner Radius and multiplied by the Placement's Opacity. Each Shadow has a type (Outer, painted behind Fill and content; Inner, painted over Fill and content but below Stroke), color, offset, blur, spread and enabled state. A Source Placement can stack any number of Shadows in list order, with Outer Shadows and Inner Shadows each painted from bottom to top in that order; disabling one keeps its values. Shadows render in Preview, Program, Transitions and Outputs without affecting Lock, hit-testing, the selection overlay, snapping or geometry.
+_Avoid_: shadow filter, glow
+
 **Snapping**:
 The canvas editing aid that aligns a dragged or resized Source Placement to the edges and center of the Canvas and to the edges and centers of other visible Source Placements, within a configurable screen-pixel threshold. Controlled by the global `[snapping]` settings and inverted temporarily by holding `Ctrl` during a drag; it does not affect inspector fields.
 

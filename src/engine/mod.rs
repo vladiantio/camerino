@@ -17,7 +17,7 @@ use crate::capture::pw::PwCapture;
 use crate::capture::v4l2 as camera_v4l2;
 use crate::config::{
     AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
-    SourceConfig, SourceKind,
+    ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
 };
 use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{
@@ -3670,6 +3670,26 @@ impl Engine {
                 continue;
             }
             let opacity = placement.opacity.clamp(0.0, 1.0);
+            let kind = self
+                .profile
+                .source(&placement.source_id)
+                .map(|source| &source.kind);
+            let content_visible = self
+                .sources
+                .get(&placement.source_id)
+                .and_then(|rt| placement_visible_content_rect(rt, placement, kind));
+            let silhouette = bounds::shadow_silhouette(placement, content_visible);
+            let shadow_radius =
+                silhouette.map(|rect| bounds::clamped_corner_radius(placement.corner_radius, rect));
+            if let (Some(silhouette), Some(radius)) = (silhouette, shadow_radius) {
+                for shadow in &placement.shadows {
+                    if shadow.kind == ShadowKind::Outer {
+                        draw_placement_shadow(
+                            &self.gl, target, silhouette, radius, shadow, opacity, scale,
+                        );
+                    }
+                }
+            }
             let frame = bounds::decoration_frame(placement);
             if placement.fill_enabled {
                 if let Some(frame) = frame {
@@ -3691,10 +3711,6 @@ impl Engine {
                 }
             }
             if let Some(rt) = self.sources.get(&placement.source_id) {
-                let kind = self
-                    .profile
-                    .source(&placement.source_id)
-                    .map(|source| &source.kind);
                 let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
                 match &rt.texture {
                     SourceTexture::None => {}
@@ -3799,6 +3815,15 @@ impl Engine {
                     }
                 }
             }
+            if let (Some(silhouette), Some(radius)) = (silhouette, shadow_radius) {
+                for shadow in &placement.shadows {
+                    if shadow.kind == ShadowKind::Inner {
+                        draw_placement_shadow(
+                            &self.gl, target, silhouette, radius, shadow, opacity, scale,
+                        );
+                    }
+                }
+            }
             if placement.stroke_enabled {
                 if let (Some(frame), Some((inner, outer))) = (
                     frame,
@@ -3825,6 +3850,71 @@ impl Engine {
             }
         }
     }
+}
+
+fn placement_visible_content_rect(
+    rt: &SourceRuntime,
+    placement: &SourcePlacement,
+    kind: Option<&SourceKind>,
+) -> Option<bounds::Rect> {
+    let runtime_dims = match &rt.texture {
+        SourceTexture::None => return None,
+        SourceTexture::Texture {
+            texture,
+            width,
+            height,
+            ..
+        } => {
+            if *texture == 0 {
+                return None;
+            }
+            Some((*width as f32, *height as f32))
+        }
+        SourceTexture::Browser => {
+            let browser = rt.browser.as_ref()?;
+            let gpu = browser.shared.try_borrow().ok()?;
+            Some((gpu.target.width as f32, gpu.target.height as f32))
+        }
+    };
+    let intrinsic = kind.and_then(|k| bounds::intrinsic_size(k, placement, runtime_dims));
+    bounds::placement_geometry(placement, intrinsic).map(|geometry| geometry.visible)
+}
+
+fn draw_placement_shadow(
+    gl: &GlEngine,
+    target: &GlTarget,
+    rect: bounds::Rect,
+    radius: f32,
+    shadow: &ShadowConfig,
+    opacity: f32,
+    scale: f32,
+) {
+    if !shadow.enabled {
+        return;
+    }
+    let [r, g, b, a] = color_to_rgb(&shadow.color);
+    let alpha = (a as f32 / 255.0) * opacity;
+    if alpha <= 0.0 {
+        return;
+    }
+    gl.draw_shadow(
+        target,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        radius,
+        shadow.kind == ShadowKind::Inner,
+        shadow.offset_x,
+        shadow.offset_y,
+        shadow.blur,
+        shadow.spread,
+        r as f32 / 255.0,
+        g as f32 / 255.0,
+        b as f32 / 255.0,
+        alpha,
+        scale,
+    );
 }
 
 impl Drop for Engine {
@@ -3869,7 +3959,8 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use crate::config::{
-        ColorRange, ColorSpace, ScaleFilter, SourcePlacement, StrokeAlign, TransitionsConfig,
+        ColorRange, ColorSpace, ScaleFilter, ShadowConfig, ShadowKind, SourcePlacement,
+        StrokeAlign, TransitionsConfig,
     };
 
     // GPU tests create independent EGL contexts and DMA-BUF exports; running them
@@ -4492,6 +4583,205 @@ mod tests {
         assert!(
             inner[1] > 240 && inner[0] < 15 && inner[2] < 15,
             "content missing inside rounded corner {inner:?}"
+        );
+    }
+
+    #[test]
+    fn render_scene_draws_outer_shadow_behind_fill_and_clipped_outside_silhouette() {
+        let _gl_guard = gl_test_lock();
+        let mut profile = Profile::default();
+        profile.canvas.width = 160;
+        profile.canvas.height = 90;
+        profile.canvas.fps = 30;
+        let kind = SourceKind::Image {
+            path: "/nonexistent/camerino-missing.png".into(),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Missing", kind.clone()));
+        let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+        placement.x = 40.0;
+        placement.y = 20.0;
+        placement.w = 80.0;
+        placement.h = 50.0;
+        placement.fill_enabled = true;
+        placement.fill_color = "#00ff00".into();
+        placement.shadows.push(ShadowConfig {
+            enabled: true,
+            kind: ShadowKind::Outer,
+            color: "#0000ff".into(),
+            offset_x: 10.0,
+            offset_y: 10.0,
+            blur: 0.0,
+            spread: 0.0,
+        });
+        profile.scenes[0].placements.push(placement);
+        let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+            return;
+        };
+        let scene = engine.profile.scenes[0].clone();
+        let dst = engine.gl.target_new(160, 90);
+        engine.gl.make_current();
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 160 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let inside = pixel(80, 45);
+        assert!(
+            inside[1] > 240 && inside[2] < 15,
+            "fill should cover shadow inside the silhouette {inside:?}"
+        );
+        let right = pixel(124, 50);
+        assert!(
+            right[2] > 240 && right[0] < 15 && right[1] < 15,
+            "outer shadow missing on the right {right:?}"
+        );
+        let bottom = pixel(80, 75);
+        assert!(
+            bottom[2] > 240 && bottom[0] < 15 && bottom[1] < 15,
+            "outer shadow missing below {bottom:?}"
+        );
+        let outside = pixel(35, 15);
+        assert!(
+            outside[0] < 15 && outside[1] < 15 && outside[2] < 15,
+            "shadow should not extend above-left {outside:?}"
+        );
+    }
+
+    #[test]
+    fn render_scene_stacks_inner_shadows_in_list_order() {
+        let _gl_guard = gl_test_lock();
+        let mut profile = Profile::default();
+        profile.canvas.width = 160;
+        profile.canvas.height = 90;
+        profile.canvas.fps = 30;
+        let kind = SourceKind::Image {
+            path: "/nonexistent/camerino-missing.png".into(),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Missing", kind.clone()));
+        let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+        placement.x = 40.0;
+        placement.y = 20.0;
+        placement.w = 80.0;
+        placement.h = 50.0;
+        placement.fill_enabled = true;
+        placement.fill_color = "#00ff00".into();
+        placement.shadows.push(ShadowConfig {
+            enabled: true,
+            kind: ShadowKind::Inner,
+            color: "#ff0000".into(),
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur: 0.0,
+            spread: 10.0,
+        });
+        placement.shadows.push(ShadowConfig {
+            enabled: true,
+            kind: ShadowKind::Inner,
+            color: "#0000ff".into(),
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur: 0.0,
+            spread: 3.0,
+        });
+        profile.scenes[0].placements.push(placement);
+        let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+            return;
+        };
+        let scene = engine.profile.scenes[0].clone();
+        let dst = engine.gl.target_new(160, 90);
+        engine.gl.make_current();
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 160 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let edge = pixel(41, 45);
+        assert!(
+            edge[2] > 240 && edge[0] < 15 && edge[1] < 15,
+            "second inner shadow should stack over the first {edge:?}"
+        );
+        let mid_ring = pixel(46, 45);
+        assert!(
+            mid_ring[0] > 240 && mid_ring[2] < 15 && mid_ring[1] < 15,
+            "first inner shadow should remain visible between the rings {mid_ring:?}"
+        );
+        let center = pixel(80, 45);
+        assert!(
+            center[1] > 240 && center[0] < 15 && center[2] < 15,
+            "inner shadows should leave the center uncovered {center:?}"
+        );
+        let outside = pixel(35, 45);
+        assert!(
+            outside[0] < 15 && outside[1] < 15 && outside[2] < 15,
+            "inner shadow should stay clipped inside the silhouette {outside:?}"
+        );
+    }
+
+    #[test]
+    fn render_scene_blurs_outer_shadow_with_gaussian_falloff() {
+        let _gl_guard = gl_test_lock();
+        let mut profile = Profile::default();
+        profile.canvas.width = 160;
+        profile.canvas.height = 90;
+        profile.canvas.fps = 30;
+        let kind = SourceKind::Image {
+            path: "/nonexistent/camerino-missing.png".into(),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Missing", kind.clone()));
+        let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+        placement.x = 40.0;
+        placement.y = 20.0;
+        placement.w = 80.0;
+        placement.h = 50.0;
+        placement.fill_enabled = true;
+        placement.fill_color = "#00ff00".into();
+        placement.shadows.push(ShadowConfig {
+            enabled: true,
+            kind: ShadowKind::Outer,
+            color: "#0000ff".into(),
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur: 20.0,
+            spread: 0.0,
+        });
+        profile.scenes[0].placements.push(placement);
+        let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+            return;
+        };
+        let scene = engine.profile.scenes[0].clone();
+        let dst = engine.gl.target_new(160, 90);
+        engine.gl.make_current();
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 160 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let near = pixel(125, 45);
+        assert!(
+            near[2] > 20 && near[2] < 230 && near[0] < 15 && near[1] < 15,
+            "blurred shadow should have partial coverage near the edge {near:?}"
+        );
+        let far = pixel(155, 45);
+        assert!(
+            far[0] < 15 && far[1] < 15 && far[2] < 15,
+            "blurred shadow should fade out away from the edge {far:?}"
+        );
+        let inside = pixel(80, 45);
+        assert!(
+            inside[1] > 240 && inside[2] < 15,
+            "fill should stay clean inside the silhouette {inside:?}"
         );
     }
 

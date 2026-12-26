@@ -93,6 +93,27 @@ pub fn decoration_frame(placement: &SourcePlacement) -> Option<Rect> {
     }
 }
 
+/// Silhouette used by Outer and Inner shadows: the Placement Frame when Fill or
+/// Stroke is enabled, otherwise the visible content rectangle. Returns `None`
+/// when nothing is painted, so no shadow is cast.
+pub fn shadow_silhouette(
+    placement: &SourcePlacement,
+    visible_content: Option<Rect>,
+) -> Option<Rect> {
+    if placement.fill_enabled || placement.stroke_enabled {
+        decoration_frame(placement)
+    } else {
+        visible_content.filter(|rect| {
+            rect.x.is_finite()
+                && rect.y.is_finite()
+                && rect.w.is_finite()
+                && rect.h.is_finite()
+                && rect.w > 0.0
+                && rect.h > 0.0
+        })
+    }
+}
+
 /// Sanitizes a Corner Radius and clamps it to half the shorter side of `rect`,
 /// so an oversized radius becomes a pill/stadium shape.
 pub fn clamped_corner_radius(radius: f32, rect: Rect) -> f32 {
@@ -823,6 +844,45 @@ h = 200.0
         assert_eq!(decoration_frame(&p), None);
         p.w = f32::NAN;
         assert_eq!(decoration_frame(&p), None);
+    }
+
+    #[test]
+    fn shadow_silhouette_prefers_frame_only_when_fill_or_stroke_is_enabled() {
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Fit;
+        p.bounds_w = 500.0;
+        p.bounds_h = 400.0;
+        let content = Rect {
+            x: 100.0,
+            y: 50.0,
+            w: 400.0,
+            h: 300.0,
+        };
+        assert_eq!(shadow_silhouette(&p, Some(content)), Some(content));
+        assert_eq!(shadow_silhouette(&p, None), None);
+
+        p.fill_enabled = true;
+        let frame = decoration_frame(&p).unwrap();
+        assert_eq!(shadow_silhouette(&p, Some(content)), Some(frame));
+
+        p.fill_enabled = false;
+        p.stroke_enabled = true;
+        assert_eq!(shadow_silhouette(&p, Some(content)), Some(frame));
+
+        p.stroke_enabled = false;
+        p.w = 0.0;
+        assert_eq!(
+            shadow_silhouette(
+                &p,
+                Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 10.0,
+                })
+            ),
+            None
+        );
     }
 
     #[test]

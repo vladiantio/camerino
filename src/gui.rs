@@ -8,8 +8,8 @@ use crate::config::{
     self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, CameraFormat, ColorRange,
     ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput,
     EncoderPreset, EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign,
-    ScaleFilter, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign, WindowClose,
-    MAX_X264_THREADS,
+    ScaleFilter, ShadowConfig, ShadowKind, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign,
+    WindowClose, MAX_X264_THREADS,
 };
 use crate::engine::{ExportedPreview, PreviewExportError};
 use crate::preview_snap::{self, PreviewRect, SnappedPreview};
@@ -1015,6 +1015,14 @@ fn spin_new(min: f64, max: f64, step: f64, digits: u32) -> gtk4::SpinButton {
     s.set_digits(digits);
     s.set_numeric(true);
     s
+}
+
+fn clamped_spin_value(value: f32, min: f64, max: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        (value as f64).clamp(min, max)
+    } else {
+        fallback
+    }
 }
 
 struct EncoderControlState {
@@ -2171,6 +2179,233 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         });
     }
     ui.inspector_box.append(&corners_grid);
+
+    // Shadows
+    let shadows_title = gtk4::Label::new(Some("Shadows"));
+    shadows_title.set_xalign(0.0);
+    shadows_title.add_css_class("dim-label");
+    ui.inspector_box.append(&shadows_title);
+    if placement.shadows.is_empty() {
+        let hint = gtk4::Label::new(Some("No shadows yet. Add one below."));
+        hint.set_xalign(0.0);
+        hint.add_css_class("dim-label");
+        ui.inspector_box.append(&hint);
+    }
+    for (idx, shadow) in placement.shadows.iter().enumerate() {
+        let frame = gtk4::Frame::new(None);
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        card.set_margin_top(8);
+        card.set_margin_bottom(8);
+        card.set_margin_start(8);
+        card.set_margin_end(8);
+        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let kind_dropdown = dropdown_from_options(ShadowKind::options(), |k| k.label());
+        let kind_index = ShadowKind::options()
+            .iter()
+            .position(|kind| *kind == shadow.kind)
+            .unwrap_or(0) as u32;
+        kind_dropdown.set_selected(kind_index);
+        kind_dropdown.set_hexpand(true);
+        kind_dropdown.set_tooltip_text(Some(
+            "Outer casts a shadow behind the placement; Inner casts one inside its silhouette",
+        ));
+        let enabled_switch = gtk4::Switch::new();
+        enabled_switch.set_active(shadow.enabled);
+        enabled_switch.set_valign(gtk4::Align::Center);
+        enabled_switch.set_tooltip_text(Some("Enable this shadow"));
+        let up = gtk4::Button::from_icon_name("go-up-symbolic");
+        let down = gtk4::Button::from_icon_name("go-down-symbolic");
+        let remove = gtk4::Button::from_icon_name("user-trash-symbolic");
+        up.set_tooltip_text(Some("Move shadow earlier (painted below)"));
+        down.set_tooltip_text(Some("Move shadow later (painted above)"));
+        remove.set_tooltip_text(Some("Remove shadow"));
+        up.set_sensitive(idx > 0);
+        down.set_sensitive(idx + 1 < placement.shadows.len());
+        header.append(&kind_dropdown);
+        header.append(&enabled_switch);
+        header.append(&up);
+        header.append(&down);
+        header.append(&remove);
+        card.append(&header);
+
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            kind_dropdown.connect_selected_notify(move |dropdown| {
+                let Some(kind) = ShadowKind::options()
+                    .get(dropdown.selected() as usize)
+                    .copied()
+                else {
+                    return;
+                };
+                let mut app = app_rc.borrow_mut();
+                if update_placement(&mut app, &id, |p| {
+                    if let Some(shadow) = p.shadows.get_mut(idx) {
+                        shadow.kind = kind;
+                    }
+                }) {
+                    app.apply_live("Change Shadow Type", None);
+                }
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            enabled_switch.connect_state_set(move |_, active| {
+                let mut app = app_rc.borrow_mut();
+                if update_placement(&mut app, &id, |p| {
+                    if let Some(shadow) = p.shadows.get_mut(idx) {
+                        shadow.enabled = active;
+                    }
+                }) {
+                    app.commit_profile("Toggle Shadow");
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            up.connect_clicked(move |_| {
+                let mut app = app_rc.borrow_mut();
+                let changed = update_placement(&mut app, &id, |p| {
+                    if idx > 0 && idx < p.shadows.len() {
+                        p.shadows.swap(idx, idx - 1);
+                    }
+                });
+                if changed {
+                    app.commit_profile("Reorder Shadow");
+                }
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            down.connect_clicked(move |_| {
+                let mut app = app_rc.borrow_mut();
+                let changed = update_placement(&mut app, &id, |p| {
+                    if idx + 1 < p.shadows.len() {
+                        p.shadows.swap(idx, idx + 1);
+                    }
+                });
+                if changed {
+                    app.commit_profile("Reorder Shadow");
+                }
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            remove.connect_clicked(move |_| {
+                let mut app = app_rc.borrow_mut();
+                let changed = update_placement(&mut app, &id, |p| {
+                    if idx < p.shadows.len() {
+                        p.shadows.remove(idx);
+                    }
+                });
+                if changed {
+                    app.commit_profile("Remove Shadow");
+                }
+            });
+        }
+
+        let grid = helper_grid();
+        let color_entry = gtk4::Entry::new();
+        color_entry.set_text(&shadow.color);
+        color_entry.set_placeholder_text(Some("#RRGGBB"));
+        color_entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
+        color_entry.set_sensitive(shadow.enabled);
+        attach_row(&grid, 0, "Color", &color_entry);
+        break_coalesce_on_focus_leave(&color_entry, app_rc);
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            color_entry.connect_changed(move |entry| {
+                let color = entry.text().to_string();
+                let mut app = app_rc.borrow_mut();
+                update_placement(&mut app, &id, |p| {
+                    if let Some(shadow) = p.shadows.get_mut(idx) {
+                        shadow.color = color;
+                    }
+                });
+                let key = format!("shadow-color:{}:{id}:{idx}", app.editor_scene_id());
+                app.apply_live("Change Shadow Color", Some(&key));
+            });
+        }
+
+        let offset_x_spin = spin_new(-2000.0, 2000.0, 1.0, 1);
+        offset_x_spin.set_value(clamped_spin_value(shadow.offset_x, -2000.0, 2000.0, 0.0));
+        offset_x_spin.set_tooltip_text(Some("Horizontal offset in canvas pixels"));
+        let offset_y_spin = spin_new(-2000.0, 2000.0, 1.0, 1);
+        offset_y_spin.set_value(clamped_spin_value(shadow.offset_y, -2000.0, 2000.0, 4.0));
+        offset_y_spin.set_tooltip_text(Some("Vertical offset in canvas pixels"));
+        let blur_spin = spin_new(0.0, 1000.0, 0.1, 1);
+        blur_spin.set_value(clamped_spin_value(shadow.blur, 0.0, 1000.0, 12.0));
+        blur_spin.set_tooltip_text(Some(
+            "Shadow blur radius in canvas pixels (0 is a hard edge)",
+        ));
+        let spread_spin = spin_new(-1000.0, 1000.0, 0.1, 1);
+        spread_spin.set_value(clamped_spin_value(shadow.spread, -1000.0, 1000.0, 0.0));
+        spread_spin.set_tooltip_text(Some(
+            "Positive expands the shadow silhouette; negative shrinks it (Inner reaches further inward)",
+        ));
+        for (spin, sensitive) in [
+            (&offset_x_spin, shadow.enabled),
+            (&offset_y_spin, shadow.enabled),
+            (&blur_spin, shadow.enabled),
+            (&spread_spin, shadow.enabled),
+        ] {
+            spin.set_sensitive(sensitive);
+        }
+        attach_row(&grid, 1, "Offset X", &offset_x_spin);
+        attach_row(&grid, 2, "Offset Y", &offset_y_spin);
+        attach_row(&grid, 3, "Blur", &blur_spin);
+        attach_row(&grid, 4, "Spread", &spread_spin);
+        for (field, spin) in [
+            (0, offset_x_spin),
+            (1, offset_y_spin),
+            (2, blur_spin),
+            (3, spread_spin),
+        ] {
+            break_coalesce_on_focus_leave(&spin, app_rc);
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            spin.connect_value_changed(move |s| {
+                let value = s.value() as f32;
+                let mut app = app_rc.borrow_mut();
+                update_placement(&mut app, &id, |p| {
+                    if let Some(shadow) = p.shadows.get_mut(idx) {
+                        match field {
+                            0 => shadow.offset_x = value,
+                            1 => shadow.offset_y = value,
+                            2 => shadow.blur = value,
+                            _ => shadow.spread = value,
+                        }
+                    }
+                });
+                let key = format!("shadow-field:{field}:{}:{id}:{idx}", app.editor_scene_id());
+                app.apply_live("Change Shadow", Some(&key));
+            });
+        }
+        card.append(&grid);
+        frame.set_child(Some(&card));
+        ui.inspector_box.append(&frame);
+    }
+    let add_shadow = gtk4::Button::with_label("Add shadow");
+    add_shadow.set_halign(gtk4::Align::Start);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        add_shadow.connect_clicked(move |_| {
+            let mut app = app_rc.borrow_mut();
+            if update_placement(&mut app, &id, |p| {
+                p.shadows.push(ShadowConfig::default());
+            }) {
+                app.commit_profile("Add Shadow");
+            }
+        });
+    }
+    ui.inspector_box.append(&add_shadow);
 
     let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
     ui.inspector_box.append(&sep);

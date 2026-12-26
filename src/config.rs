@@ -444,12 +444,77 @@ impl StrokeAlign {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowKind {
+    #[default]
+    Outer,
+    Inner,
+}
+
+impl ShadowKind {
+    pub fn options() -> &'static [ShadowKind] {
+        &[Self::Outer, Self::Inner]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Outer => "Outer",
+            Self::Inner => "Inner",
+        }
+    }
+}
+
 fn default_placement_color() -> String {
     "#000000".to_string()
 }
 
 fn default_stroke_width() -> f32 {
     4.0
+}
+
+fn default_shadow_color() -> String {
+    "#00000080".to_string()
+}
+
+fn default_shadow_offset_y() -> f32 {
+    4.0
+}
+
+fn default_shadow_blur() -> f32 {
+    12.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ShadowConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub kind: ShadowKind,
+    #[serde(default = "default_shadow_color")]
+    pub color: String,
+    #[serde(default)]
+    pub offset_x: f32,
+    #[serde(default = "default_shadow_offset_y")]
+    pub offset_y: f32,
+    #[serde(default = "default_shadow_blur")]
+    pub blur: f32,
+    #[serde(default)]
+    pub spread: f32,
+}
+
+impl Default for ShadowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            kind: ShadowKind::Outer,
+            color: default_shadow_color(),
+            offset_x: 0.0,
+            offset_y: default_shadow_offset_y(),
+            blur: default_shadow_blur(),
+            spread: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -505,6 +570,8 @@ pub struct SourcePlacement {
     pub stroke_align: StrokeAlign,
     #[serde(default)]
     pub corner_radius: f32,
+    #[serde(default)]
+    pub shadows: Vec<ShadowConfig>,
 }
 
 impl SourcePlacement {
@@ -565,6 +632,7 @@ impl SourcePlacement {
             stroke_width: default_stroke_width(),
             stroke_align: StrokeAlign::Inside,
             corner_radius: 0.0,
+            shadows: Vec::new(),
         }
     }
 }
@@ -1603,6 +1671,7 @@ impl From<ProfileDe> for Profile {
                     stroke_width: default_stroke_width(),
                     stroke_align: StrokeAlign::Inside,
                     corner_radius: 0.0,
+                    shadows: Vec::new(),
                 });
             }
             scenes.push(SceneConfig {
@@ -3002,6 +3071,51 @@ mod tests {
         assert_eq!(placement.stroke_width, 4.0);
         assert_eq!(placement.stroke_align, StrokeAlign::Inside);
         assert_eq!(placement.corner_radius, 0.0);
+        assert!(placement.shadows.is_empty());
+    }
+
+    #[test]
+    fn placement_shadows_serialize_defaults_and_roundtrip() {
+        let legacy = "source_id = \"src-1\"\n";
+        let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
+        assert!(parsed.shadows.is_empty());
+
+        let partial = "source_id = \"src-1\"\n[[shadows]]\ncolor = \"#112233\"\n";
+        let parsed: SourcePlacement = toml::from_str(partial).unwrap();
+        assert_eq!(parsed.shadows.len(), 1);
+        assert_eq!(
+            parsed.shadows[0],
+            ShadowConfig {
+                color: "#112233".into(),
+                ..ShadowConfig::default()
+            }
+        );
+
+        let kind = SourceKind::SolidColor {
+            color: "#112233".into(),
+        };
+        let mut placement = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        placement.shadows.push(ShadowConfig::default());
+        placement.shadows.push(ShadowConfig {
+            enabled: false,
+            kind: ShadowKind::Inner,
+            color: "#01020340".into(),
+            offset_x: -3.5,
+            offset_y: 8.0,
+            blur: 20.0,
+            spread: -2.0,
+        });
+        let defaults = ShadowConfig::default();
+        assert!(defaults.enabled);
+        assert_eq!(defaults.kind, ShadowKind::Outer);
+        assert_eq!(defaults.color, "#00000080");
+        assert_eq!(defaults.offset_x, 0.0);
+        assert_eq!(defaults.offset_y, 4.0);
+        assert_eq!(defaults.blur, 12.0);
+        assert_eq!(defaults.spread, 0.0);
+        let text = toml::to_string(&placement).unwrap();
+        let parsed: SourcePlacement = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, placement);
     }
 
     #[test]

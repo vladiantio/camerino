@@ -57,6 +57,11 @@ void camerino_gl_draw_rect_stroke(CamerinoGL *gl, CamerinoTarget *target,
                                   float x, float y, float w, float h, float radius,
                                   float inner, float outer,
                                   float r, float g, float b, float a, float scale);
+void camerino_gl_draw_shadow(CamerinoGL *gl, CamerinoTarget *target,
+                             float x, float y, float w, float h, float radius,
+                             int inner, float offset_x, float offset_y,
+                             float blur, float spread,
+                             float r, float g, float b, float a, float scale);
 void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
                               uint32_t texture, float tex_w, float tex_h,
                               float x, float y, float w, float h,

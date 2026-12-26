@@ -92,6 +92,25 @@ extern "C" {
         a: f32,
         scale: f32,
     );
+    fn camerino_gl_draw_shadow(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        inner: c_int,
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+        spread: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+    );
     fn camerino_gl_draw_texture(
         gl: *mut CamerinoGL,
         target: *mut CamerinoTarget,
@@ -607,6 +626,49 @@ impl GlEngine {
         unsafe {
             camerino_gl_draw_rect_stroke(
                 self.ptr, target.ptr, x, y, w, h, radius, inner, outer, r, g, b, a, scale,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shadow(
+        &self,
+        target: &GlTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        inner: bool,
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+        spread: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_shadow(
+                self.ptr,
+                target.ptr,
+                x,
+                y,
+                w,
+                h,
+                radius,
+                if inner { 1 } else { 0 },
+                offset_x,
+                offset_y,
+                blur,
+                spread,
+                r,
+                g,
+                b,
+                a,
+                scale,
             );
         }
     }
