@@ -1,4 +1,4 @@
-use crate::secrets::{self, SecretStore};
+use crate::secrets::SecretStore;
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -2298,11 +2298,7 @@ pub fn migrate_legacy_key(
     Ok(())
 }
 
-pub fn create_profile(name: &str, profile: &Profile) -> Result<String, String> {
-    create_profile_with_store(&secrets::KeyringStore, name, profile)
-}
-
-fn create_profile_with_store(
+pub fn create_profile_with_store(
     store: &dyn SecretStore,
     name: &str,
     profile: &Profile,
@@ -2318,11 +2314,7 @@ fn create_profile_with_store(
     Ok(name)
 }
 
-pub fn duplicate_profile(from: &str, to: &str) -> Result<String, String> {
-    duplicate_profile_with_store(&secrets::KeyringStore, from, to)
-}
-
-fn duplicate_profile_with_store(
+pub fn duplicate_profile_with_store(
     store: &dyn SecretStore,
     from: &str,
     to: &str,
@@ -2354,11 +2346,7 @@ fn duplicate_profile_with_store(
     Ok(to)
 }
 
-pub fn rename_profile(old: &str, new: &str) -> Result<String, String> {
-    rename_profile_with_store(&secrets::KeyringStore, old, new)
-}
-
-fn rename_profile_with_store(
+pub fn rename_profile_with_store(
     store: &dyn SecretStore,
     old: &str,
     new: &str,
@@ -2417,11 +2405,7 @@ fn rename_profile_with_store(
     Ok(new)
 }
 
-pub fn delete_profile(name: &str) -> Result<(), String> {
-    delete_profile_with_store(&secrets::KeyringStore, name)
-}
-
-fn delete_profile_with_store(store: &dyn SecretStore, name: &str) -> Result<(), String> {
+pub fn delete_profile_with_store(store: &dyn SecretStore, name: &str) -> Result<(), String> {
     let name = sanitize_profile_name(name)?;
     if profiles_dir().join(format!("{name}.toml")).exists() {
         if load_global().active_profile == name {
@@ -3858,23 +3842,5 @@ volume = 1.25
 
         create_profile_with_store(&store, "base", &Profile::default()).unwrap_err();
         assert!(!profile_exists("base"));
-    }
-
-    #[test]
-    #[ignore = "requires a running desktop keyring"]
-    fn real_keyring_migration_roundtrip() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _dir = TempConfigDir::new("real-keyring");
-        let name = format!("camerino-selftest-{}", std::process::id());
-        let store = secrets::KeyringStore;
-        let _ = store.delete(&name);
-        write_legacy_profile(&name, "legacy-secret");
-        let mut profile = load_profile(&name).unwrap();
-        migrate_legacy_key(&store, &name, &mut profile).unwrap();
-        assert_eq!(store.get(&name).unwrap().as_deref(), Some("legacy-secret"));
-        let text = fs::read_to_string(profile_path(&name).unwrap()).unwrap();
-        assert!(!text.contains("legacy-secret"));
-        store.delete(&name).unwrap();
-        assert!(!store.exists(&name).unwrap());
     }
 }

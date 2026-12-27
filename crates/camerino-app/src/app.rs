@@ -9,6 +9,7 @@ use crate::engine::{Engine, EngineEvent};
 use crate::history::{History, HistoryStep};
 use crate::ipc::{ControlServer, Request, Response};
 use crate::notify::notify;
+use crate::profiles;
 use crate::secrets;
 use crate::tray::{TrayAction, TrayManager, TrayState};
 use gio::prelude::*;
@@ -448,13 +449,13 @@ impl App {
 
     pub fn create_named_profile(&mut self, name: &str) -> Result<String, String> {
         let profile = Profile::default();
-        let clean = config::create_profile(name, &profile)?;
+        let clean = profiles::create_profile(name, &profile)?;
         self.profile_rev = self.profile_rev.wrapping_add(1);
         Ok(clean)
     }
 
     pub fn duplicate_named_profile(&mut self, from: &str, to: &str) -> Result<String, String> {
-        let clean = config::duplicate_profile(from, to)?;
+        let clean = profiles::duplicate_profile(from, to)?;
         self.profile_rev = self.profile_rev.wrapping_add(1);
         Ok(clean)
     }
@@ -465,7 +466,7 @@ impl App {
                 "Cannot rename the active profile while recording or streaming".to_string(),
             );
         }
-        let clean = config::rename_profile(old, new)?;
+        let clean = profiles::rename_profile(old, new)?;
         if self.profile_name == old {
             self.profile_name = clean.clone();
             self.global.active_profile = clean.clone();
@@ -479,7 +480,7 @@ impl App {
         if name == self.profile_name {
             return Err("Cannot delete the active profile".to_string());
         }
-        config::delete_profile(name)?;
+        profiles::delete_profile(name)?;
         self.profile_rev = self.profile_rev.wrapping_add(1);
         Ok(())
     }

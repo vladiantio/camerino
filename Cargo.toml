@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/camerino-app"]
+members = ["crates/camerino-app", "crates/camerino-model"]
 resolver = "2"
 
 [profile.release]

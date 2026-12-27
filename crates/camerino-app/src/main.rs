@@ -1,19 +1,18 @@
 mod app;
 mod audio;
-mod bounds;
 mod capture;
-mod config;
 mod engine;
 mod gui;
-mod history;
 mod ipc;
 mod metrics;
 mod notify;
 mod preview_snap;
+mod profiles;
 mod secrets;
-mod snapping;
 mod tray;
 mod web;
+
+pub use camerino_model::{bounds, config, history, snapping};
 
 use crate::app::App;
 use crate::ipc::{Request, Response};
