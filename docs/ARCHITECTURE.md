@@ -61,7 +61,8 @@ The binary name stays `camerino`; only the package location changes (`cargo inst
 
 Internal dependency rules:
 
-- `camerino-model` and `camerino-contracts` have no internal dependencies. Their external dependencies are limited to serialization crates (`serde`, `serde_json`, `toml`); they contain no `unsafe`, no build script and no FFI.
+- `camerino-model` has no internal dependencies; `camerino-contracts` may depend on `camerino-model` (it must not depend on any other workspace crate). Their external dependencies are limited to serialization crates (`serde`, `serde_json`, `toml`); they contain no `unsafe`, no build script and no FFI.
+- `camerino-host` must not depend on GTK/GLib crates (`gtk4`, `libadwaita`, `gio`, `glib`, `gdk4`); those stay in `camerino-gui`.
 - Platform service crates (`camerino-render`, `camerino-capture`, `camerino-audio`, `camerino-output`, `camerino-web`) depend internally only on `camerino-model` and `camerino-contracts`, never on each other.
 - `camerino-engine` is the orchestration layer: it may depend on the platform service crates plus `camerino-model` and `camerino-contracts`. It does not depend on host, GUI or app.
 - `camerino-host` depends on `camerino-model`, `camerino-contracts`, `camerino-engine` and the platform crates it manages. It has no GTK/GLib dependencies and never depends on `camerino-gui`; UI actions cross through the `GuiBridge` trait.
@@ -70,7 +71,7 @@ Internal dependency rules:
 - Build scripts (`build.rs`, `cc`, `pkg-config`) live only in the platform service crates; `camerino-model`, `camerino-contracts`, `camerino-engine`, `camerino-host`, `camerino-gui` and `camerino-app` have none.
 - Optional Cargo features are not used: all crates always compile for this machine's stack. If a feature is ever introduced, `#[cfg(feature = ...)]` stays confined to `crates/camerino-app/src/wiring/`.
 
-Run `python3 scripts/check-boundaries.py` after moving code between crates or adding a dependency. The script is the executable version of this section.
+Run `python3 scripts/check-boundaries.py` after moving code between crates or adding a dependency. The script is the executable version of this section, and `cargo test` enforces it through `crates/camerino-app/tests/boundaries.rs`.
 
 ## Path of an operation
 

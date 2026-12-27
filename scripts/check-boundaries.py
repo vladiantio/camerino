@@ -15,7 +15,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 PURE_CRATES = {"camerino-model", "camerino-contracts"}
+PURE_INTERNAL_DEPS = {
+    "camerino-model": set(),
+    "camerino-contracts": {"camerino-model"},
+}
 PURE_ALLOWED_EXTERNAL = {"serde", "serde_json", "toml"}
+HOST_FORBIDDEN_EXTERNAL = {"gtk4", "libadwaita", "gio", "glib", "gdk4"}
 SERVICE_CRATES = {
     "camerino-render",
     "camerino-capture",
@@ -129,11 +134,20 @@ def check() -> list[str]:
                     f"{name}: forbidden internal dependencies: {', '.join(sorted(forbidden_internal))}"
                 )
 
-        # Pure crates: no internal deps, allowlisted external deps, no unsafe/build.rs.
-        if name in PURE_CRATES:
-            if internal:
+        if name == "camerino-host":
+            disallowed = deps & HOST_FORBIDDEN_EXTERNAL
+            if disallowed:
                 errors.append(
-                    f"{name}: pure crate must not depend on workspace crates: {', '.join(sorted(internal))}"
+                    f"{name}: GTK/GLib dependencies must stay in camerino-gui: {', '.join(sorted(disallowed))}"
+                )
+
+        # Pure crates: only allowlisted internal deps, allowlisted external deps,
+        # no unsafe and no build.rs.
+        if name in PURE_CRATES:
+            forbidden_pure_internal = internal - PURE_INTERNAL_DEPS[name]
+            if forbidden_pure_internal:
+                errors.append(
+                    f"{name}: pure crate must not depend on workspace crates: {', '.join(sorted(forbidden_pure_internal))}"
                 )
             disallowed = external - PURE_ALLOWED_EXTERNAL
             if disallowed:
