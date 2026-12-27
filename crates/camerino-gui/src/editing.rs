@@ -1,0 +1,660 @@
+use super::*;
+
+pub(crate) fn helper_grid() -> gtk4::Grid {
+    let grid = gtk4::Grid::new();
+    grid.set_row_spacing(6);
+    grid.set_column_spacing(8);
+    grid
+}
+
+pub(crate) fn attach_row(
+    grid: &gtk4::Grid,
+    row: i32,
+    label: &str,
+    widget: &impl IsA<gtk4::Widget>,
+) {
+    let lbl = gtk4::Label::new(Some(label));
+    lbl.set_xalign(0.0);
+    lbl.add_css_class("dim-label");
+    grid.attach(&lbl, 0, row, 1, 1);
+    widget.set_hexpand(true);
+    grid.attach(widget, 1, row, 1, 1);
+}
+
+pub(crate) fn parse_hex_color_rgba(text: &str) -> Option<gtk4::gdk::RGBA> {
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if digits.len() != 6 && digits.len() != 8 {
+        return None;
+    }
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&digits[range], 16).ok();
+    let r = channel(0..2)?;
+    let g = channel(2..4)?;
+    let b = channel(4..6)?;
+    let a = if digits.len() == 8 {
+        channel(6..8)?
+    } else {
+        255
+    };
+    Some(rgba_from_rgb([r, g, b, a]))
+}
+
+pub(crate) fn rgba_from_rgb([r, g, b, a]: [u8; 4]) -> gtk4::gdk::RGBA {
+    gtk4::gdk::RGBA::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        f32::from(a) / 255.0,
+    )
+}
+
+pub(crate) fn format_hex_color(color: &gtk4::gdk::RGBA) -> String {
+    pub(crate) fn byte(value: f32) -> u8 {
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+    let r = byte(color.red());
+    let g = byte(color.green());
+    let b = byte(color.blue());
+    let a = byte(color.alpha());
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
+type ColorApply = Rc<dyn Fn(&str, bool)>;
+
+/// Pair of a native GTK color picker button and an editable hex Entry that stay
+/// synchronized. `apply` receives the canonical lowercase hex color and whether the
+/// change should start a discrete Undo step (picker confirmation) or coalesce (typing).
+pub(crate) fn color_picker_field<F>(
+    initial: &str,
+    button_tooltip: &str,
+    sensitive: bool,
+    app_rc: &Rc<RefCell<App>>,
+    apply: F,
+) -> gtk4::Box
+where
+    F: Fn(&mut App, &str, bool) + 'static,
+{
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let dialog = gtk4::ColorDialog::builder()
+        .title("Choose Color")
+        .modal(true)
+        .with_alpha(true)
+        .build();
+    let button = gtk4::ColorDialogButton::new(Some(dialog));
+    button.set_tooltip_text(Some(button_tooltip));
+    button.set_sensitive(sensitive);
+    button.set_valign(gtk4::Align::Center);
+    let entry = gtk4::Entry::new();
+    entry.set_text(initial);
+    entry.set_placeholder_text(Some("#RRGGBB"));
+    entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
+    entry.set_hexpand(true);
+    entry.set_sensitive(sensitive);
+    row.append(&button);
+    row.append(&entry);
+
+    let parsed_initial = parse_hex_color_rgba(initial);
+    let initial_valid = parsed_initial.is_some();
+    let initial_rgba = parsed_initial
+        .unwrap_or_else(|| rgba_from_rgb(camerino_render::render_util::color_to_rgb(initial)));
+    button.set_rgba(&initial_rgba);
+    if !initial_valid {
+        entry.add_css_class("field-error");
+    }
+
+    let syncing_entry = Rc::new(Cell::new(false));
+    let setting_swatch = Rc::new(Cell::new(false));
+    let edited = Rc::new(Cell::new(false));
+    let stored = Rc::new(RefCell::new(initial.to_string()));
+
+    let apply_color: ColorApply = {
+        let app_rc = app_rc.clone();
+        let stored = stored.clone();
+        Rc::new(move |color: &str, discrete: bool| {
+            if stored.borrow().as_str() == color {
+                return;
+            }
+            let mut app = app_rc.borrow_mut();
+            apply(&mut app, color, discrete);
+            *stored.borrow_mut() = color.to_string();
+        })
+    };
+
+    {
+        let syncing_entry = syncing_entry.clone();
+        let setting_swatch = setting_swatch.clone();
+        let edited = edited.clone();
+        let button = button.clone();
+        let apply_color = apply_color.clone();
+        entry.connect_changed(move |entry| {
+            if syncing_entry.get() {
+                return;
+            }
+            edited.set(true);
+            let text = entry.text();
+            match parse_hex_color_rgba(&text) {
+                Some(rgba) => {
+                    entry.remove_css_class("field-error");
+                    setting_swatch.set(true);
+                    button.set_rgba(&rgba);
+                    setting_swatch.set(false);
+                    let canonical = format_hex_color(&rgba);
+                    apply_color(&canonical, false);
+                }
+                None => {
+                    entry.add_css_class("field-error");
+                }
+            }
+        });
+    }
+
+    {
+        let syncing_entry = syncing_entry.clone();
+        let setting_swatch = setting_swatch.clone();
+        let edited = edited.clone();
+        let entry = entry.clone();
+        let apply_color = apply_color.clone();
+        button.connect_rgba_notify(move |button| {
+            if setting_swatch.get() {
+                return;
+            }
+            let canonical = format_hex_color(&button.rgba());
+            syncing_entry.set(true);
+            entry.set_text(&canonical);
+            entry.remove_css_class("field-error");
+            syncing_entry.set(false);
+            edited.set(false);
+            apply_color(&canonical, true);
+        });
+    }
+
+    let finish_entry: Rc<dyn Fn()> = {
+        let entry = entry.clone();
+        let syncing_entry = syncing_entry.clone();
+        let edited = edited.clone();
+        let stored = stored.clone();
+        Rc::new(move || {
+            if !edited.replace(false) {
+                return;
+            }
+            let text = entry.text();
+            match parse_hex_color_rgba(&text) {
+                Some(rgba) => {
+                    let canonical = format_hex_color(&rgba);
+                    syncing_entry.set(true);
+                    entry.set_text(&canonical);
+                    syncing_entry.set(false);
+                    entry.remove_css_class("field-error");
+                }
+                None => {
+                    let restore = stored.borrow().clone();
+                    syncing_entry.set(true);
+                    entry.set_text(&restore);
+                    syncing_entry.set(false);
+                    if parse_hex_color_rgba(&restore).is_none() {
+                        entry.add_css_class("field-error");
+                    } else {
+                        entry.remove_css_class("field-error");
+                    }
+                }
+            }
+        })
+    };
+    {
+        let finish_entry = finish_entry.clone();
+        entry.connect_activate(move |_| finish_entry());
+    }
+    {
+        let finish_entry = finish_entry.clone();
+        let focus = gtk4::EventControllerFocus::new();
+        focus.connect_leave(move |_| finish_entry());
+        entry.add_controller(focus);
+    }
+    break_coalesce_on_focus_leave(&entry, app_rc);
+    row
+}
+
+pub(crate) fn spin_new(min: f64, max: f64, step: f64, digits: u32) -> gtk4::SpinButton {
+    let s = gtk4::SpinButton::with_range(min, max, step);
+    s.set_digits(digits);
+    s.set_numeric(true);
+    s
+}
+
+pub(crate) fn clamped_spin_value(value: f32, min: f64, max: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        (value as f64).clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+pub(crate) struct EncoderControlState {
+    presets: Vec<EncoderPreset>,
+    tunes: Vec<EncoderTune>,
+    profiles: Vec<EncoderProfile>,
+    multipasses: Vec<EncoderMultipass>,
+    aqs: Vec<EncoderAq>,
+}
+
+#[derive(Clone)]
+pub(crate) struct EncoderControls {
+    preset: gtk4::DropDown,
+    tune: gtk4::DropDown,
+    encoder_profile: gtk4::DropDown,
+    b_frames: gtk4::SpinButton,
+    multipass: gtk4::DropDown,
+    multipass_label: gtk4::Label,
+    lookahead: gtk4::SpinButton,
+    lookahead_label: gtk4::Label,
+    aq: gtk4::DropDown,
+    x264_threads: gtk4::SpinButton,
+    x264_threads_label: gtk4::Label,
+    state: Rc<RefCell<EncoderControlState>>,
+}
+
+pub(crate) fn dropdown_from_options<T: Copy>(
+    options: &[T],
+    label: fn(T) -> &'static str,
+) -> gtk4::DropDown {
+    let labels: Vec<&str> = options.iter().map(|value| label(*value)).collect();
+    gtk4::DropDown::from_strings(&labels)
+}
+
+pub(crate) fn set_dropdown_options<T: Copy + PartialEq>(
+    dropdown: &gtk4::DropDown,
+    current: &mut Vec<T>,
+    options: &[T],
+    label: fn(T) -> &'static str,
+    selected: T,
+) {
+    *current = options.to_vec();
+    let labels: Vec<&str> = options.iter().map(|value| label(*value)).collect();
+    let list = gtk4::StringList::new(&labels);
+    dropdown.set_model(Some(&list));
+    let index = options
+        .iter()
+        .position(|value| *value == selected)
+        .unwrap_or(0);
+    dropdown.set_selected(index as u32);
+}
+
+impl EncoderControls {
+    pub(crate) fn new(codec: EncoderCodec, output: EncoderOutput, config: &EncoderConfig) -> Self {
+        let presets = EncoderPreset::options(codec);
+        let tunes = EncoderTune::options(codec);
+        let profiles = EncoderProfile::options(codec);
+        let multipasses = EncoderMultipass::options(codec);
+        let aqs = EncoderAq::options(codec);
+        let (la_min, la_max) = lookahead_bounds(codec);
+        let multipass_label = gtk4::Label::new(Some("Multipass"));
+        multipass_label.set_xalign(0.0);
+        multipass_label.add_css_class("dim-label");
+        let lookahead_label = gtk4::Label::new(Some("Look-ahead (frames)"));
+        lookahead_label.set_xalign(0.0);
+        lookahead_label.add_css_class("dim-label");
+        let x264_threads_label = gtk4::Label::new(Some("Threads (0 = auto)"));
+        x264_threads_label.set_xalign(0.0);
+        x264_threads_label.add_css_class("dim-label");
+        let controls = Self {
+            preset: dropdown_from_options(presets, |p| p.label()),
+            tune: dropdown_from_options(tunes, |t| t.label()),
+            encoder_profile: dropdown_from_options(profiles, |p| p.label()),
+            b_frames: spin_new(0.0, max_b_frames(codec) as f64, 1.0, 0),
+            multipass: dropdown_from_options(multipasses, |m| m.label()),
+            multipass_label,
+            lookahead: spin_new(la_min as f64, la_max as f64, 1.0, 0),
+            lookahead_label,
+            aq: dropdown_from_options(aqs, |a| a.label()),
+            x264_threads: spin_new(0.0, MAX_X264_THREADS as f64, 1.0, 0),
+            x264_threads_label,
+            state: Rc::new(RefCell::new(EncoderControlState {
+                presets: presets.to_vec(),
+                tunes: tunes.to_vec(),
+                profiles: profiles.to_vec(),
+                multipasses: multipasses.to_vec(),
+                aqs: aqs.to_vec(),
+            })),
+        };
+        controls.set_from_config(codec, output, config);
+        controls
+    }
+
+    pub(crate) fn set_from_config(
+        &self,
+        codec: EncoderCodec,
+        output: EncoderOutput,
+        config: &EncoderConfig,
+    ) {
+        let resolved = config.resolved(codec, output);
+        let mut state = self.state.borrow_mut();
+        set_dropdown_options(
+            &self.preset,
+            &mut state.presets,
+            EncoderPreset::options(codec),
+            |p| p.label(),
+            resolved.preset,
+        );
+        set_dropdown_options(
+            &self.tune,
+            &mut state.tunes,
+            EncoderTune::options(codec),
+            |t| t.label(),
+            resolved.tune,
+        );
+        set_dropdown_options(
+            &self.encoder_profile,
+            &mut state.profiles,
+            EncoderProfile::options(codec),
+            |p| p.label(),
+            resolved.encoder_profile,
+        );
+        let bf_max = max_b_frames(codec);
+        self.b_frames.set_range(0.0, bf_max as f64);
+        self.b_frames.set_value(resolved.b_frames as f64);
+        self.b_frames.set_sensitive(bf_max > 0);
+        if codec.is_nvenc() {
+            set_dropdown_options(
+                &self.multipass,
+                &mut state.multipasses,
+                EncoderMultipass::options(codec),
+                |m| m.label(),
+                resolved.multipass,
+            );
+            self.multipass.set_sensitive(true);
+            self.multipass_label.set_sensitive(true);
+        } else {
+            state.multipasses = vec![EncoderMultipass::Disabled];
+            let list = gtk4::StringList::new(&["Not applicable"]);
+            self.multipass.set_model(Some(&list));
+            self.multipass.set_selected(0);
+            self.multipass.set_sensitive(false);
+            self.multipass_label.set_sensitive(false);
+        }
+        let (la_min, la_max) = lookahead_bounds(codec);
+        self.lookahead.set_range(la_min as f64, la_max as f64);
+        self.lookahead.set_value(resolved.lookahead as f64);
+        self.lookahead_label
+            .set_text(if codec == EncoderCodec::LibX264 {
+                "Look-ahead (frames, -1 = auto)"
+            } else {
+                "Look-ahead (frames)"
+            });
+        set_dropdown_options(
+            &self.aq,
+            &mut state.aqs,
+            EncoderAq::options(codec),
+            |a| a.label(),
+            resolved.aq,
+        );
+        let x264_visible = codec == EncoderCodec::LibX264;
+        self.x264_threads
+            .set_value(config.x264_threads.unwrap_or(0) as f64);
+        self.x264_threads.set_visible(x264_visible);
+        self.x264_threads_label.set_visible(x264_visible);
+    }
+
+    pub(crate) fn current_config(&self) -> EncoderConfig {
+        let state = self.state.borrow();
+        let preset = state
+            .presets
+            .get(self.preset.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderPreset::P4);
+        let tune = state
+            .tunes
+            .get(self.tune.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderTune::None);
+        let encoder_profile = state
+            .profiles
+            .get(self.encoder_profile.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderProfile::Auto);
+        let multipass = state
+            .multipasses
+            .get(self.multipass.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderMultipass::Disabled);
+        let aq = state
+            .aqs
+            .get(self.aq.selected() as usize)
+            .copied()
+            .unwrap_or(EncoderAq::Off);
+        EncoderConfig {
+            preset: Some(preset),
+            tune: Some(tune),
+            encoder_profile: Some(encoder_profile),
+            b_frames: Some(self.b_frames.value().round().max(0.0) as u32),
+            multipass: Some(multipass),
+            lookahead: Some(self.lookahead.value().round() as i32),
+            aq: Some(aq),
+            x264_threads: Some(
+                self.x264_threads
+                    .value()
+                    .round()
+                    .clamp(0.0, MAX_X264_THREADS as f64) as u32,
+            ),
+            color_space: None,
+            color_range: None,
+        }
+    }
+
+    pub(crate) fn codec_changed(&self, codec: EncoderCodec, output: EncoderOutput) {
+        let config = self.current_config();
+        self.set_from_config(codec, output, &config);
+    }
+}
+
+pub(crate) fn encoder_options_expander(
+    content: &gtk4::Box,
+    codec: EncoderCodec,
+    output: EncoderOutput,
+    config: &EncoderConfig,
+) -> EncoderControls {
+    let controls = EncoderControls::new(codec, output, config);
+    let expander = gtk4::Expander::new(Some("Encoder options"));
+    expander.set_expanded(false);
+    let grid = helper_grid();
+    grid.set_margin_top(6);
+    grid.set_margin_start(12);
+    attach_row(&grid, 0, "Preset", &controls.preset);
+    attach_row(&grid, 1, "Tune", &controls.tune);
+    attach_row(&grid, 2, "Encoder profile", &controls.encoder_profile);
+    attach_row(&grid, 3, "B-Frames", &controls.b_frames);
+    grid.attach(&controls.multipass_label, 0, 4, 1, 1);
+    controls.multipass.set_hexpand(true);
+    grid.attach(&controls.multipass, 1, 4, 1, 1);
+    grid.attach(&controls.lookahead_label, 0, 5, 1, 1);
+    controls.lookahead.set_hexpand(true);
+    grid.attach(&controls.lookahead, 1, 5, 1, 1);
+    attach_row(&grid, 6, "Adaptive quantization", &controls.aq);
+    grid.attach(&controls.x264_threads_label, 0, 7, 1, 1);
+    controls.x264_threads.set_hexpand(true);
+    grid.attach(&controls.x264_threads, 1, 7, 1, 1);
+    expander.set_child(Some(&grid));
+    content.append(&expander);
+    controls
+}
+
+pub(crate) fn refresh_rendered_size_spins(
+    app_rc: &Rc<RefCell<App>>,
+    source_id: &str,
+    kind: &SourceKind,
+    w_spin: &gtk4::SpinButton,
+    h_spin: &gtk4::SpinButton,
+) {
+    let size = {
+        let app = app_rc.borrow();
+        let scene_id = app.editor_scene_id();
+        let Some(placement) = app
+            .profile
+            .scene(&scene_id)
+            .and_then(|scene| scene.placements.iter().find(|p| p.source_id == source_id))
+        else {
+            return;
+        };
+        if !placement.bounds_mode.is_active() {
+            return;
+        }
+        let runtime = app.engine.source_dimensions(source_id);
+        bounds::rendered_size(placement, kind, runtime)
+    };
+    if let Some((w, h)) = size {
+        w_spin.set_value(w as f64);
+        h_spin.set_value(h as f64);
+    }
+}
+
+pub(crate) fn update_placement(
+    app: &mut App,
+    source_id: &str,
+    f: impl FnOnce(&mut SourcePlacement),
+) -> bool {
+    let scene_id = app.editor_scene_id();
+    let mut changed = false;
+    if let Some(scene) = app.profile.scene_mut(&scene_id) {
+        if let Some(placement) = scene
+            .placements
+            .iter_mut()
+            .find(|p| p.source_id == source_id)
+        {
+            f(placement);
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(crate) fn ctrl_held() -> bool {
+    use gtk4::gdk::prelude::DeviceExt;
+    gtk4::gdk::Display::default()
+        .and_then(|display| display.default_seat())
+        .and_then(|seat| seat.pointer())
+        .map(|pointer| {
+            pointer
+                .modifier_state()
+                .contains(gtk4::gdk::ModifierType::CONTROL_MASK)
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn apply_drag_at(
+    app_rc: &Rc<RefCell<App>>,
+    drag: &Rc<RefCell<DragState>>,
+    area: &gtk4::DrawingArea,
+    cx: f32,
+    cy: f32,
+    ctrl: bool,
+) -> bool {
+    let (mode, id, start, orig) = {
+        let d = drag.borrow();
+        if !d.active || !d.dragging || d.mode == DragMode::None {
+            return false;
+        }
+        let Some(id) = d.source_id.clone() else {
+            return false;
+        };
+        (d.mode, id, d.start_canvas, d.orig)
+    };
+    let mut app = app_rc.borrow_mut();
+    if !app.global.preview.enabled || app.engine.transition_active() {
+        return false;
+    }
+    let scene_id = app.editor_scene_id();
+    let cw = app.profile.canvas.width as f64;
+    let ch = app.profile.canvas.height as f64;
+    let aw = area.width() as f64;
+    let ah = area.height() as f64;
+    let scale = (aw / cw).min(ah / ch).max(1e-6) as f32;
+    let snapping_cfg = app.global.snapping.clamped();
+    let snap_enabled = snapping_cfg.enabled ^ ctrl;
+    let mut placements: Vec<bounds::Rect> = Vec::new();
+    let audio_ids: HashSet<String> = app
+        .profile
+        .sources
+        .iter()
+        .filter(|source| source.kind.is_audio())
+        .map(|source| source.id.clone())
+        .collect();
+    if snap_enabled && snapping_cfg.snap_to_placements {
+        if let Some(scene) = app.profile.scene(&scene_id) {
+            for p in &scene.placements {
+                if p.source_id != id && p.visible && !audio_ids.contains(&p.source_id) {
+                    placements.push(bounds::placement_box(p));
+                }
+            }
+        }
+    }
+    let dx = cx - start.0;
+    let dy = cy - start.1;
+    let raw = match mode {
+        DragMode::Move => bounds::Rect {
+            x: orig.0 + dx,
+            y: orig.1 + dy,
+            w: orig.2,
+            h: orig.3,
+        },
+        DragMode::Resize => bounds::Rect {
+            x: orig.0,
+            y: orig.1,
+            w: (orig.2 + dx).max(camerino_model::snapping::MIN_SIZE),
+            h: (orig.3 + dy).max(camerino_model::snapping::MIN_SIZE),
+        },
+        DragMode::None => unreachable!(),
+    };
+    let threshold = snapping_cfg.distance_px as f32 / scale;
+    let result = if snap_enabled {
+        let snap_mode = match mode {
+            DragMode::Resize => camerino_model::snapping::SnapMode::Resize,
+            DragMode::Move | DragMode::None => camerino_model::snapping::SnapMode::Move,
+        };
+        camerino_model::snapping::snap_rect(
+            raw,
+            snap_mode,
+            (cw as f32, ch as f32),
+            &placements,
+            threshold,
+            snapping_cfg.snap_to_canvas,
+            snapping_cfg.snap_to_placements,
+        )
+    } else {
+        camerino_model::snapping::SnapResult {
+            rect: raw,
+            guides: camerino_model::snapping::SnapGuides::default(),
+        }
+    };
+    let changed = match mode {
+        DragMode::Move => update_placement(&mut app, &id, |p| {
+            p.x = result.rect.x;
+            p.y = result.rect.y;
+        }),
+        DragMode::Resize => update_placement(&mut app, &id, |p| {
+            if p.bounds_mode.is_active() {
+                p.bounds_w = result.rect.w;
+                p.bounds_h = result.rect.h;
+            } else {
+                p.w = result.rect.w;
+                p.h = result.rect.h;
+            }
+        }),
+        DragMode::None => false,
+    };
+    if changed {
+        let profile = app.profile.clone();
+        app.engine.apply_profile(&profile);
+    }
+    drop(app);
+    let mut d = drag.borrow_mut();
+    d.last_canvas = (cx, cy);
+    d.last_ctrl = ctrl;
+    d.guides = result.guides;
+    changed
+}

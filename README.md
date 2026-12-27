@@ -207,8 +207,8 @@ The repository is a Cargo workspace; see [`docs/ARCHITECTURE.md`](docs/ARCHITECT
 - `crates/camerino-output/`: in-process AAC-LC encoder through `libfdk-aac` (`aac.rs`), `video_encoder.rs` + `video_encoder_shim.c` (NVENC through `libnvidia-encode`/CUDA and x264 through `libx264`), fragmented MP4 muxer (`mp4.rs`), RTMP/RTMPS publish session (`rtmp.rs`), and the shared encoder/recording/stream sinks (`output.rs`).
 - `crates/camerino-web/`: WPE WebKit 2.54 custom WPE Platform shim (`wpe_platform.c`).
 - `crates/camerino-engine/`: scene graph runtime, transitions, media/stinger playback (`media.rs`, `stinger.rs`; `ffmpeg` only for decoding and probes), output-session orchestration and measured Output FPS.
-- `crates/camerino-host/`: application core — `App` state and profile actions, single instance socket (`ipc.rs`), tray (`tray.rs`), metrics/status formatting, profile wrappers, desktop keyring adapter, notifications and the `GuiBridge` trait.
-- `crates/camerino-gui/`: GTK4/libadwaita interface (`lib.rs`), editor, inspector, mixer, dialogs and preview presentation (`preview_snap.rs`).
+- `crates/camerino-host/`: GTK-free application core — `App` state and profile actions, single instance socket (`ipc.rs`), tray (`tray.rs`), metrics/status formatting, profile wrappers, desktop keyring adapter, notifications and the `GuiBridge` trait.
+- `crates/camerino-gui/`: GTK4/libadwaita interface (`lib.rs` facade with `lists`/`editing`/`inspector`/`camera`/`dialogs`/`preview` modules), editor, mixer, dialogs, preview presentation (`preview_snap.rs`) and the GTK runtime/confirmation dialog.
 - `crates/camerino-app/src/`: the `camerino` binary — CLI parsing, single-instance dispatch, main-loop wiring and installation of the GUI bridge.
 
 ## License

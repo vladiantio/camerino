@@ -7,5 +7,5 @@ Extracting the GTK UI exposed a UI ↔ application cycle: `App` stored `gui::Ui`
 Consequences:
 
 - `camerino-host` and `camerino-gui` are separate crates with a one-way dependency; the UI cycle is gone and headless/CLI paths do not require building UI state.
-- `camerino-host` still owns the GTK `Application`, main loop handle and stream-confirm dialog; moving those into the GUI can happen in a follow-up without changing crate boundaries.
+- Follow-up completed: `camerino-host` no longer depends on GTK/GLib/libadwaita at all. `camerino-gui` owns the `Application`, `MainLoop` and stream-confirmation dialog; `GuiBridge` carries GTK-free operations (`confirm_stream`, `cancel_confirmation`, `confirmation_open`, `quit`, `toast`, `present`, `hide`).
 - Boundary rules in `docs/ARCHITECTURE.md` and `scripts/check-boundaries.py` encode this layering. This amends ADR 0031's statement that the engine and UI depend only on contracts.

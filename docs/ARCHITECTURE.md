@@ -25,11 +25,16 @@ crates/
                                (video_encoder_shim.c)
   camerino-web/                WPE WebKit platform shim (wpe_platform.c)
   camerino-engine/             scene graph runtime, transitions, media/stinger
-                               playback, output sessions and tick scheduling
-  camerino-host/               application core: App state, profile/secret/IPC,
-                               tray, metrics, notifications, GuiBridge trait
+                               playback, output sessions and tick scheduling;
+                               lib.rs facade + lifecycle/sources/transitions/
+                               outputs/streaming/preview/render modules
+  camerino-host/               application core (no GTK): App state, profile/secret/
+                               IPC, tray, metrics, notifications, GuiBridge trait
   camerino-gui/                GTK4/libadwaita window, editor, inspector, mixer,
-                               dialogs, preview presentation (preview_snap)
+                               dialogs, preview presentation (preview_snap) and
+                               GTK Application/MainLoop/confirmation dialog;
+                               lib.rs facade + lists/editing/inspector/camera/
+                               dialogs/preview modules
   camerino-app/                binary crate `camerino`: composition root (main.rs),
                                CLI parsing, main-loop wiring and GuiBridge install
 scripts/
@@ -50,8 +55,8 @@ The binary name stays `camerino`; only the package location changes (`cargo inst
 | `camerino-output` | Video/audio encoders, FLV/MP4 muxing, RTMP transport, recording/stream sinks | UI, scenes, capture, profile storage |
 | `camerino-web` | WPE WebKit platform shim and browser source frame delivery | Engine orchestration, outputs |
 | `camerino-engine` | Scene graph runtime, transitions, media/stinger playback, tick scheduling, output session orchestration | GTK widgets, host state, IPC/CLI, profile persistence policy |
-| `camerino-host` | `App` state and profile actions, IPC server, tray, metrics/status formatting, secrets adapter, notifications, `GuiBridge` trait | Concrete GUI widgets; it talks to the GUI only through `GuiBridge` |
-| `camerino-gui` | GTK4/libadwaita window, canvas editor, inspector, mixer, dialogs, preview presentation; owns concrete `Ui` state | Composition wiring, backend construction, file persistence details |
+| `camerino-host` | `App` state and profile actions, IPC server, tray, metrics/status formatting, secrets adapter, notifications, `GuiBridge` trait | GTK/GLib/libadwaita types, concrete GUI widgets; it talks to the GUI only through `GuiBridge` |
+| `camerino-gui` | GTK4/libadwaita window, canvas editor, inspector, mixer, dialogs, preview presentation, GTK `Application`/`MainLoop` runtime and stream-confirmation dialog; owns concrete `Ui` state | Composition wiring, backend construction, file persistence details |
 | `camerino-app` | Composition root (`main.rs`): CLI, single-instance dispatch, main-loop wiring, `GuiBridge` installation | Reimplementing domain, engine, host or UI logic |
 
 Internal dependency rules:
@@ -59,8 +64,8 @@ Internal dependency rules:
 - `camerino-model` and `camerino-contracts` have no internal dependencies. Their external dependencies are limited to serialization crates (`serde`, `serde_json`, `toml`); they contain no `unsafe`, no build script and no FFI.
 - Platform service crates (`camerino-render`, `camerino-capture`, `camerino-audio`, `camerino-output`, `camerino-web`) depend internally only on `camerino-model` and `camerino-contracts`, never on each other.
 - `camerino-engine` is the orchestration layer: it may depend on the platform service crates plus `camerino-model` and `camerino-contracts`. It does not depend on host, GUI or app.
-- `camerino-host` depends on `camerino-model`, `camerino-contracts`, `camerino-engine` and the platform crates it manages. It never depends on `camerino-gui`; UI actions cross through the `GuiBridge` trait.
-- `camerino-gui` depends on `camerino-host`, `camerino-model`, `camerino-contracts`, `camerino-engine` preview types and render/capture helpers (`camerino-render`, `camerino-capture`). It never depends on `camerino-app`.
+- `camerino-host` depends on `camerino-model`, `camerino-contracts`, `camerino-engine` and the platform crates it manages. It has no GTK/GLib dependencies and never depends on `camerino-gui`; UI actions cross through the `GuiBridge` trait.
+- `camerino-gui` owns the GTK runtime/UX and depends on `camerino-host`, `camerino-model`, `camerino-contracts`, `camerino-engine` preview types and render/capture helpers (`camerino-render`, `camerino-capture`). It never depends on `camerino-app`.
 - `camerino-app` is the only composition root and may depend on any workspace crate. No workspace crate may depend on `camerino-app`.
 - Build scripts (`build.rs`, `cc`, `pkg-config`) live only in the platform service crates; `camerino-model`, `camerino-contracts`, `camerino-engine`, `camerino-host`, `camerino-gui` and `camerino-app` have none.
 - Optional Cargo features are not used: all crates always compile for this machine's stack. If a feature is ever introduced, `#[cfg(feature = ...)]` stays confined to `crates/camerino-app/src/wiring/`.

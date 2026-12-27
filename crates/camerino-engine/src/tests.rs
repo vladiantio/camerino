@@ -1,4 +1,3 @@
-
 use super::*;
 use camerino_model::config::{
     BoundsMode, ColorRange, ColorSpace, ScaleFilter, ShadowConfig, ShadowKind, SourcePlacement,
