@@ -199,17 +199,14 @@ WPE WebKit 2.54 does not expose a per-view PCM callback. Page audio from all Bro
 
 The repository is a Cargo workspace; see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for crate boundaries and `python3 scripts/check-boundaries.py` for the automated check. The binary package `camerino-app` lives in `crates/camerino-app` and produces the `camerino` binary.
 
-- `crates/camerino-model/`: pure domain — global config and named profiles (`config.rs`), Undo/Redo history (`history.rs`), Bounds geometry (`bounds.rs`), Snapping (`snapping.rs`) and the `SecretStore` port.
-- `crates/camerino-app/src/main.rs`, `app.rs`, `ipc.rs`: lifecycle, single instance socket, CLI, tray actions, output orchestration.
-- `crates/camerino-app/src/profiles.rs`, `secrets.rs`: profile lifecycle wrappers and desktop keyring adapter for the model's `SecretStore` port.
-- `crates/camerino-app/src/engine/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), scenes/transitions/stinger, media and PipeWire capture (`pw_capture.c`), GPU output scaling and NV12 YUV conversion for all video codecs with asynchronous PBO readback and a pooled frame buffer, `aac.rs` (in-process AAC-LC encoder through `libfdk-aac`), `video_encoder.rs` + `video_encoder_shim.c` (in-process NVENC through `libnvidia-encode`/CUDA and x264 through `libx264`, producing FLV video tags), `mp4.rs` (in-process fragmented MP4 muxer with incremental `moof`/`mdat` fragments), `rtmp.rs` (in-process RTMP/RTMPS publish session with direct audio, video and script sends), the shared in-process video encoder fanning FLV tags out to the in-process Stream and Recording sinks when Stream Encoder Reuse applies, a dedicated in-process encoder for Own Recordings, the reusable in-process recording sink (`AacEncoder` + `FragmentedMp4Writer`), `ffmpeg` only for media/stinger decoding and probes, text/image helpers.
-- `crates/camerino-app/src/audio/`: PipeWire/Pulse capture and monitoring (`pulse.c`), mixer thread, gate/compressor/RNNoise filters, device discovery through `pactl`.
-- `crates/camerino-app/src/web/`: WPE WebKit 2.54 custom WPE Platform shim (`wpe_platform.c`).
-- `crates/camerino-app/src/capture/portal.rs`: ScreenCast portal session via `ashpd`.
-- `crates/camerino-app/src/gui.rs`: GTK4/libadwaita interface, editor, inspector, mixer, dialogs.
-- `crates/camerino-app/src/preview_snap.rs`: device-pixel-aligned container for `GtkGraphicsOffload` preview presentation and its shared overlay coordinate transform.
-- `crates/camerino-app/src/metrics.rs`: status-bar Output state labels, measured Output FPS, process/CPU/RAM sampling and GPU monitoring.
-- `crates/camerino-app/src/tray.rs`: StatusNotifierItem + DBusMenu via `ksni`.
+- `crates/camerino-model/`: pure domain — global config and named profiles (`config.rs`), Undo/Redo history (`history.rs`), Bounds geometry (`bounds.rs`), Snapping (`snapping.rs`), the `SecretStore` port and the shared YUV conversion spec.
+- `crates/camerino-contracts/`: shared cross-boundary types — pooled `VideoFrame`/`FramePool` (`frame.rs`) and the `GlAccess` handoff (`gl.rs`).
+- `crates/camerino-render/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), GPU output scaling and NV12 YUV conversion for all video codecs with asynchronous PBO readback and a pooled frame buffer, text/image helpers (`render_util.rs` + `render_util.c`).
+- `crates/camerino-capture/`: ScreenCast portal session via `ashpd`, PipeWire capture (`pw_capture.c`), V4L2 camera discovery and controls (`v4l2_camera.c`).
+- `crates/camerino-audio/`: PipeWire/Pulse capture and monitoring (`pulse.c`), mixer thread, gate/compressor/RNNoise filters, device discovery through `pactl`.
+- `crates/camerino-output/`: in-process AAC-LC encoder through `libfdk-aac` (`aac.rs`), `video_encoder.rs` + `video_encoder_shim.c` (NVENC through `libnvidia-encode`/CUDA and x264 through `libx264`), fragmented MP4 muxer (`mp4.rs`), RTMP/RTMPS publish session (`rtmp.rs`), and the shared encoder/recording/stream sinks (`output.rs`).
+- `crates/camerino-web/`: WPE WebKit 2.54 custom WPE Platform shim (`wpe_platform.c`).
+- `crates/camerino-app/src/`: the `camerino` binary — lifecycle, single instance socket, CLI, tray, GTK4/libadwaita UI (`gui.rs`, `preview_snap.rs`), engine orchestration (`engine/mod.rs`, `media.rs`, `stinger.rs`; `ffmpeg` only for media/stinger decoding and probes), profiles, secrets and metrics.
 
 ## License
 

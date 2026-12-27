@@ -5,6 +5,7 @@ members = [
     "crates/camerino-capture",
     "crates/camerino-contracts",
     "crates/camerino-model",
+    "crates/camerino-output",
     "crates/camerino-render",
     "crates/camerino-web",
 ]

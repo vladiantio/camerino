@@ -1,13 +1,12 @@
-use crate::config::{
-    recording_directory, ColorRange, ColorSpace, EncoderCodec, EncoderConfig, EncoderOutput,
-    Profile, RecordingConfig,
-};
-use crate::engine::aac::AacEncoder;
-use crate::engine::mp4::{AudioTrackConfig, FragmentedMp4Writer};
-use crate::engine::rtmp::{self, RtmpMediaSink, RtmpShared, RtmpTarget, StreamMetadata};
-use crate::engine::video_encoder::{EncoderParams, VideoEncoder};
+use crate::aac::AacEncoder;
+use crate::mp4::{AudioTrackConfig, FragmentedMp4Writer};
+use crate::rtmp::{self, RtmpMediaSink, RtmpShared, RtmpTarget, StreamMetadata};
+use crate::video_encoder::{EncoderParams, VideoEncoder};
 use camerino_contracts::frame::VideoFrame;
-use camerino_model::config::YuvConversionSpec;
+use camerino_model::config::{
+    recording_directory, ColorRange, ColorSpace, EncoderCodec, EncoderConfig, EncoderOutput,
+    Profile, RecordingConfig, YuvConversionSpec,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -840,8 +839,8 @@ fn start_recording_sink(
             tracks.get(index - 1).map(|(_, name)| name.clone())
         };
         audio_configs.push(AudioTrackConfig {
-            sample_rate: crate::engine::aac::SAMPLE_RATE,
-            channels: crate::engine::aac::CHANNELS as u16,
+            sample_rate: crate::aac::SAMPLE_RATE,
+            channels: crate::aac::CHANNELS as u16,
             frame_length: aac.frame_length() as u32,
             bitrate_bps,
             config: aac.config().to_vec(),
@@ -1079,11 +1078,11 @@ pub fn unique_recording_path(dir: &Path, rec: &RecordingConfig) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
+    use crate::rtmp::test_server::{ca_cert_path, ConnRecord, FakeRtmpServer, ServerMode};
+    use camerino_model::config::{
         ColorRange, ColorSpace, EncoderAq, EncoderMultipass, EncoderPreset, EncoderProfile,
         EncoderTune,
     };
-    use crate::engine::rtmp::test_server::{ca_cert_path, ConnRecord, FakeRtmpServer, ServerMode};
     use gio::prelude::*;
     use std::process::Command;
 

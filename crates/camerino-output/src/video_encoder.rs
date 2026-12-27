@@ -1,4 +1,4 @@
-use crate::config::{
+use camerino_model::config::{
     ColorRange, ColorSpace, EncoderAq, EncoderCodec, EncoderMultipass, EncoderPreset,
     EncoderProfile, EncoderTune, ResolvedEncoderConfig,
 };
@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn x264_encoder_outputs_all_frames_keyframes_and_color_vui() {
-        use crate::config::{EncoderConfig, EncoderOutput};
+        use camerino_model::config::{EncoderConfig, EncoderOutput};
         use std::process::Command;
         let encoder_config = EncoderConfig {
             tune: Some(EncoderTune::None),
@@ -872,7 +872,7 @@ mod tests {
 
     #[test]
     fn quality_mode_encodes_decodable_frames_for_all_codecs() {
-        use crate::config::{EncoderConfig, EncoderOutput};
+        use camerino_model::config::{EncoderConfig, EncoderOutput};
         use std::process::Command;
 
         fn flv_tag(out: &mut Vec<u8>, timestamp: u32, payload: &[u8]) {
@@ -970,7 +970,7 @@ mod tests {
 
     #[test]
     fn x264_encodes_packed_nv12_with_non_uniform_chroma() {
-        use crate::config::{EncoderConfig, EncoderOutput};
+        use camerino_model::config::{EncoderConfig, EncoderOutput};
         use std::process::Command;
 
         fn flv_tag(out: &mut Vec<u8>, timestamp: u32, payload: &[u8]) {

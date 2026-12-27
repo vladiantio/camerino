@@ -1,4 +1,4 @@
-use crate::engine::aac::SAMPLE_RATE;
+use crate::aac::SAMPLE_RATE;
 use gio::prelude::*;
 use std::collections::HashMap;
 use std::io;

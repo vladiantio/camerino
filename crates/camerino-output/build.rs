@@ -1,12 +1,12 @@
 fn main() {
-    let c_files = ["src/engine/video_encoder_shim.c"];
+    let c_files = ["src/video_encoder_shim.c"];
     for f in c_files {
         println!("cargo:rerun-if-changed={f}");
     }
-    println!("cargo:rerun-if-changed=src/engine/video_encoder_shim.h");
+    println!("cargo:rerun-if-changed=src/video_encoder_shim.h");
 
     let mut build = cc::Build::new();
-    build.include("src/engine");
+    build.include("src");
     build.flag_if_supported("-Wno-unused-parameter");
     build.flag_if_supported("-O2");
 
@@ -26,7 +26,7 @@ fn main() {
     for f in c_files {
         build.file(f);
     }
-    build.compile("camerino_shims");
+    build.compile("camerino_output_shims");
 
     if let Err(e) = pkg_config::Config::new().probe("fdk-aac") {
         panic!("pkg-config failed for fdk-aac: {e}");

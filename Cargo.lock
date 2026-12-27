@@ -144,9 +144,9 @@ dependencies = [
  "camerino-capture",
  "camerino-contracts",
  "camerino-model",
+ "camerino-output",
  "camerino-render",
  "camerino-web",
- "cc",
  "gdk4",
  "gio",
  "glib",
@@ -154,7 +154,6 @@ dependencies = [
  "ksni",
  "libadwaita",
  "libc",
- "pkg-config",
  "secret-service",
  "serde",
  "serde_json",
@@ -191,6 +190,20 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "camerino-output"
+version = "0.1.0"
+dependencies = [
+ "camerino-contracts",
+ "camerino-model",
+ "cc",
+ "gio",
+ "glib",
+ "libc",
+ "pkg-config",
+ "serde_json",
 ]
 
 [[package]]

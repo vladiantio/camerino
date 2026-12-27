@@ -34,7 +34,7 @@ INTERNAL_DEPS = {
     "camerino-engine": {"camerino-model", "camerino-contracts", "camerino-render"},
     "camerino-gui": {"camerino-model", "camerino-contracts"},
 }
-BUILD_SCRIPT_ALLOWED = {"camerino-app"} | SERVICE_CRATES
+BUILD_SCRIPT_ALLOWED = SERVICE_CRATES
 UNSAFE_FORBIDDEN = PURE_CRATES
 FEATURE_WIRING_PREFIX = Path("crates/camerino-app/src/wiring")
 

@@ -1,10 +1,5 @@
-pub mod aac;
 pub mod media;
-pub mod mp4;
-pub mod output;
-pub mod rtmp;
 pub mod stinger;
-pub mod video_encoder;
 
 use crate::bounds;
 use crate::config::{
@@ -12,9 +7,6 @@ use crate::config::{
     ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
 };
 use crate::engine::media::MediaRuntime;
-use crate::engine::output::{
-    OutputHandle, OutputKind, RecordingSink, SharedVideoEncoder, StreamSinkHandle,
-};
 use crate::engine::stinger::StingerRuntime;
 use camerino_audio::filter::SAMPLE_RATE;
 use camerino_audio::mixer::{AudioEngine, AudioRing, SceneAudioMix};
@@ -23,6 +15,10 @@ use camerino_capture::pw::PwCapture;
 use camerino_capture::v4l2 as camera_v4l2;
 use camerino_contracts::frame::VideoFrame;
 use camerino_model::config::YuvConversionSpec;
+use camerino_output::output;
+use camerino_output::output::{
+    OutputHandle, OutputKind, RecordingSink, SharedVideoEncoder, StreamSinkHandle,
+};
 use camerino_render::gl::{
     GlEngine, GlTarget, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE, FLAG_PREMULT,
     FLAG_SWIZZLE, TARGET_RGB8,

@@ -12,9 +12,21 @@ Current crates:
 Cargo.toml                     virtual workspace
 crates/
   camerino-model/              pure domain: profile/config schema, normalization,
-                               bounds, snapping, undo/redo history
-  camerino-app/                binary crate `camerino`; lifecycle, IPC, tray,
-                               GTK UI, engine and platform backends (being split)
+                               bounds, snapping, undo/redo history, SecretStore port,
+                               shared color/YUV conversion spec
+  camerino-contracts/          shared types crossing crate boundaries: pooled
+                               VideoFrame/FramePool and GlAccess handoff
+  camerino-render/             OpenGL/EGL compositor (gl + gl_compositor.c),
+                               image/text rendering helpers (render_util)
+  camerino-capture/            portal ScreenCast, PipeWire and V4L2 camera (C shims)
+  camerino-audio/              PipeWire/Pulse capture and monitoring, mixer,
+                               filters (pulse.c, RNNoise)
+  camerino-output/             encoders (NVENC/x264/AAC), MP4, RTMP, output sinks
+                               (video_encoder_shim.c)
+  camerino-web/                WPE WebKit platform shim (wpe_platform.c)
+  camerino-app/                binary crate `camerino`; composition root and
+                               wiring, lifecycle, IPC, tray, GTK UI, engine
+                               orchestration, media/stinger, secrets, metrics
 scripts/
   check-boundaries.py          verifies the crate dependency rules below
 ```
@@ -22,15 +34,14 @@ scripts/
 Planned crates, in extraction order:
 
 ```text
-  camerino-contracts/          traits and types shared across crate boundaries
-  camerino-render/             OpenGL/EGL compositor, preview presentation
-  camerino-capture/            portal ScreenCast, PipeWire, V4L2 camera
-  camerino-audio/              PipeWire/Pulse capture, mixer, filters
-  camerino-output/             encoders (NVENC/x264/AAC), MP4, RTMP, output sinks
-  camerino-web/                WPE WebKit platform shim
   camerino-engine/             scene orchestration, transitions, media, tick
   camerino-gui/                GTK4/libadwaita interface
 ```
+
+Until `camerino-engine` and `camerino-gui` are extracted, their code lives inside
+`camerino-app`, which wires the platform crates directly. Splitting them moves
+the remaining cross-crate traits into `camerino-contracts` and breaks the UI ↔
+application cycle.
 
 The binary name stays `camerino`; only the package location changes (`cargo install --path crates/camerino-app`).
 
@@ -56,7 +67,7 @@ Internal dependency rules:
 - `camerino-engine` depends internally only on `camerino-model`, `camerino-contracts` and `camerino-render`.
 - `camerino-gui` depends internally only on `camerino-model` and `camerino-contracts`. The app passes a controller/handle to the UI instead of the UI importing the app crate, which avoids a UI ↔ application cycle.
 - `camerino-app` is the only composition root and may depend on any workspace crate. No workspace crate may depend on `camerino-app`.
-- Build scripts (`build.rs`, `cc`, `pkg-config`) live only in `camerino-app` during migration and later only in the platform service crates.
+- Build scripts (`build.rs`, `cc`, `pkg-config`) live only in the platform service crates; `camerino-model`, `camerino-contracts`, `camerino-engine`, `camerino-gui` and `camerino-app` have none.
 - Optional Cargo features are not used: all crates always compile for this machine's stack. If a feature is ever introduced, `#[cfg(feature = ...)]` stays confined to `crates/camerino-app/src/wiring/`.
 
 Run `python3 scripts/check-boundaries.py` after moving code between crates or adding a dependency. The script is the executable version of this section.

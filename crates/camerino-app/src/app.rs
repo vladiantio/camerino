@@ -757,7 +757,7 @@ impl App {
             .map(|h| h.bitrate_kbps())
             .unwrap_or(0);
         let rec_file = self.engine.recording.as_ref().map(|h| match &h.kind {
-            crate::engine::output::OutputKind::Recording { path } => path.display().to_string(),
+            camerino_output::output::OutputKind::Recording { path } => path.display().to_string(),
         });
         let preview_name = self
             .profile
