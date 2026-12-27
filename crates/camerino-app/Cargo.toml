@@ -11,6 +11,7 @@ name = "camerino"
 path = "src/main.rs"
 
 [dependencies]
+camerino-audio = { path = "../camerino-audio" }
 camerino-capture = { path = "../camerino-capture" }
 camerino-contracts = { path = "../camerino-contracts" }
 camerino-model = { path = "../camerino-model" }

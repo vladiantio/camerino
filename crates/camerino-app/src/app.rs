@@ -1,5 +1,3 @@
-use crate::audio::devices::{self, AudioDevice};
-use crate::audio::mixer::{BROWSER_MONITOR_SOURCE, BROWSER_SINK};
 use crate::config::{
     self, AudioChannelConfig, AudioChannelKind, FilterConfig, GlobalConfig, Profile, SceneConfig,
     SourceConfig, SourceKind, SourcePlacement, WindowClose,
@@ -12,6 +10,8 @@ use crate::notify::notify;
 use crate::profiles;
 use crate::secrets;
 use crate::tray::{TrayAction, TrayManager, TrayState};
+use camerino_audio::devices::{self, AudioDevice};
+use camerino_audio::mixer::{BROWSER_MONITOR_SOURCE, BROWSER_SINK};
 use gio::prelude::*;
 use gtk4::prelude::*;
 use libadwaita as adw;

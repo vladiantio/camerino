@@ -1,5 +1,5 @@
-use crate::audio::filter::BLOCK_SAMPLES;
-use crate::audio::mixer::AudioRing;
+use camerino_audio::filter::BLOCK_SAMPLES;
+use camerino_audio::mixer::AudioRing;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;

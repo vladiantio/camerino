@@ -6,8 +6,6 @@ pub mod rtmp;
 pub mod stinger;
 pub mod video_encoder;
 
-use crate::audio::filter::SAMPLE_RATE;
-use crate::audio::mixer::{AudioEngine, AudioRing, SceneAudioMix};
 use crate::bounds;
 use crate::config::{
     AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
@@ -18,6 +16,8 @@ use crate::engine::output::{
     OutputHandle, OutputKind, RecordingSink, SharedVideoEncoder, StreamSinkHandle,
 };
 use crate::engine::stinger::StingerRuntime;
+use camerino_audio::filter::SAMPLE_RATE;
+use camerino_audio::mixer::{AudioEngine, AudioRing, SceneAudioMix};
 use camerino_capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
 use camerino_capture::pw::PwCapture;
 use camerino_capture::v4l2 as camera_v4l2;

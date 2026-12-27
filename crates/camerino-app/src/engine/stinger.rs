@@ -1,6 +1,6 @@
-use crate::audio::filter::BLOCK_SAMPLES;
-use crate::audio::mixer::AudioRing;
 use crate::engine::media::{probe_duration_ms, MediaFrame};
+use camerino_audio::filter::BLOCK_SAMPLES;
+use camerino_audio::mixer::AudioRing;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};

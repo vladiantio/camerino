@@ -1,0 +1,13 @@
+[package]
+name = "camerino-audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PipeWire/Pulse capture, mixer and audio filters for Camerino"
+
+[dependencies]
+camerino-model = { path = "../camerino-model" }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

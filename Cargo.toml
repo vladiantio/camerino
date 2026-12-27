@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/camerino-app",
+    "crates/camerino-audio",
     "crates/camerino-capture",
     "crates/camerino-contracts",
     "crates/camerino-model",

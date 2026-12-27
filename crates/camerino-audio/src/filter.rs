@@ -1,4 +1,4 @@
-use crate::config::FilterConfig;
+use camerino_model::config::FilterConfig;
 use std::ffi::c_void;
 use std::ptr;
 

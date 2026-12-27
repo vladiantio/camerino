@@ -1,7 +1,9 @@
-use crate::audio::devices;
-use crate::audio::filter::{ChannelDsp, BLOCK_FRAMES, BLOCK_SAMPLES, SAMPLE_RATE};
-use crate::audio::pulse::{PulsePlayer, PulseRecorder};
-use crate::config::{AudioChannelConfig, AudioChannelKind, FilterConfig, Profile, SourceKind};
+use crate::devices;
+use crate::filter::{ChannelDsp, BLOCK_FRAMES, BLOCK_SAMPLES, SAMPLE_RATE};
+use crate::pulse::{PulsePlayer, PulseRecorder};
+use camerino_model::config::{
+    AudioChannelConfig, AudioChannelKind, FilterConfig, Profile, SourceKind,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -141,6 +143,12 @@ pub struct AudioEngine {
     thread: Option<JoinHandle<()>>,
     pub real_default_sink: Option<String>,
     pub real_default_source: Option<String>,
+}
+
+impl Default for AudioEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AudioEngine {
@@ -695,7 +703,7 @@ mod tests {
 
     #[test]
     fn scene_gate_follows_program_scene_and_transitions() {
-        use crate::config::{SceneConfig, SourceConfig, SourceKind, SourcePlacement};
+        use camerino_model::config::{SceneConfig, SourceConfig, SourceKind, SourcePlacement};
         let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let rest = SceneAudioMix {
             from: None,

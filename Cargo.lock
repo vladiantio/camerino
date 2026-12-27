@@ -140,6 +140,7 @@ dependencies = [
 name = "camerino-app"
 version = "0.1.0"
 dependencies = [
+ "camerino-audio",
  "camerino-capture",
  "camerino-contracts",
  "camerino-model",
@@ -159,6 +160,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "camerino-audio"
+version = "0.1.0"
+dependencies = [
+ "camerino-model",
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]
