@@ -2,8 +2,6 @@ use crate::config::{
     self, AudioChannelConfig, AudioChannelKind, FilterConfig, GlobalConfig, Profile, SceneConfig,
     SourceConfig, SourceKind, SourcePlacement, WindowClose,
 };
-use crate::engine::media::probe_video_size;
-use crate::engine::{Engine, EngineEvent};
 use crate::history::{History, HistoryStep};
 use crate::ipc::{ControlServer, Request, Response};
 use crate::notify::notify;
@@ -12,6 +10,8 @@ use crate::secrets;
 use crate::tray::{TrayAction, TrayManager, TrayState};
 use camerino_audio::devices::{self, AudioDevice};
 use camerino_audio::mixer::{BROWSER_MONITOR_SOURCE, BROWSER_SINK};
+use camerino_engine::media::probe_video_size;
+use camerino_engine::{Engine, EngineEvent};
 use gio::prelude::*;
 use gtk4::prelude::*;
 use libadwaita as adw;

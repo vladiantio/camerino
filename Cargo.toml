@@ -4,6 +4,7 @@ members = [
     "crates/camerino-audio",
     "crates/camerino-capture",
     "crates/camerino-contracts",
+    "crates/camerino-engine",
     "crates/camerino-model",
     "crates/camerino-output",
     "crates/camerino-render",

@@ -1,5 +1,4 @@
 mod app;
-mod engine;
 mod gui;
 mod ipc;
 mod metrics;

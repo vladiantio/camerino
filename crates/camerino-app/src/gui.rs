@@ -10,10 +10,10 @@ use crate::config::{
     ScaleFilter, ShadowConfig, ShadowKind, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign,
     WindowClose, MAX_X264_THREADS,
 };
-use crate::engine::{ExportedPreview, PreviewExportError};
 use crate::preview_snap::{self, PreviewRect, SnappedPreview};
 use crate::secrets;
 use camerino_capture::v4l2 as camera_v4l2;
+use camerino_engine::{ExportedPreview, PreviewExportError};
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;

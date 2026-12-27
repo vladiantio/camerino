@@ -1,20 +1,21 @@
+mod fps;
 pub mod media;
 pub mod stinger;
 
-use crate::bounds;
-use crate::config::{
-    AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
-    ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
-};
-use crate::engine::media::MediaRuntime;
-use crate::engine::stinger::StingerRuntime;
+use crate::media::MediaRuntime;
+use crate::stinger::StingerRuntime;
 use camerino_audio::filter::SAMPLE_RATE;
 use camerino_audio::mixer::{AudioEngine, AudioRing, SceneAudioMix};
 use camerino_capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
 use camerino_capture::pw::PwCapture;
 use camerino_capture::v4l2 as camera_v4l2;
 use camerino_contracts::frame::VideoFrame;
+use camerino_model::bounds;
 use camerino_model::config::YuvConversionSpec;
+use camerino_model::config::{
+    AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
+    ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
+};
 use camerino_output::output;
 use camerino_output::output::{
     OutputHandle, OutputKind, RecordingSink, SharedVideoEncoder, StreamSinkHandle,
@@ -556,7 +557,7 @@ pub struct Engine {
     preview_dirty: bool,
     program_target_fresh: bool,
     browser_seen: HashMap<String, u64>,
-    output_fps: crate::metrics::OutputFps,
+    output_fps: crate::fps::OutputFps,
     yuv_converters: HashMap<YuvConversionSpec, YuvFrameConverter>,
     gl: Rc<GlEngine>,
 }
@@ -830,7 +831,7 @@ impl Engine {
             preview_dirty: true,
             program_target_fresh: false,
             browser_seen: HashMap::new(),
-            output_fps: crate::metrics::OutputFps::default(),
+            output_fps: crate::fps::OutputFps::default(),
             yuv_converters: HashMap::new(),
             gl,
         };
@@ -3954,7 +3955,7 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
+    use camerino_model::config::{
         BoundsMode, ColorRange, ColorSpace, ScaleFilter, ShadowConfig, ShadowKind, SourcePlacement,
         StrokeAlign, TransitionsConfig,
     };

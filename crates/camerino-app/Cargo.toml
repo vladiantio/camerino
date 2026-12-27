@@ -13,6 +13,7 @@ path = "src/main.rs"
 camerino-audio = { path = "../camerino-audio" }
 camerino-capture = { path = "../camerino-capture" }
 camerino-contracts = { path = "../camerino-contracts" }
+camerino-engine = { path = "../camerino-engine" }
 camerino-model = { path = "../camerino-model" }
 camerino-output = { path = "../camerino-output" }
 camerino-render = { path = "../camerino-render" }

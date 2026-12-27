@@ -31,7 +31,7 @@ INTERNAL_DEPS = {
     "camerino-audio": {"camerino-model", "camerino-contracts"},
     "camerino-output": {"camerino-model", "camerino-contracts"},
     "camerino-web": {"camerino-model", "camerino-contracts"},
-    "camerino-engine": {"camerino-model", "camerino-contracts", "camerino-render"},
+    "camerino-engine": SERVICE_CRATES | {"camerino-model", "camerino-contracts"},
     "camerino-gui": {"camerino-model", "camerino-contracts"},
 }
 BUILD_SCRIPT_ALLOWED = SERVICE_CRATES

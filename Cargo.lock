@@ -143,6 +143,7 @@ dependencies = [
  "camerino-audio",
  "camerino-capture",
  "camerino-contracts",
+ "camerino-engine",
  "camerino-model",
  "camerino-output",
  "camerino-render",
@@ -183,6 +184,22 @@ dependencies = [
 [[package]]
 name = "camerino-contracts"
 version = "0.1.0"
+
+[[package]]
+name = "camerino-engine"
+version = "0.1.0"
+dependencies = [
+ "camerino-audio",
+ "camerino-capture",
+ "camerino-contracts",
+ "camerino-model",
+ "camerino-output",
+ "camerino-render",
+ "camerino-web",
+ "libc",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "camerino-model"

@@ -1,0 +1,18 @@
+[package]
+name = "camerino-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Scene orchestration, transitions, media/stinger playback and output sessions for Camerino"
+
+[dependencies]
+camerino-audio = { path = "../camerino-audio" }
+camerino-capture = { path = "../camerino-capture" }
+camerino-contracts = { path = "../camerino-contracts" }
+camerino-model = { path = "../camerino-model" }
+camerino-output = { path = "../camerino-output" }
+camerino-render = { path = "../camerino-render" }
+camerino-web = { path = "../camerino-web" }
+libc = "0.2"
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
