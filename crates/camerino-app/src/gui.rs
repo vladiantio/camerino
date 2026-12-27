@@ -3,7 +3,6 @@ use crate::app::{
     validate_scene_name, App,
 };
 use crate::bounds;
-use crate::capture::v4l2 as camera_v4l2;
 use crate::config::{
     self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, CameraFormat, ColorRange,
     ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput,
@@ -14,6 +13,7 @@ use crate::config::{
 use crate::engine::{ExportedPreview, PreviewExportError};
 use crate::preview_snap::{self, PreviewRect, SnappedPreview};
 use crate::secrets;
+use camerino_capture::v4l2 as camera_v4l2;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;

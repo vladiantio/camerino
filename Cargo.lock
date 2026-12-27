@@ -140,7 +140,7 @@ dependencies = [
 name = "camerino-app"
 version = "0.1.0"
 dependencies = [
- "ashpd",
+ "camerino-capture",
  "camerino-contracts",
  "camerino-model",
  "camerino-render",
@@ -159,6 +159,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "camerino-capture"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "cc",
+ "pkg-config",
+ "tokio",
 ]
 
 [[package]]

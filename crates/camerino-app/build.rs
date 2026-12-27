@@ -1,32 +1,18 @@
 fn main() {
-    let c_files = [
-        "src/audio/pulse.c",
-        "src/capture/pw_capture.c",
-        "src/capture/v4l2_camera.c",
-        "src/engine/video_encoder_shim.c",
-    ];
+    let c_files = ["src/audio/pulse.c", "src/engine/video_encoder_shim.c"];
     for f in c_files {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-changed=src/audio/pulse.h");
-    println!("cargo:rerun-if-changed=src/capture/v4l2_camera.h");
     println!("cargo:rerun-if-changed=src/engine/video_encoder_shim.h");
 
     let mut build = cc::Build::new();
     build.include("src/engine");
     build.include("src/audio");
-    build.include("src/capture");
     build.flag_if_supported("-Wno-unused-parameter");
     build.flag_if_supported("-O2");
 
-    for lib in [
-        "libpulse-simple",
-        "libpulse",
-        "libpipewire-0.3",
-        "libspa-0.2",
-        "ffnvcodec",
-        "x264",
-    ] {
+    for lib in ["libpulse-simple", "libpulse", "ffnvcodec", "x264"] {
         match pkg_config::Config::new().probe(lib) {
             Ok(lib) => {
                 for inc in lib.include_paths {

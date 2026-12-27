@@ -715,7 +715,7 @@ impl App {
     }
 
     pub fn list_cameras(&self) -> Vec<(u32, String, String, String)> {
-        crate::capture::pw::list_video_sources()
+        camerino_capture::pw::list_video_sources()
             .into_iter()
             .map(|n| {
                 (

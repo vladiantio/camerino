@@ -7,7 +7,7 @@ description = "ScreenCast portal, PipeWire and V4L2 capture backends for Camerin
 
 [dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [build-dependencies]
 cc = "1"

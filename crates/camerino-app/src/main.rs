@@ -1,6 +1,5 @@
 mod app;
 mod audio;
-mod capture;
 mod engine;
 mod gui;
 mod ipc;

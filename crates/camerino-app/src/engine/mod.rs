@@ -9,9 +9,6 @@ pub mod video_encoder;
 use crate::audio::filter::SAMPLE_RATE;
 use crate::audio::mixer::{AudioEngine, AudioRing, SceneAudioMix};
 use crate::bounds;
-use crate::capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
-use crate::capture::pw::PwCapture;
-use crate::capture::v4l2 as camera_v4l2;
 use crate::config::{
     AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
     ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
@@ -21,6 +18,9 @@ use crate::engine::output::{
     OutputHandle, OutputKind, RecordingSink, SharedVideoEncoder, StreamSinkHandle,
 };
 use crate::engine::stinger::StingerRuntime;
+use camerino_capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
+use camerino_capture::pw::PwCapture;
+use camerino_capture::v4l2 as camera_v4l2;
 use camerino_contracts::frame::VideoFrame;
 use camerino_model::config::YuvConversionSpec;
 use camerino_render::gl::{
@@ -1003,7 +1003,7 @@ impl Engine {
     }
 
     fn camera_device_path(node_id: u32, node_name: &str) -> Option<String> {
-        let nodes = crate::capture::pw::list_video_sources();
+        let nodes = camerino_capture::pw::list_video_sources();
         if !node_name.is_empty() {
             if let Some(node) = nodes.iter().find(|n| n.name_string() == node_name) {
                 let path = node.path_string();
