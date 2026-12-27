@@ -1010,6 +1010,206 @@ fn attach_row(grid: &gtk4::Grid, row: i32, label: &str, widget: &impl IsA<gtk4::
     grid.attach(widget, 1, row, 1, 1);
 }
 
+fn parse_hex_color_rgba(text: &str) -> Option<gtk4::gdk::RGBA> {
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if digits.len() != 6 && digits.len() != 8 {
+        return None;
+    }
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&digits[range], 16).ok();
+    let r = channel(0..2)?;
+    let g = channel(2..4)?;
+    let b = channel(4..6)?;
+    let a = if digits.len() == 8 {
+        channel(6..8)?
+    } else {
+        255
+    };
+    Some(rgba_from_rgb([r, g, b, a]))
+}
+
+fn rgba_from_rgb([r, g, b, a]: [u8; 4]) -> gtk4::gdk::RGBA {
+    gtk4::gdk::RGBA::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        f32::from(a) / 255.0,
+    )
+}
+
+fn format_hex_color(color: &gtk4::gdk::RGBA) -> String {
+    fn byte(value: f32) -> u8 {
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+    let r = byte(color.red());
+    let g = byte(color.green());
+    let b = byte(color.blue());
+    let a = byte(color.alpha());
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
+type ColorApply = Rc<dyn Fn(&str, bool)>;
+
+/// Pair of a native GTK color picker button and an editable hex Entry that stay
+/// synchronized. `apply` receives the canonical lowercase hex color and whether the
+/// change should start a discrete Undo step (picker confirmation) or coalesce (typing).
+fn color_picker_field<F>(
+    initial: &str,
+    button_tooltip: &str,
+    sensitive: bool,
+    app_rc: &Rc<RefCell<App>>,
+    apply: F,
+) -> gtk4::Box
+where
+    F: Fn(&mut App, &str, bool) + 'static,
+{
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let dialog = gtk4::ColorDialog::builder()
+        .title("Choose Color")
+        .modal(true)
+        .with_alpha(true)
+        .build();
+    let button = gtk4::ColorDialogButton::new(Some(dialog));
+    button.set_tooltip_text(Some(button_tooltip));
+    button.set_sensitive(sensitive);
+    button.set_valign(gtk4::Align::Center);
+    let entry = gtk4::Entry::new();
+    entry.set_text(initial);
+    entry.set_placeholder_text(Some("#RRGGBB"));
+    entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
+    entry.set_hexpand(true);
+    entry.set_sensitive(sensitive);
+    row.append(&button);
+    row.append(&entry);
+
+    let parsed_initial = parse_hex_color_rgba(initial);
+    let initial_valid = parsed_initial.is_some();
+    let initial_rgba = parsed_initial
+        .unwrap_or_else(|| rgba_from_rgb(crate::engine::render_util::color_to_rgb(initial)));
+    button.set_rgba(&initial_rgba);
+    if !initial_valid {
+        entry.add_css_class("field-error");
+    }
+
+    let syncing_entry = Rc::new(Cell::new(false));
+    let setting_swatch = Rc::new(Cell::new(false));
+    let edited = Rc::new(Cell::new(false));
+    let stored = Rc::new(RefCell::new(initial.to_string()));
+
+    let apply_color: ColorApply = {
+        let app_rc = app_rc.clone();
+        let stored = stored.clone();
+        Rc::new(move |color: &str, discrete: bool| {
+            if stored.borrow().as_str() == color {
+                return;
+            }
+            let mut app = app_rc.borrow_mut();
+            apply(&mut app, color, discrete);
+            *stored.borrow_mut() = color.to_string();
+        })
+    };
+
+    {
+        let syncing_entry = syncing_entry.clone();
+        let setting_swatch = setting_swatch.clone();
+        let edited = edited.clone();
+        let button = button.clone();
+        let apply_color = apply_color.clone();
+        entry.connect_changed(move |entry| {
+            if syncing_entry.get() {
+                return;
+            }
+            edited.set(true);
+            let text = entry.text();
+            match parse_hex_color_rgba(&text) {
+                Some(rgba) => {
+                    entry.remove_css_class("field-error");
+                    setting_swatch.set(true);
+                    button.set_rgba(&rgba);
+                    setting_swatch.set(false);
+                    let canonical = format_hex_color(&rgba);
+                    apply_color(&canonical, false);
+                }
+                None => {
+                    entry.add_css_class("field-error");
+                }
+            }
+        });
+    }
+
+    {
+        let syncing_entry = syncing_entry.clone();
+        let setting_swatch = setting_swatch.clone();
+        let edited = edited.clone();
+        let entry = entry.clone();
+        let apply_color = apply_color.clone();
+        button.connect_rgba_notify(move |button| {
+            if setting_swatch.get() {
+                return;
+            }
+            let canonical = format_hex_color(&button.rgba());
+            syncing_entry.set(true);
+            entry.set_text(&canonical);
+            entry.remove_css_class("field-error");
+            syncing_entry.set(false);
+            edited.set(false);
+            apply_color(&canonical, true);
+        });
+    }
+
+    let finish_entry: Rc<dyn Fn()> = {
+        let entry = entry.clone();
+        let syncing_entry = syncing_entry.clone();
+        let edited = edited.clone();
+        let stored = stored.clone();
+        Rc::new(move || {
+            if !edited.replace(false) {
+                return;
+            }
+            let text = entry.text();
+            match parse_hex_color_rgba(&text) {
+                Some(rgba) => {
+                    let canonical = format_hex_color(&rgba);
+                    syncing_entry.set(true);
+                    entry.set_text(&canonical);
+                    syncing_entry.set(false);
+                    entry.remove_css_class("field-error");
+                }
+                None => {
+                    let restore = stored.borrow().clone();
+                    syncing_entry.set(true);
+                    entry.set_text(&restore);
+                    syncing_entry.set(false);
+                    if parse_hex_color_rgba(&restore).is_none() {
+                        entry.add_css_class("field-error");
+                    } else {
+                        entry.remove_css_class("field-error");
+                    }
+                }
+            }
+        })
+    };
+    {
+        let finish_entry = finish_entry.clone();
+        entry.connect_activate(move |_| finish_entry());
+    }
+    {
+        let finish_entry = finish_entry.clone();
+        let focus = gtk4::EventControllerFocus::new();
+        focus.connect_leave(move |_| finish_entry());
+        entry.add_controller(focus);
+    }
+    break_coalesce_on_focus_leave(&entry, app_rc);
+    row
+}
+
 fn spin_new(min: f64, max: f64, step: f64, digits: u32) -> gtk4::SpinButton {
     let s = gtk4::SpinButton::with_range(min, max, step);
     s.set_digits(digits);
@@ -2040,24 +2240,27 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 glib::Propagation::Proceed
             });
         }
-        let fill_color_entry = gtk4::Entry::new();
-        fill_color_entry.set_text(&placement.fill_color);
-        fill_color_entry.set_placeholder_text(Some("#RRGGBB"));
-        fill_color_entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
-        fill_color_entry.set_sensitive(placement.fill_enabled);
-        attach_row(&fill_grid, 1, "Color", &fill_color_entry);
-        break_coalesce_on_focus_leave(&fill_color_entry, app_rc);
-        {
-            let app_rc = app_rc.clone();
-            let id = id.clone();
-            fill_color_entry.connect_changed(move |entry| {
-                let color = entry.text().to_string();
-                let mut app = app_rc.borrow_mut();
-                update_placement(&mut app, &id, |p| p.fill_color = color);
-                let key = format!("fill-color:{}:{id}", app.editor_scene_id());
-                app.apply_live("Change Fill Color", Some(&key));
-            });
-        }
+        let fill_color_field = color_picker_field(
+            &placement.fill_color,
+            "Fill color",
+            placement.fill_enabled,
+            app_rc,
+            {
+                let id = id.clone();
+                move |app, color, discrete| {
+                    if update_placement(app, &id, |p| p.fill_color = color.to_string()) {
+                        let label = "Change Fill Color";
+                        if discrete {
+                            app.apply_live(label, None);
+                        } else {
+                            let key = format!("fill-color:{}:{id}", app.editor_scene_id());
+                            app.apply_live(label, Some(&key));
+                        }
+                    }
+                }
+            },
+        );
+        attach_row(&fill_grid, 1, "Color", &fill_color_field);
         ui.inspector_box.append(&fill_grid);
     }
 
@@ -2083,24 +2286,27 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             glib::Propagation::Proceed
         });
     }
-    let stroke_color_entry = gtk4::Entry::new();
-    stroke_color_entry.set_text(&placement.stroke_color);
-    stroke_color_entry.set_placeholder_text(Some("#RRGGBB"));
-    stroke_color_entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
-    stroke_color_entry.set_sensitive(placement.stroke_enabled);
-    attach_row(&stroke_grid, 1, "Color", &stroke_color_entry);
-    break_coalesce_on_focus_leave(&stroke_color_entry, app_rc);
-    {
-        let app_rc = app_rc.clone();
-        let id = id.clone();
-        stroke_color_entry.connect_changed(move |entry| {
-            let color = entry.text().to_string();
-            let mut app = app_rc.borrow_mut();
-            update_placement(&mut app, &id, |p| p.stroke_color = color);
-            let key = format!("stroke-color:{}:{id}", app.editor_scene_id());
-            app.apply_live("Change Stroke Color", Some(&key));
-        });
-    }
+    let stroke_color_field = color_picker_field(
+        &placement.stroke_color,
+        "Stroke color",
+        placement.stroke_enabled,
+        app_rc,
+        {
+            let id = id.clone();
+            move |app, color, discrete| {
+                if update_placement(app, &id, |p| p.stroke_color = color.to_string()) {
+                    let label = "Change Stroke Color";
+                    if discrete {
+                        app.apply_live(label, None);
+                    } else {
+                        let key = format!("stroke-color:{}:{id}", app.editor_scene_id());
+                        app.apply_live(label, Some(&key));
+                    }
+                }
+            }
+        },
+    );
+    attach_row(&stroke_grid, 1, "Color", &stroke_color_field);
     let stroke_width_spin = spin_new(0.1, 500.0, 0.1, 1);
     let stroke_width_display = if placement.stroke_width.is_finite() {
         placement.stroke_width.clamp(0.1, 500.0)
@@ -2312,28 +2518,26 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         }
 
         let grid = helper_grid();
-        let color_entry = gtk4::Entry::new();
-        color_entry.set_text(&shadow.color);
-        color_entry.set_placeholder_text(Some("#RRGGBB"));
-        color_entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
-        color_entry.set_sensitive(shadow.enabled);
-        attach_row(&grid, 0, "Color", &color_entry);
-        break_coalesce_on_focus_leave(&color_entry, app_rc);
-        {
-            let app_rc = app_rc.clone();
-            let id = id.clone();
-            color_entry.connect_changed(move |entry| {
-                let color = entry.text().to_string();
-                let mut app = app_rc.borrow_mut();
-                update_placement(&mut app, &id, |p| {
-                    if let Some(shadow) = p.shadows.get_mut(idx) {
-                        shadow.color = color;
+        let shadow_color_field =
+            color_picker_field(&shadow.color, "Shadow color", shadow.enabled, app_rc, {
+                let id = id.clone();
+                move |app, color, discrete| {
+                    if update_placement(app, &id, |p| {
+                        if let Some(shadow) = p.shadows.get_mut(idx) {
+                            shadow.color = color.to_string();
+                        }
+                    }) {
+                        let label = "Change Shadow Color";
+                        if discrete {
+                            app.apply_live(label, None);
+                        } else {
+                            let key = format!("shadow-color:{}:{id}:{idx}", app.editor_scene_id());
+                            app.apply_live(label, Some(&key));
+                        }
                     }
-                });
-                let key = format!("shadow-color:{}:{id}:{idx}", app.editor_scene_id());
-                app.apply_live("Change Shadow Color", Some(&key));
+                }
             });
-        }
+        attach_row(&grid, 0, "Color", &shadow_color_field);
 
         let offset_x_spin = spin_new(-2000.0, 2000.0, 1.0, 1);
         offset_x_spin.set_value(clamped_spin_value(shadow.offset_x, -2000.0, 2000.0, 0.0));
@@ -2416,26 +2620,24 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     match &src.kind {
         SourceKind::SolidColor { color } => {
             let grid = helper_grid();
-            let entry = gtk4::Entry::new();
-            entry.set_text(color);
-            entry.set_placeholder_text(Some("#RRGGBB"));
-            attach_row(&grid, 0, "Color", &entry);
-            break_coalesce_on_focus_leave(&entry, app_rc);
-            {
-                let app_rc = app_rc.clone();
+            let color_field = color_picker_field(color, "Solid Color", true, app_rc, {
                 let id = id.clone();
-                entry.connect_changed(move |e| {
-                    let c = e.text().to_string();
-                    let mut app = app_rc.borrow_mut();
+                move |app, value, discrete| {
                     if let Some(src) = app.profile.source_mut(&id) {
                         if let SourceKind::SolidColor { color } = &mut src.kind {
-                            *color = c.clone();
+                            *color = value.to_string();
                         }
                     }
-                    let key = format!("solid-color:{id}");
-                    app.apply_live("Change Source Color", Some(&key));
-                });
-            }
+                    let label = "Change Source Color";
+                    if discrete {
+                        app.apply_live(label, None);
+                    } else {
+                        let key = format!("solid-color:{id}");
+                        app.apply_live(label, Some(&key));
+                    }
+                }
+            });
+            attach_row(&grid, 0, "Color", &color_field);
             ui.inspector_box.append(&grid);
         }
         SourceKind::Text {
@@ -2455,16 +2657,30 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             let size_spin = spin_new(4.0, 400.0, 1.0, 0);
             size_spin.set_value(*font_size as f64);
             attach_row(&grid, 2, "Size", &size_spin);
-            let color_entry = gtk4::Entry::new();
-            color_entry.set_text(color);
-            attach_row(&grid, 3, "Color", &color_entry);
+            let color_field = color_picker_field(color, "Text color", true, app_rc, {
+                let id = id.clone();
+                move |app, value, discrete| {
+                    if let Some(src) = app.profile.source_mut(&id) {
+                        if let SourceKind::Text { color, .. } = &mut src.kind {
+                            *color = value.to_string();
+                        }
+                    }
+                    let label = "Change Text Color";
+                    if discrete {
+                        app.apply_live(label, None);
+                    } else {
+                        let key = format!("text-color:{id}");
+                        app.apply_live(label, Some(&key));
+                    }
+                }
+            });
+            attach_row(&grid, 3, "Color", &color_field);
             let wrap_spin = spin_new(0.0, 8000.0, 10.0, 0);
             wrap_spin.set_value(*max_width as f64);
             attach_row(&grid, 4, "Wrap width", &wrap_spin);
             for (kind_field, widget) in [
                 (0, text_entry.clone().upcast::<gtk4::Widget>()),
                 (1, fam_entry.clone().upcast::<gtk4::Widget>()),
-                (3, color_entry.clone().upcast::<gtk4::Widget>()),
             ] {
                 break_coalesce_on_focus_leave(&widget, app_rc);
                 let _ = widget;
@@ -2484,7 +2700,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                             app.apply_live("Edit Text", Some(&key));
                         });
                     }
-                    1 => {
+                    _ => {
                         fam_entry.connect_changed(move |e| {
                             let v = e.text().to_string();
                             let mut app = app_rc.borrow_mut();
@@ -2495,19 +2711,6 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                             }
                             let key = format!("text-font:{id}");
                             app.apply_live("Edit Text Font", Some(&key));
-                        });
-                    }
-                    _ => {
-                        color_entry.connect_changed(move |e| {
-                            let v = e.text().to_string();
-                            let mut app = app_rc.borrow_mut();
-                            if let Some(src) = app.profile.source_mut(&id) {
-                                if let SourceKind::Text { color, .. } = &mut src.kind {
-                                    *color = v.clone();
-                                }
-                            }
-                            let key = format!("text-color:{id}");
-                            app.apply_live("Change Text Color", Some(&key));
                         });
                     }
                 }
@@ -7074,6 +7277,24 @@ mod tests {
 
     fn approx_ms(d: Duration, expected: f64) {
         assert!((d.as_secs_f64() * 1000.0 - expected).abs() < 0.01);
+    }
+
+    #[test]
+    fn hex_color_parse_and_canonical_format_roundtrip() {
+        assert!(parse_hex_color_rgba("").is_none());
+        assert!(parse_hex_color_rgba("#fff").is_none());
+        assert!(parse_hex_color_rgba("red").is_none());
+        assert!(parse_hex_color_rgba("#12345g").is_none());
+        assert!(parse_hex_color_rgba("#1234567").is_none());
+
+        let opaque = parse_hex_color_rgba("#204A87").unwrap();
+        assert_eq!(format_hex_color(&opaque), "#204a87");
+        let no_hash = parse_hex_color_rgba(" 204A87 ").unwrap();
+        assert_eq!(format_hex_color(&no_hash), "#204a87");
+        let translucent = parse_hex_color_rgba("#11223380").unwrap();
+        assert_eq!(format_hex_color(&translucent), "#11223380");
+        let opaque_alpha = parse_hex_color_rgba("#112233ff").unwrap();
+        assert_eq!(format_hex_color(&opaque_alpha), "#112233");
     }
 
     #[test]
