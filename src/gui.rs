@@ -597,6 +597,21 @@ fn prompt_text_validated<V, F>(
     entry.select_region(0, -1);
 }
 
+fn source_icon_name(kind: &SourceKind) -> &'static str {
+    match kind {
+        SourceKind::SolidColor { .. } => "applications-graphics-symbolic",
+        SourceKind::Text { .. } => "text-x-generic-symbolic",
+        SourceKind::Image { .. } => "image-x-generic-symbolic",
+        SourceKind::Media { .. } => "video-x-generic-symbolic",
+        SourceKind::Browser { .. } => "web-browser-symbolic",
+        SourceKind::Monitor { .. } => "video-display-symbolic",
+        SourceKind::Window { .. } => "window-new-symbolic",
+        SourceKind::Camera { .. } => "camera-web-symbolic",
+        SourceKind::AudioInput { .. } => "audio-input-microphone-symbolic",
+        SourceKind::AudioOutput { .. } => "audio-speakers-symbolic",
+    }
+}
+
 fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     let (profile, preview_id, program_id, selected_source_now) = {
         let app = app_rc.borrow();
@@ -646,15 +661,13 @@ fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             row_box.set_margin_start(8);
             row_box.set_margin_end(8);
             let is_audio = src.kind.is_audio();
-            if is_audio {
-                let icon_name = match src.kind {
-                    SourceKind::AudioInput { .. } => "audio-input-microphone-symbolic",
-                    _ => "audio-speakers-symbolic",
-                };
-                let icon = gtk4::Image::from_icon_name(icon_name);
-                icon.set_valign(gtk4::Align::Center);
-                row_box.append(&icon);
+            let icon = gtk4::Image::from_icon_name(source_icon_name(&src.kind));
+            icon.set_pixel_size(16);
+            icon.set_valign(gtk4::Align::Center);
+            if !placement.visible {
+                icon.add_css_class("dim-label");
             }
+            row_box.append(&icon);
             let label = gtk4::Label::new(Some(&src.name));
             label.set_xalign(0.0);
             label.set_hexpand(true);
