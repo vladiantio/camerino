@@ -2017,47 +2017,49 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     }
     ui.inspector_box.append(&filter_grid);
 
-    // Fill
-    let fill_title = gtk4::Label::new(Some("Fill"));
-    fill_title.set_xalign(0.0);
-    fill_title.add_css_class("dim-label");
-    ui.inspector_box.append(&fill_title);
-    let fill_grid = helper_grid();
-    let fill_switch = gtk4::Switch::new();
-    fill_switch.set_active(placement.fill_enabled);
-    fill_switch.set_halign(gtk4::Align::Start);
-    fill_switch.set_tooltip_text(Some("Paint a solid color behind the source content"));
-    attach_row(&fill_grid, 0, "Enabled", &fill_switch);
-    {
-        let app_rc = app_rc.clone();
-        let id = id.clone();
-        fill_switch.connect_state_set(move |_, active| {
-            let mut app = app_rc.borrow_mut();
-            if update_placement(&mut app, &id, |p| p.fill_enabled = active) {
-                app.commit_profile("Toggle Fill");
-            }
-            glib::Propagation::Proceed
-        });
+    // Fill (Solid Color content is its own uniform color, so Fill does not apply)
+    if !matches!(&src.kind, SourceKind::SolidColor { .. }) {
+        let fill_title = gtk4::Label::new(Some("Fill"));
+        fill_title.set_xalign(0.0);
+        fill_title.add_css_class("dim-label");
+        ui.inspector_box.append(&fill_title);
+        let fill_grid = helper_grid();
+        let fill_switch = gtk4::Switch::new();
+        fill_switch.set_active(placement.fill_enabled);
+        fill_switch.set_halign(gtk4::Align::Start);
+        fill_switch.set_tooltip_text(Some("Paint a solid color behind the source content"));
+        attach_row(&fill_grid, 0, "Enabled", &fill_switch);
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            fill_switch.connect_state_set(move |_, active| {
+                let mut app = app_rc.borrow_mut();
+                if update_placement(&mut app, &id, |p| p.fill_enabled = active) {
+                    app.commit_profile("Toggle Fill");
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        let fill_color_entry = gtk4::Entry::new();
+        fill_color_entry.set_text(&placement.fill_color);
+        fill_color_entry.set_placeholder_text(Some("#RRGGBB"));
+        fill_color_entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
+        fill_color_entry.set_sensitive(placement.fill_enabled);
+        attach_row(&fill_grid, 1, "Color", &fill_color_entry);
+        break_coalesce_on_focus_leave(&fill_color_entry, app_rc);
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            fill_color_entry.connect_changed(move |entry| {
+                let color = entry.text().to_string();
+                let mut app = app_rc.borrow_mut();
+                update_placement(&mut app, &id, |p| p.fill_color = color);
+                let key = format!("fill-color:{}:{id}", app.editor_scene_id());
+                app.apply_live("Change Fill Color", Some(&key));
+            });
+        }
+        ui.inspector_box.append(&fill_grid);
     }
-    let fill_color_entry = gtk4::Entry::new();
-    fill_color_entry.set_text(&placement.fill_color);
-    fill_color_entry.set_placeholder_text(Some("#RRGGBB"));
-    fill_color_entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
-    fill_color_entry.set_sensitive(placement.fill_enabled);
-    attach_row(&fill_grid, 1, "Color", &fill_color_entry);
-    break_coalesce_on_focus_leave(&fill_color_entry, app_rc);
-    {
-        let app_rc = app_rc.clone();
-        let id = id.clone();
-        fill_color_entry.connect_changed(move |entry| {
-            let color = entry.text().to_string();
-            let mut app = app_rc.borrow_mut();
-            update_placement(&mut app, &id, |p| p.fill_color = color);
-            let key = format!("fill-color:{}:{id}", app.editor_scene_id());
-            app.apply_live("Change Fill Color", Some(&key));
-        });
-    }
-    ui.inspector_box.append(&fill_grid);
 
     // Stroke
     let stroke_title = gtk4::Label::new(Some("Stroke"));

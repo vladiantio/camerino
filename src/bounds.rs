@@ -93,14 +93,22 @@ pub fn decoration_frame(placement: &SourcePlacement) -> Option<Rect> {
     }
 }
 
+/// Whether the Fill layer applies to a Source kind. Solid Color paints its own
+/// uniform color as content, so it has no separate Fill.
+pub fn fill_applies(kind: Option<&SourceKind>) -> bool {
+    !matches!(kind, Some(SourceKind::SolidColor { .. }))
+}
+
 /// Silhouette used by Outer and Inner shadows: the Placement Frame when Fill or
-/// Stroke is enabled, otherwise the visible content rectangle. Returns `None`
-/// when nothing is painted, so no shadow is cast.
+/// Stroke is enabled, otherwise the visible content rectangle. Fill does not
+/// apply to Solid Color. Returns `None` when nothing is painted, so no shadow
+/// is cast.
 pub fn shadow_silhouette(
     placement: &SourcePlacement,
     visible_content: Option<Rect>,
+    kind: Option<&SourceKind>,
 ) -> Option<Rect> {
-    if placement.fill_enabled || placement.stroke_enabled {
+    if (placement.fill_enabled && fill_applies(kind)) || placement.stroke_enabled {
         decoration_frame(placement)
     } else {
         visible_content.filter(|rect| {
@@ -858,16 +866,38 @@ h = 200.0
             w: 400.0,
             h: 300.0,
         };
-        assert_eq!(shadow_silhouette(&p, Some(content)), Some(content));
-        assert_eq!(shadow_silhouette(&p, None), None);
+        let kind = image_kind();
+        assert_eq!(
+            shadow_silhouette(&p, Some(content), Some(&kind)),
+            Some(content)
+        );
+        assert_eq!(shadow_silhouette(&p, None, Some(&kind)), None);
 
         p.fill_enabled = true;
         let frame = decoration_frame(&p).unwrap();
-        assert_eq!(shadow_silhouette(&p, Some(content)), Some(frame));
+        assert_eq!(
+            shadow_silhouette(&p, Some(content), Some(&kind)),
+            Some(frame)
+        );
+
+        let solid = SourceKind::SolidColor {
+            color: "#000000".into(),
+        };
+        assert_eq!(
+            shadow_silhouette(&p, Some(content), Some(&solid)),
+            Some(content)
+        );
 
         p.fill_enabled = false;
         p.stroke_enabled = true;
-        assert_eq!(shadow_silhouette(&p, Some(content)), Some(frame));
+        assert_eq!(
+            shadow_silhouette(&p, Some(content), Some(&kind)),
+            Some(frame)
+        );
+        assert_eq!(
+            shadow_silhouette(&p, Some(content), Some(&solid)),
+            Some(frame)
+        );
 
         p.stroke_enabled = false;
         p.w = 0.0;
@@ -879,7 +909,8 @@ h = 200.0
                     y: 0.0,
                     w: 0.0,
                     h: 10.0,
-                })
+                }),
+                Some(&kind)
             ),
             None
         );

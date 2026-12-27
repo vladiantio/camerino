@@ -3674,11 +3674,12 @@ impl Engine {
                 .profile
                 .source(&placement.source_id)
                 .map(|source| &source.kind);
+            let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
             let content_visible = self
                 .sources
                 .get(&placement.source_id)
                 .and_then(|rt| placement_visible_content_rect(rt, placement, kind));
-            let silhouette = bounds::shadow_silhouette(placement, content_visible);
+            let silhouette = bounds::shadow_silhouette(placement, content_visible, kind);
             let shadow_radius =
                 silhouette.map(|rect| bounds::clamped_corner_radius(placement.corner_radius, rect));
             if let (Some(silhouette), Some(radius)) = (silhouette, shadow_radius) {
@@ -3691,7 +3692,7 @@ impl Engine {
                 }
             }
             let frame = bounds::decoration_frame(placement);
-            if placement.fill_enabled {
+            if placement.fill_enabled && !solid {
                 if let Some(frame) = frame {
                     let [r, g, b, a] = color_to_rgb(&placement.fill_color);
                     let radius = bounds::clamped_corner_radius(placement.corner_radius, frame);
@@ -3711,7 +3712,6 @@ impl Engine {
                 }
             }
             if let Some(rt) = self.sources.get(&placement.source_id) {
-                let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
                 match &rt.texture {
                     SourceTexture::None => {}
                     SourceTexture::Texture {
@@ -3959,7 +3959,7 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use crate::config::{
-        ColorRange, ColorSpace, ScaleFilter, ShadowConfig, ShadowKind, SourcePlacement,
+        BoundsMode, ColorRange, ColorSpace, ScaleFilter, ShadowConfig, ShadowKind, SourcePlacement,
         StrokeAlign, TransitionsConfig,
     };
 
@@ -4526,7 +4526,7 @@ mod tests {
     }
 
     #[test]
-    fn render_scene_rounds_content_fill_and_stroke_corners() {
+    fn render_scene_rounds_solid_color_content_and_stroke_corners() {
         let _gl_guard = gl_test_lock();
         let mut profile = Profile::default();
         profile.canvas.width = 160;
@@ -4543,8 +4543,6 @@ mod tests {
         placement.y = 10.0;
         placement.w = 80.0;
         placement.h = 60.0;
-        placement.fill_enabled = true;
-        placement.fill_color = "#ff0000".into();
         placement.stroke_enabled = true;
         placement.stroke_color = "#0000ff".into();
         placement.stroke_width = 10.0;
@@ -4583,6 +4581,55 @@ mod tests {
         assert!(
             inner[1] > 240 && inner[0] < 15 && inner[2] < 15,
             "content missing inside rounded corner {inner:?}"
+        );
+    }
+
+    #[test]
+    fn render_scene_ignores_fill_for_solid_color() {
+        let _gl_guard = gl_test_lock();
+        let mut profile = Profile::default();
+        profile.canvas.width = 160;
+        profile.canvas.height = 90;
+        profile.canvas.fps = 30;
+        let kind = SourceKind::SolidColor {
+            color: "#00ff00".into(),
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Green", kind.clone()));
+        let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+        placement.x = 20.0;
+        placement.y = 10.0;
+        placement.w = 80.0;
+        placement.h = 60.0;
+        placement.bounds_mode = BoundsMode::Fit;
+        placement.bounds_w = 80.0;
+        placement.bounds_h = 80.0;
+        placement.fill_enabled = true;
+        placement.fill_color = "#ff0000".into();
+        profile.scenes[0].placements.push(placement);
+        let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+            return;
+        };
+        let scene = engine.profile.scenes[0].clone();
+        let dst = engine.gl.target_new(160, 90);
+        engine.gl.make_current();
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 160 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let content = pixel(60, 50);
+        assert!(
+            content[1] > 240 && content[0] < 15,
+            "solid color content missing {content:?}"
+        );
+        let padding = pixel(60, 12);
+        assert!(
+            padding[0] < 15 && padding[1] < 15 && padding[2] < 15,
+            "fill should be ignored for Solid Color {padding:?}"
         );
     }
 

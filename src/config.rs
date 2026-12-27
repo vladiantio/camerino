@@ -1,4 +1,5 @@
 use crate::secrets::{self, SecretStore};
+use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -1476,7 +1477,7 @@ impl Default for StreamConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(from = "ProfileDe")]
 pub struct Profile {
     #[serde(default)]
@@ -1525,6 +1526,123 @@ impl Default for Profile {
             recording: RecordingConfig::default(),
             stream: StreamConfig::default(),
         }
+    }
+}
+
+fn solid_color_source_ids(sources: &[SourceConfig]) -> HashSet<String> {
+    sources
+        .iter()
+        .filter(|source| matches!(source.kind, SourceKind::SolidColor { .. }))
+        .map(|source| source.id.clone())
+        .collect()
+}
+
+impl Serialize for Profile {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let solid_sources = solid_color_source_ids(&self.sources);
+        let scenes: Vec<SceneSer<'_>> = self
+            .scenes
+            .iter()
+            .map(|scene| SceneSer {
+                id: &scene.id,
+                name: &scene.name,
+                placements: scene
+                    .placements
+                    .iter()
+                    .map(|placement| PlacementSer {
+                        placement,
+                        include_fill: !solid_sources.contains(&placement.source_id),
+                    })
+                    .collect(),
+            })
+            .collect();
+        ProfileSer {
+            sources: &self.sources,
+            canvas: &self.canvas,
+            studio_mode: self.studio_mode,
+            scenes,
+            audio_channels: &self.audio_channels,
+            master_volume: self.master_volume,
+            master_muted: self.master_muted,
+            color_space: self.color_space,
+            color_range: self.color_range,
+            transitions: &self.transitions,
+            recording: &self.recording,
+            stream: &self.stream,
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Serialize)]
+struct ProfileSer<'a> {
+    sources: &'a [SourceConfig],
+    canvas: &'a CanvasConfig,
+    studio_mode: bool,
+    scenes: Vec<SceneSer<'a>>,
+    audio_channels: &'a [AudioChannelConfig],
+    master_volume: f32,
+    master_muted: bool,
+    color_space: ColorSpace,
+    color_range: ColorRange,
+    transitions: &'a TransitionsConfig,
+    recording: &'a RecordingConfig,
+    stream: &'a StreamConfig,
+}
+
+#[derive(Serialize)]
+struct SceneSer<'a> {
+    id: &'a str,
+    name: &'a str,
+    placements: Vec<PlacementSer<'a>>,
+}
+
+struct PlacementSer<'a> {
+    placement: &'a SourcePlacement,
+    include_fill: bool,
+}
+
+impl Serialize for PlacementSer<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let placement = self.placement;
+        let field_count = if self.include_fill { 27 } else { 25 };
+        let mut state = serializer.serialize_struct("SourcePlacement", field_count)?;
+        state.serialize_field("source_id", &placement.source_id)?;
+        state.serialize_field("visible", &placement.visible)?;
+        state.serialize_field("locked", &placement.locked)?;
+        state.serialize_field("x", &placement.x)?;
+        state.serialize_field("y", &placement.y)?;
+        state.serialize_field("w", &placement.w)?;
+        state.serialize_field("h", &placement.h)?;
+        state.serialize_field("crop_left", &placement.crop_left)?;
+        state.serialize_field("crop_top", &placement.crop_top)?;
+        state.serialize_field("crop_right", &placement.crop_right)?;
+        state.serialize_field("crop_bottom", &placement.crop_bottom)?;
+        state.serialize_field("opacity", &placement.opacity)?;
+        state.serialize_field("scale_filter", &placement.scale_filter)?;
+        state.serialize_field("bounds_mode", &placement.bounds_mode)?;
+        state.serialize_field("bounds_align_x", &placement.bounds_align_x)?;
+        state.serialize_field("bounds_align_y", &placement.bounds_align_y)?;
+        state.serialize_field("bounds_w", &placement.bounds_w)?;
+        state.serialize_field("bounds_h", &placement.bounds_h)?;
+        state.serialize_field("crop_to_bounds", &placement.crop_to_bounds)?;
+        if self.include_fill {
+            state.serialize_field("fill_enabled", &placement.fill_enabled)?;
+            state.serialize_field("fill_color", &placement.fill_color)?;
+        }
+        state.serialize_field("stroke_enabled", &placement.stroke_enabled)?;
+        state.serialize_field("stroke_color", &placement.stroke_color)?;
+        state.serialize_field("stroke_width", &placement.stroke_width)?;
+        state.serialize_field("stroke_align", &placement.stroke_align)?;
+        state.serialize_field("corner_radius", &placement.corner_radius)?;
+        state.serialize_field("shadows", &placement.shadows)?;
+        state.end()
     }
 }
 
@@ -1890,12 +2008,17 @@ impl Profile {
         let mut seen_sources = HashSet::new();
         self.sources.retain(|s| seen_sources.insert(s.id.clone()));
         let source_ids: HashSet<String> = self.sources.iter().map(|s| s.id.clone()).collect();
+        let solid_sources = solid_color_source_ids(&self.sources);
         for scene in &mut self.scenes {
             let mut seen_in_scene = HashSet::new();
             scene.placements.retain(|p| {
                 source_ids.contains(&p.source_id) && seen_in_scene.insert(p.source_id.clone())
             });
             for placement in &mut scene.placements {
+                if solid_sources.contains(&placement.source_id) {
+                    placement.fill_enabled = false;
+                    placement.fill_color = default_placement_color();
+                }
                 if placement.bounds_mode.is_active() {
                     if !(placement.bounds_w.is_finite() && placement.bounds_w > 0.0) {
                         placement.bounds_w = if placement.w.is_finite() && placement.w > 0.0 {
@@ -3211,6 +3334,72 @@ h = 360.0
         assert!(text.contains("stroke_align = \"outside\""));
         let parsed: SourcePlacement = toml::from_str(&text).unwrap();
         assert_eq!(parsed, placement);
+    }
+
+    #[test]
+    fn profile_omits_fill_for_solid_color_and_discards_legacy_keys() {
+        let legacy = r##"
+[[sources]]
+id = "src-solid"
+name = "Solid"
+type = "solid_color"
+color = "#00ff00"
+
+[[sources]]
+id = "src-image"
+name = "Image"
+type = "image"
+path = ""
+
+[[scenes]]
+id = "scene-1"
+name = "Scene 1"
+
+[[scenes.placements]]
+source_id = "src-solid"
+fill_enabled = true
+fill_color = "#ff0000"
+stroke_enabled = true
+stroke_color = "#0000ff"
+
+[[scenes.placements]]
+source_id = "src-image"
+fill_enabled = true
+fill_color = "#00ff00"
+"##;
+        let profile: Profile = toml::from_str(legacy).unwrap();
+        let scene = profile.scene("scene-1").unwrap();
+        let solid = scene
+            .placements
+            .iter()
+            .find(|p| p.source_id == "src-solid")
+            .unwrap();
+        assert!(!solid.fill_enabled);
+        assert_eq!(solid.fill_color, "#000000");
+        assert!(solid.stroke_enabled);
+        assert_eq!(solid.stroke_color, "#0000ff");
+        let image = scene
+            .placements
+            .iter()
+            .find(|p| p.source_id == "src-image")
+            .unwrap();
+        assert!(image.fill_enabled);
+        assert_eq!(image.fill_color, "#00ff00");
+
+        let text = toml::to_string_pretty(&profile).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let scenes = value.get("scenes").and_then(|v| v.as_array()).unwrap();
+        let placements = scenes[0]
+            .get("placements")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        let solid_table = placements[0].as_table().unwrap();
+        assert!(!solid_table.contains_key("fill_enabled"));
+        assert!(!solid_table.contains_key("fill_color"));
+        assert_eq!(solid_table["stroke_enabled"].as_bool(), Some(true));
+        let image_table = placements[1].as_table().unwrap();
+        assert_eq!(image_table["fill_enabled"].as_bool(), Some(true));
+        assert_eq!(image_table["fill_color"].as_str(), Some("#00ff00"));
     }
 
     #[test]

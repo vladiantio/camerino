@@ -33,10 +33,10 @@ _Avoid_: freeze, pin
 The optional bounding box of a Source Placement. Its mode controls how the Source is scaled relative to the box (Auto, Stretch, Fit, Cover, Fill Width, Fill Height, Maximum size only); its alignment positions the scaled content inside the box, and Crop to Bounds optionally clips overflow in Cover, Fill Width and Fill Height. Auto disables Bounds and uses the direct position and size instead.
 
 **Placement Frame**:
-The rectangle painted by a Source Placement's Fill and Stroke: the Bounds box when Bounds is active, otherwise the direct position and size.
+The rectangle painted by a Source Placement's Fill (where it applies) and Stroke: the Bounds box when Bounds is active, otherwise the direct position and size.
 
 **Fill**:
-The optional solid-color backdrop of a Source Placement painted behind its content within the Placement Frame, with its own color and alpha, multiplied by the Placement's Opacity.
+The optional solid-color backdrop of a Source Placement painted behind its content within the Placement Frame, with its own color and alpha, multiplied by the Placement's Opacity. It does not apply to Solid Color Sources, whose content is its own uniform color; the Inspector hides it there and profiles do not store it for them.
 
 **Stroke**:
 The optional solid-color border of a Source Placement painted over its content along the Placement Frame, with its own color and alpha, thickness in canvas pixels and alignment (Inside, Center or Outside), multiplied by the Placement's Opacity.
@@ -46,7 +46,7 @@ The optional rounded-corner radius of a Source Placement, in canvas pixels, clam
 _Avoid_: border radius, rounding
 
 **Shadow**:
-An optional effect of a Source Placement that paints an analytic rounded-rectangle shadow outside or inside its silhouette (the Placement Frame when Fill or Stroke is enabled, otherwise the visible content rectangle), following Corner Radius and multiplied by the Placement's Opacity. Each Shadow has a type (Outer, painted behind Fill and content; Inner, painted over Fill and content but below Stroke), color, offset, blur, spread and enabled state. A Source Placement can stack any number of Shadows in list order, with Outer Shadows and Inner Shadows each painted from bottom to top in that order; disabling one keeps its values. Shadows render in Preview, Program, Transitions and Outputs without affecting Lock, hit-testing, the selection overlay, snapping or geometry.
+An optional effect of a Source Placement that paints an analytic rounded-rectangle shadow outside or inside its silhouette (the Placement Frame when Stroke is enabled or Fill applies and is enabled, otherwise the visible content rectangle), following Corner Radius and multiplied by the Placement's Opacity. Each Shadow has a type (Outer, painted behind Fill and content; Inner, painted over Fill and content but below Stroke), color, offset, blur, spread and enabled state. A Source Placement can stack any number of Shadows in list order, with Outer Shadows and Inner Shadows each painted from bottom to top in that order; disabling one keeps its values. Shadows render in Preview, Program, Transitions and Outputs without affecting Lock, hit-testing, the selection overlay, snapping or geometry.
 _Avoid_: shadow filter, glow
 
 **Snapping**:
