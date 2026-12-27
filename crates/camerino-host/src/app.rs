@@ -13,9 +13,6 @@ use camerino_audio::devices::{self, AudioDevice};
 use camerino_audio::mixer::{BROWSER_MONITOR_SOURCE, BROWSER_SINK};
 use camerino_engine::media::probe_video_size;
 use camerino_engine::{Engine, EngineEvent};
-use gio::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -131,18 +128,12 @@ pub enum PendingStreamAction {
 }
 
 impl PendingStreamAction {
-    fn cancelled_message(self) -> &'static str {
+    pub fn cancelled_message(self) -> &'static str {
         match self {
             Self::Start => "Stream start cancelled",
             Self::Stop => "Stream stop cancelled",
         }
     }
-}
-
-pub struct PendingStreamConfirm {
-    pub dialog: adw::AlertDialog,
-    pub reply: Option<SyncSender<Response>>,
-    pub action: PendingStreamAction,
 }
 
 pub struct App {
@@ -157,14 +148,11 @@ pub struct App {
     pub has_window: bool,
     pub gui: Option<Rc<dyn GuiBridge>>,
     pub browser_sink_module: Option<String>,
-    pub application: Option<libadwaita::Application>,
-    pub main_loop: Option<glib::MainLoop>,
     pub quitting: bool,
     pub history: History,
     pub profile_rev: u64,
     pub selected_source_id: Option<String>,
     pub selected_audio_channel: Option<String>,
-    pub pending_stream_confirm: Option<PendingStreamConfirm>,
     pub recording_started_by_stream: bool,
 }
 
@@ -200,13 +188,10 @@ impl App {
             has_window: false,
             gui: None,
             browser_sink_module,
-            application: None,
-            main_loop: None,
             quitting: false,
             profile_rev: 1,
             selected_source_id: None,
             selected_audio_channel: None,
-            pending_stream_confirm: None,
             recording_started_by_stream: false,
         };
         Ok(Rc::new(RefCell::new(app)))
@@ -420,7 +405,7 @@ impl App {
         if self.engine.has_active_outputs() {
             return Err("Cannot switch profiles while recording or streaming".to_string());
         }
-        if self.pending_stream_confirm.is_some() {
+        if self.gui.as_ref().is_some_and(|gui| gui.confirmation_open()) {
             return Err(
                 "Cannot switch profiles while a streaming confirmation is open".to_string(),
             );
@@ -812,25 +797,12 @@ impl App {
     }
 
     pub fn hide_window(&mut self) {
-        self.cancel_pending_stream_confirm();
         self.history.break_coalesce();
         if let Some(gui) = self.gui.as_ref() {
+            gui.cancel_confirmation();
             gui.hide();
         }
         self.window_visible = false;
-    }
-
-    fn cancel_pending_stream_confirm(&mut self) {
-        let Some(pending) = self.pending_stream_confirm.take() else {
-            return;
-        };
-        if let Some(tx) = pending.reply {
-            let _ = tx.send(Response::err(pending.action.cancelled_message()));
-        }
-        let dialog = pending.dialog;
-        glib::idle_add_local_once(move || {
-            dialog.force_close();
-        });
     }
 
     pub fn shutdown(&mut self) {
@@ -838,7 +810,9 @@ impl App {
             return;
         }
         self.quitting = true;
-        self.cancel_pending_stream_confirm();
+        if let Some(gui) = self.gui.as_ref() {
+            gui.cancel_confirmation();
+        }
         if self.engine.recording.is_some() {
             let _ = self.engine.stop_recording();
         }
@@ -849,11 +823,8 @@ impl App {
         if let Some(id) = self.browser_sink_module.take() {
             devices::unload_module(&id);
         }
-        if let Some(loop_) = self.main_loop.as_ref() {
-            loop_.quit();
-        }
-        if let Some(app) = self.application.as_ref() {
-            app.quit();
+        if let Some(gui) = self.gui.as_ref() {
+            gui.quit();
         }
     }
 
@@ -952,7 +923,7 @@ impl Drop for App {
     }
 }
 
-fn finish_stream_reply(
+pub fn finish_stream_reply(
     reply: Option<SyncSender<Response>>,
     result: Result<String, String>,
 ) -> Result<(), String> {
@@ -969,66 +940,36 @@ fn finish_stream_reply(
     }
 }
 
-fn report_ui_error(app_rc: &Rc<RefCell<App>>, msg: &str) {
+pub fn report_ui_error(app_rc: &Rc<RefCell<App>>, msg: &str) {
     let gui = app_rc.borrow().gui.clone();
     if !gui.is_some_and(|gui| gui.toast(msg)) {
         notify("Camerino error", msg);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_stream_confirm(
     app_rc: &Rc<RefCell<App>>,
     action: PendingStreamAction,
     heading: &str,
     body: String,
     confirm_label: &str,
-    appearance: adw::ResponseAppearance,
+    destructive: bool,
     reply: Option<SyncSender<Response>>,
 ) -> Result<(), String> {
-    App::show_window(app_rc);
-    let parent = app_rc.borrow().gui.as_ref().and_then(|gui| gui.window());
-    let Some(parent) = parent else {
+    let gui = app_rc.borrow().gui.clone();
+    let Some(gui) = gui else {
         return finish_stream_reply(reply, Err("Camerino window is not available".to_string()));
     };
-    let dialog = adw::AlertDialog::builder()
-        .heading(heading)
-        .body(body)
-        .build();
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("confirm", confirm_label);
-    dialog.set_response_appearance("confirm", appearance);
-    dialog.set_default_response(Some("cancel"));
-    dialog.set_close_response("cancel");
-    app_rc.borrow_mut().pending_stream_confirm = Some(PendingStreamConfirm {
-        dialog: dialog.clone(),
-        reply,
+    gui.confirm_stream(
+        app_rc,
         action,
-    });
-    let app_rc_cb = app_rc.clone();
-    dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |choice| {
-        let pending = app_rc_cb.borrow_mut().pending_stream_confirm.take();
-        let Some(pending) = pending else {
-            return;
-        };
-        if choice.as_str() == "confirm" {
-            let res = match pending.action {
-                PendingStreamAction::Start => app_rc_cb.borrow_mut().start_stream_now(),
-                PendingStreamAction::Stop => app_rc_cb.borrow_mut().stop_stream_now(),
-            };
-            if let Err(e) = &res {
-                report_ui_error(&app_rc_cb, e);
-            }
-            if let Some(tx) = pending.reply {
-                let resp = match res {
-                    Ok(msg) => Response::ok(msg),
-                    Err(e) => Response::err(e),
-                };
-                let _ = tx.send(resp);
-            }
-        } else if let Some(tx) = pending.reply {
-            let _ = tx.send(Response::err(pending.action.cancelled_message()));
-        }
-    });
+        heading,
+        body,
+        confirm_label,
+        destructive,
+        reply,
+    );
     Ok(())
 }
 
@@ -1077,7 +1018,7 @@ fn request_stream_start(
 ) -> Result<(), String> {
     let confirm = {
         let app = app_rc.borrow();
-        if app.pending_stream_confirm.is_some() {
+        if app.gui.as_ref().is_some_and(|gui| gui.confirmation_open()) {
             return finish_stream_reply(
                 reply,
                 Err("A streaming confirmation is already open".to_string()),
@@ -1115,7 +1056,7 @@ fn request_stream_start(
         "Start streaming?",
         body,
         "Start Streaming",
-        adw::ResponseAppearance::Suggested,
+        false,
         reply,
     )
 }
@@ -1126,7 +1067,7 @@ fn request_stream_stop(
 ) -> Result<(), String> {
     let confirm = {
         let app = app_rc.borrow();
-        if app.pending_stream_confirm.is_some() {
+        if app.gui.as_ref().is_some_and(|gui| gui.confirmation_open()) {
             return finish_stream_reply(
                 reply,
                 Err("A streaming confirmation is already open".to_string()),
@@ -1159,7 +1100,7 @@ fn request_stream_stop(
         "Stop streaming?",
         body,
         "Stop Streaming",
-        adw::ResponseAppearance::Destructive,
+        true,
         reply,
     )
 }

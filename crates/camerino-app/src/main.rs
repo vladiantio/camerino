@@ -53,7 +53,6 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
             return 1;
         }
     };
-    app_rc.borrow_mut().gui = Some(camerino_gui::gui_bridge());
     if std::env::var_os("GSK_RENDERER").is_none() {
         // The GL renderer lets GTK present the engine's DMA-BUF preview textures
         // without a GPU->CPU->GPU round trip.
@@ -68,11 +67,10 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
         return 1;
     }
     let main_loop = glib::MainLoop::new(None, false);
-    {
-        let mut app = app_rc.borrow_mut();
-        app.application = Some(application.clone());
-        app.main_loop = Some(main_loop.clone());
-    }
+    app_rc.borrow_mut().gui = Some(camerino_gui::gui_bridge(
+        application.clone(),
+        main_loop.clone(),
+    ));
     if show_gui {
         let app_rc_idle = app_rc.clone();
         glib::idle_add_local_once(move || {

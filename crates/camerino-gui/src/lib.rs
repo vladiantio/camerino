@@ -5,9 +5,10 @@ use camerino_capture::v4l2 as camera_v4l2;
 use camerino_engine::{ExportedPreview, PreviewExportError};
 use camerino_host::app::{
     default_duplicate_scene_name, default_new_scene_name, outputs_active, unique_source_name,
-    validate_scene_name, App,
+    validate_scene_name, App, PendingStreamAction,
 };
 use camerino_host::gui_bridge::GuiBridge;
+use camerino_host::ipc::Response;
 use camerino_host::secrets;
 use camerino_model::bounds;
 use camerino_model::config::{
@@ -25,11 +26,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+struct PendingConfirm {
+    dialog: adw::AlertDialog,
+    reply: Option<SyncSender<Response>>,
+    action: PendingStreamAction,
+}
+
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+    static APPLICATION: RefCell<Option<adw::Application>> = const { RefCell::new(None) };
+    static MAIN_LOOP: RefCell<Option<glib::MainLoop>> = const { RefCell::new(None) };
+    static PENDING_CONFIRM: RefCell<Option<PendingConfirm>> = const { RefCell::new(None) };
 }
 
 fn take_ui() -> Option<Ui> {
@@ -5378,7 +5389,6 @@ fn populate_source_popover(
 
 pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     let (
-        application,
         initial_studio,
         profile_name,
         initial_preview_enabled,
@@ -5387,12 +5397,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         initial_canvas_height,
     ) = {
         let app = app_rc.borrow();
-        let app_obj = app
-            .application
-            .clone()
-            .expect("application must be set before building UI");
         (
-            app_obj,
             app.profile.studio_mode,
             app.profile_name.clone(),
             app.global.preview.enabled,
@@ -5401,6 +5406,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             app.profile.canvas.height.max(1),
         )
     };
+    let application = APPLICATION
+        .with(|cell| cell.borrow().clone())
+        .expect("application must be set before building UI");
     {
         let provider = gtk4::CssProvider::new();
         provider.load_from_string(
@@ -7393,12 +7401,110 @@ impl GuiBridge for GuiBridgeImpl {
         true
     }
 
-    fn window(&self) -> Option<adw::ApplicationWindow> {
-        ui_window()
+    fn confirmation_open(&self) -> bool {
+        PENDING_CONFIRM.with(|cell| cell.borrow().is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_stream(
+        &self,
+        app_rc: &Rc<RefCell<App>>,
+        action: PendingStreamAction,
+        heading: &str,
+        body: String,
+        confirm_label: &str,
+        destructive: bool,
+        reply: Option<SyncSender<Response>>,
+    ) {
+        App::show_window(app_rc);
+        let Some(parent) = ui_window() else {
+            let _ = camerino_host::app::finish_stream_reply(
+                reply,
+                Err("Camerino window is not available".to_string()),
+            );
+            return;
+        };
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .body(body)
+            .build();
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("confirm", confirm_label);
+        dialog.set_response_appearance(
+            "confirm",
+            if destructive {
+                adw::ResponseAppearance::Destructive
+            } else {
+                adw::ResponseAppearance::Suggested
+            },
+        );
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        PENDING_CONFIRM.with(|cell| {
+            *cell.borrow_mut() = Some(PendingConfirm {
+                dialog: dialog.clone(),
+                reply,
+                action,
+            })
+        });
+        let app_rc_cb = app_rc.clone();
+        dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |choice| {
+            let pending = PENDING_CONFIRM.with(|cell| cell.borrow_mut().take());
+            let Some(pending) = pending else {
+                return;
+            };
+            if choice.as_str() == "confirm" {
+                let res = match pending.action {
+                    PendingStreamAction::Start => app_rc_cb.borrow_mut().start_stream_now(),
+                    PendingStreamAction::Stop => app_rc_cb.borrow_mut().stop_stream_now(),
+                };
+                if let Err(e) = &res {
+                    camerino_host::app::report_ui_error(&app_rc_cb, e);
+                }
+                if let Some(tx) = pending.reply {
+                    let resp = match res {
+                        Ok(msg) => Response::ok(msg),
+                        Err(e) => Response::err(e),
+                    };
+                    let _ = tx.send(resp);
+                }
+            } else if let Some(tx) = pending.reply {
+                let _ = tx.send(Response::err(pending.action.cancelled_message()));
+            }
+        });
+    }
+
+    fn cancel_confirmation(&self) {
+        let pending = PENDING_CONFIRM.with(|cell| cell.borrow_mut().take());
+        let Some(pending) = pending else {
+            return;
+        };
+        if let Some(tx) = pending.reply {
+            let _ = tx.send(Response::err(pending.action.cancelled_message()));
+        }
+        let dialog = pending.dialog;
+        glib::idle_add_local_once(move || {
+            dialog.force_close();
+        });
+    }
+
+    fn quit(&self) {
+        MAIN_LOOP.with(|cell| {
+            if let Some(loop_) = cell.borrow().as_ref() {
+                loop_.quit();
+            }
+        });
+        APPLICATION.with(|cell| {
+            if let Some(application) = cell.borrow().as_ref() {
+                application.quit();
+            }
+        });
     }
 }
 
-pub fn gui_bridge() -> Rc<dyn GuiBridge> {
+pub fn gui_bridge(application: adw::Application, main_loop: glib::MainLoop) -> Rc<dyn GuiBridge> {
+    APPLICATION.with(|cell| *cell.borrow_mut() = Some(application));
+    MAIN_LOOP.with(|cell| *cell.borrow_mut() = Some(main_loop));
     Rc::new(GuiBridgeImpl)
 }
 
