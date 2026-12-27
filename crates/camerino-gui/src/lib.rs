@@ -21,7 +21,7 @@ use camerino_capture::v4l2 as camera_v4l2;
 use camerino_engine::{ExportedPreview, PreviewExportError};
 use camerino_host::app::{
     default_duplicate_scene_name, default_new_scene_name, outputs_active, unique_source_name,
-    validate_scene_name, App, PendingStreamAction,
+    validate_scene_name, App, PendingConfirmAction,
 };
 use camerino_host::gui_bridge::GuiBridge;
 use camerino_host::ipc::Response;
@@ -47,9 +47,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct PendingConfirm {
+    id: u64,
     dialog: adw::AlertDialog,
     reply: Option<SyncSender<Response>>,
-    action: PendingStreamAction,
+    action: PendingConfirmAction,
 }
 
 thread_local! {
@@ -57,6 +58,7 @@ thread_local! {
     static APPLICATION: RefCell<Option<adw::Application>> = const { RefCell::new(None) };
     static MAIN_LOOP: RefCell<Option<glib::MainLoop>> = const { RefCell::new(None) };
     static PENDING_CONFIRM: RefCell<Option<PendingConfirm>> = const { RefCell::new(None) };
+    static NEXT_CONFIRM_ID: Cell<u64> = const { Cell::new(1) };
 }
 
 fn take_ui() -> Option<Ui> {
@@ -1290,7 +1292,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     {
         let app_rc = app_rc.clone();
         quit_button.connect_clicked(move |_| {
-            let _ = App::handle_request(&app_rc, camerino_host::ipc::Request::Quit);
+            if let Err(e) = camerino_host::app::request_quit(&app_rc, None) {
+                camerino_host::app::report_ui_error(&app_rc, &e);
+            }
         });
     }
 
@@ -1305,7 +1309,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     glib::Propagation::Stop
                 }
                 WindowClose::Quit => {
-                    let _ = App::handle_request(&app_rc, camerino_host::ipc::Request::Quit);
+                    if let Err(e) = camerino_host::app::request_quit(&app_rc, None) {
+                        camerino_host::app::report_ui_error(&app_rc, &e);
+                    }
                     glib::Propagation::Stop
                 }
             }
@@ -2013,24 +2019,24 @@ impl GuiBridge for GuiBridgeImpl {
         PENDING_CONFIRM.with(|cell| cell.borrow().is_some())
     }
 
+    fn confirmation_action(&self) -> Option<PendingConfirmAction> {
+        PENDING_CONFIRM.with(|cell| cell.borrow().as_ref().map(|pending| pending.action))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn confirm_stream(
+    fn confirm_action(
         &self,
         app_rc: &Rc<RefCell<App>>,
-        action: PendingStreamAction,
+        action: PendingConfirmAction,
         heading: &str,
         body: String,
         confirm_label: &str,
         destructive: bool,
         reply: Option<SyncSender<Response>>,
-    ) {
+    ) -> bool {
         App::show_window(app_rc);
         let Some(parent) = ui_window() else {
-            let _ = camerino_host::app::finish_stream_reply(
-                reply,
-                Err("Camerino window is not available".to_string()),
-            );
-            return;
+            return false;
         };
         let dialog = adw::AlertDialog::builder()
             .heading(heading)
@@ -2048,8 +2054,14 @@ impl GuiBridge for GuiBridgeImpl {
         );
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
+        let id = NEXT_CONFIRM_ID.with(|cell| {
+            let id = cell.get();
+            cell.set(id.wrapping_add(1));
+            id
+        });
         PENDING_CONFIRM.with(|cell| {
             *cell.borrow_mut() = Some(PendingConfirm {
+                id,
                 dialog: dialog.clone(),
                 reply,
                 action,
@@ -2057,14 +2069,25 @@ impl GuiBridge for GuiBridgeImpl {
         });
         let app_rc_cb = app_rc.clone();
         dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |choice| {
-            let pending = PENDING_CONFIRM.with(|cell| cell.borrow_mut().take());
+            let pending = PENDING_CONFIRM.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.as_ref().is_some_and(|pending| pending.id == id) {
+                    slot.take()
+                } else {
+                    None
+                }
+            });
             let Some(pending) = pending else {
                 return;
             };
             if choice.as_str() == "confirm" {
                 let res = match pending.action {
-                    PendingStreamAction::Start => app_rc_cb.borrow_mut().start_stream_now(),
-                    PendingStreamAction::Stop => app_rc_cb.borrow_mut().stop_stream_now(),
+                    PendingConfirmAction::StartStream => app_rc_cb.borrow_mut().start_stream_now(),
+                    PendingConfirmAction::StopStream => app_rc_cb.borrow_mut().stop_stream_now(),
+                    PendingConfirmAction::Quit => {
+                        app_rc_cb.borrow_mut().shutdown();
+                        Ok("Camerino stopped".to_string())
+                    }
                 };
                 if let Err(e) = &res {
                     camerino_host::app::report_ui_error(&app_rc_cb, e);
@@ -2080,6 +2103,7 @@ impl GuiBridge for GuiBridgeImpl {
                 let _ = tx.send(Response::err(pending.action.cancelled_message()));
             }
         });
+        true
     }
 
     fn cancel_confirmation(&self) {

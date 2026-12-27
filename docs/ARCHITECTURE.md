@@ -35,7 +35,7 @@ crates/
                                IPC, tray, metrics, notifications, GuiBridge trait
   camerino-gui/                GTK4/libadwaita window, editor, inspector, mixer,
                                dialogs, preview presentation (preview_snap) and
-                               GTK Application/MainLoop/confirmation dialog;
+                               GTK Application/MainLoop/confirmation dialogs;
                                lib.rs facade + lists/editing/inspector/camera/
                                dialogs/preview modules
   camerino-app/                binary crate `camerino`: main.rs CLI parsing and
@@ -61,7 +61,7 @@ The binary name stays `camerino`; only the package location changes (`cargo inst
 | `camerino-web` | WPE WebKit platform shim and browser source frame delivery | Engine orchestration, outputs |
 | `camerino-engine` | Scene graph runtime, transitions, media/stinger playback, tick scheduling, output session orchestration | GTK widgets, host state, IPC/CLI, profile persistence policy |
 | `camerino-host` | `App` state and profile actions, IPC server, tray, metrics/status formatting, secrets adapter, notifications, `GuiBridge` trait | GTK/GLib/libadwaita types, concrete GUI widgets; it talks to the GUI only through `GuiBridge` |
-| `camerino-gui` | GTK4/libadwaita window, canvas editor, inspector, mixer, dialogs, preview presentation, GTK `Application`/`MainLoop` runtime and stream-confirmation dialog; owns concrete `Ui` state | Composition wiring, backend construction, file persistence details |
+| `camerino-gui` | GTK4/libadwaita window, canvas editor, inspector, mixer, dialogs, preview presentation, GTK `Application`/`MainLoop` runtime and confirmation dialogs; owns concrete `Ui` state | Composition wiring, backend construction, file persistence details |
 | `camerino-app` | Composition root (`main.rs`): CLI, single-instance dispatch, main-loop wiring, `GuiBridge` installation | Reimplementing domain, engine, host or UI logic |
 
 Internal dependency rules:

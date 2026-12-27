@@ -16,12 +16,24 @@ use std::time::{Duration, Instant};
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Show,
-    Quit,
+    Quit {
+        #[serde(default)]
+        confirmed: bool,
+    },
     Status,
-    Record { action: String },
-    Stream { action: String },
-    Scene { target: String, cut: bool },
-    ProfileSwitch { name: String },
+    Record {
+        action: String,
+    },
+    Stream {
+        action: String,
+    },
+    Scene {
+        target: String,
+        cut: bool,
+    },
+    ProfileSwitch {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,18 +85,18 @@ pub fn send_request(req: &Request) -> Result<Response, String> {
     send_request_timeout(req, Duration::from_secs(15))
 }
 
-fn stream_action_may_await_confirmation(req: &Request) -> bool {
-    matches!(
-        req,
-        Request::Stream { action }
-            if matches!(action.as_str(), "" | "start" | "stop" | "toggle")
-    )
+fn request_may_await_confirmation(req: &Request) -> bool {
+    match req {
+        Request::Stream { action } => matches!(action.as_str(), "" | "start" | "stop" | "toggle"),
+        Request::Quit { confirmed } => !*confirmed,
+        _ => false,
+    }
 }
 
 fn send_request_timeout(req: &Request, timeout: Duration) -> Result<Response, String> {
     let mut stream = UnixStream::connect(socket_path())
         .map_err(|e| format!("Cannot connect to Camerino: {e}"))?;
-    let read_timeout = if stream_action_may_await_confirmation(req) {
+    let read_timeout = if request_may_await_confirmation(req) {
         None
     } else {
         Some(timeout)
@@ -258,15 +270,21 @@ fn handle_connection(stream: UnixStream, queue: Arc<Mutex<VecDeque<IncomingReque
             return;
         }
     };
-    let waits_for_confirmation = stream_action_may_await_confirmation(&request);
+    let waits_for_confirmation = request_may_await_confirmation(&request);
+    let quit_request = matches!(&request, Request::Quit { .. });
     let (tx, rx): (SyncSender<Response>, Receiver<Response>) = mpsc::sync_channel(1);
     queue
         .lock()
         .unwrap()
         .push_back(IncomingRequest { request, reply: tx });
     let response = if waits_for_confirmation {
-        rx.recv()
-            .unwrap_or_else(|_| Response::err("Stream start cancelled"))
+        rx.recv().unwrap_or_else(|_| {
+            if quit_request {
+                Response::err("Quit cancelled")
+            } else {
+                Response::err("Stream start cancelled")
+            }
+        })
     } else {
         rx.recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|_| Response::err("Request timed out"))
@@ -284,5 +302,36 @@ fn handle_connection(stream: UnixStream, queue: Arc<Mutex<VecDeque<IncomingReque
 impl Drop for ControlServer {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_request_roundtrips_and_legacy_defaults_unconfirmed() {
+        let confirmed = Request::Quit { confirmed: true };
+        let json = serde_json::to_string(&confirmed).unwrap();
+        assert_eq!(json, r#"{"cmd":"quit","confirmed":true}"#);
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Request::Quit { confirmed: true }));
+
+        let legacy: Request = serde_json::from_str(r#"{"cmd":"quit"}"#).unwrap();
+        assert!(matches!(legacy, Request::Quit { confirmed: false }));
+    }
+
+    #[test]
+    fn confirmation_timeout_rules_cover_streams_and_unconfirmed_quit() {
+        assert!(request_may_await_confirmation(&Request::Quit {
+            confirmed: false
+        }));
+        assert!(!request_may_await_confirmation(&Request::Quit {
+            confirmed: true
+        }));
+        assert!(request_may_await_confirmation(&Request::Stream {
+            action: "toggle".into()
+        }));
+        assert!(!request_may_await_confirmation(&Request::Status));
     }
 }

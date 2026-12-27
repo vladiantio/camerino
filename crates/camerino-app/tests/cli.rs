@@ -1,6 +1,9 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::thread::JoinHandle;
 
 struct TestEnv {
     root: PathBuf,
@@ -68,6 +71,28 @@ fn stdout(output: &Output) -> String {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn spawn_fake_server(
+    env: &TestEnv,
+    respond: impl FnOnce(&str) -> String + Send + 'static,
+) -> JoinHandle<String> {
+    let listener = UnixListener::bind(env.runtime_dir.join("camerino.sock")).unwrap();
+    std::thread::spawn(move || loop {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+            // Readiness probes connect and disconnect without sending a request.
+            continue;
+        }
+        let request = line.trim().to_string();
+        let response = respond(&request);
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        return request;
+    })
 }
 
 #[test]
@@ -153,4 +178,53 @@ fn status_and_quit_report_no_running_instance() {
     let output = env.run(&["quit"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("Camerino is not running"));
+
+    let output = env.run(&["quit", "--force"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Camerino is not running"));
+
+    let output = env.run(&["quit", "--bogus"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("Usage: camerino quit [--force]"));
+}
+
+#[test]
+fn quit_with_unavailable_window_requests_confirmation_and_cancels_when_not_interactive() {
+    let env = TestEnv::new("quit-fallback");
+    let handle = spawn_fake_server(&env, |_| {
+        r#"{"ok":false,"message":"Camerino window is not available","data":{"recording":true,"streaming":false}}"#
+            .to_string()
+    });
+    let output = env.run(&["quit"]);
+    let request = handle.join().unwrap();
+    assert_eq!(request, r#"{"cmd":"quit","confirmed":false}"#);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("Quit cancelled"));
+    assert!(!stdout(&output).contains("Quit anyway"));
+}
+
+#[test]
+fn quit_reports_cancelled_confirmation_dialog() {
+    let env = TestEnv::new("quit-cancelled");
+    let handle = spawn_fake_server(&env, |_| {
+        r#"{"ok":false,"message":"Quit cancelled"}"#.to_string()
+    });
+    let output = env.run(&["quit"]);
+    let request = handle.join().unwrap();
+    assert_eq!(request, r#"{"cmd":"quit","confirmed":false}"#);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("Quit cancelled"));
+}
+
+#[test]
+fn quit_force_bypasses_confirmation() {
+    let env = TestEnv::new("quit-force");
+    let handle = spawn_fake_server(&env, |_| {
+        r#"{"ok":true,"message":"Camerino stopped"}"#.to_string()
+    });
+    let output = env.run(&["quit", "--force"]);
+    let request = handle.join().unwrap();
+    assert_eq!(request, r#"{"cmd":"quit","confirmed":true}"#);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Camerino stopped"));
 }

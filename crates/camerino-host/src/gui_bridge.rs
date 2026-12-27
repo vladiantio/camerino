@@ -1,4 +1,4 @@
-use crate::app::{App, PendingStreamAction};
+use crate::app::{App, PendingConfirmAction};
 use crate::ipc::Response;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,17 +14,19 @@ pub trait GuiBridge {
     /// Shows a toast; returns false when no window/UI exists to show it.
     fn toast(&self, message: &str) -> bool;
     fn confirmation_open(&self) -> bool;
+    fn confirmation_action(&self) -> Option<PendingConfirmAction>;
+    /// Shows a confirmation dialog, or returns false when no window is available.
     #[allow(clippy::too_many_arguments)]
-    fn confirm_stream(
+    fn confirm_action(
         &self,
         app_rc: &Rc<RefCell<App>>,
-        action: PendingStreamAction,
+        action: PendingConfirmAction,
         heading: &str,
         body: String,
         confirm_label: &str,
         destructive: bool,
         reply: Option<SyncSender<Response>>,
-    );
+    ) -> bool;
     fn cancel_confirmation(&self);
     fn quit(&self);
 }

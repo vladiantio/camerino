@@ -2,6 +2,7 @@ mod wiring;
 
 use camerino_host::ipc::{self, Request, Response};
 use camerino_model::config;
+use std::io::{IsTerminal, Write};
 
 fn print_usage() {
     println!(
@@ -13,7 +14,7 @@ fn print_usage() {
          camerino scene <name|next|prev> [--cut]\n  \
          camerino profile list|switch <name>\n  \
          camerino status [--json]\n  \
-         camerino quit\n  \
+         camerino quit [--force]\n  \
          camerino --help\n"
     );
 }
@@ -240,14 +241,17 @@ fn real_main() -> i32 {
             }
         }
         "quit" => {
-            if ipc::is_running() {
-                match ipc::send_request(&Request::Quit) {
-                    Ok(resp) => print_response(resp, false),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        1
-                    }
+            let mut force = false;
+            for a in args.iter().skip(1) {
+                if a == "--force" {
+                    force = true;
+                } else {
+                    eprintln!("Usage: camerino quit [--force]");
+                    return 2;
                 }
+            }
+            if ipc::is_running() {
+                quit_command(force)
             } else {
                 println!("Camerino is not running");
                 0
@@ -266,6 +270,54 @@ fn real_main() -> i32 {
 
 fn command_with_background(req: Request) -> i32 {
     match ipc::send_or_spawn(&req) {
+        Ok(resp) => print_response(resp, false),
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn quit_command(force: bool) -> i32 {
+    let first = match ipc::send_request(&Request::Quit { confirmed: force }) {
+        Ok(resp) => resp,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    if first.ok || force {
+        return print_response(first, false);
+    }
+    if first.message.as_deref() != Some(camerino_host::app::WINDOW_UNAVAILABLE_ERROR) {
+        return print_response(first, false);
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("Quit cancelled");
+        return 1;
+    }
+    let data = first.data.as_ref();
+    let recording = data
+        .and_then(|d| d.get("recording"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let streaming = data
+        .and_then(|d| d.get("streaming"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    print!(
+        "{}",
+        camerino_host::app::quit_prompt_text(recording, streaming)
+    );
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let confirmed = std::io::stdin().read_line(&mut answer).is_ok()
+        && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    if !confirmed {
+        eprintln!("Quit cancelled");
+        return 1;
+    }
+    match ipc::send_request(&Request::Quit { confirmed: true }) {
         Ok(resp) => print_response(resp, false),
         Err(e) => {
             eprintln!("{e}");

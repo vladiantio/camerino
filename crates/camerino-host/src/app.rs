@@ -123,17 +123,21 @@ fn insert_duplicate_scene(
     Ok(id)
 }
 
-#[derive(Clone, Copy)]
-pub enum PendingStreamAction {
-    Start,
-    Stop,
+pub const WINDOW_UNAVAILABLE_ERROR: &str = "Camerino window is not available";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingConfirmAction {
+    StartStream,
+    StopStream,
+    Quit,
 }
 
-impl PendingStreamAction {
+impl PendingConfirmAction {
     pub fn cancelled_message(self) -> &'static str {
         match self {
-            Self::Start => "Stream start cancelled",
-            Self::Stop => "Stream stop cancelled",
+            Self::StartStream => "Stream start cancelled",
+            Self::StopStream => "Stream stop cancelled",
+            Self::Quit => "Quit cancelled",
         }
     }
 }
@@ -420,9 +424,7 @@ impl App {
             return Err("Cannot switch profiles while recording or streaming".to_string());
         }
         if self.gui.as_ref().is_some_and(|gui| gui.confirmation_open()) {
-            return Err(
-                "Cannot switch profiles while a streaming confirmation is open".to_string(),
-            );
+            return Err("Cannot switch profiles while a confirmation is open".to_string());
         }
         let name = config::sanitize_profile_name(name)?;
         let mut profile = config::load_profile(&name)?;
@@ -884,12 +886,23 @@ impl App {
                 App::show_window(app_rc);
                 Response::ok("Window shown")
             }
-            Request::Quit => {
-                {
-                    let mut app = app_rc.borrow_mut();
-                    app.shutdown();
+            Request::Quit { confirmed } => {
+                let active = {
+                    let app = app_rc.borrow();
+                    app.engine.recording.is_some() || app.engine.stream.is_some()
+                };
+                if confirmed || !active {
+                    {
+                        let mut app = app_rc.borrow_mut();
+                        app.shutdown();
+                    }
+                    Response::ok("Camerino stopped")
+                } else {
+                    match request_quit(app_rc, None) {
+                        Ok(()) => Response::ok("Quit confirmation requested"),
+                        Err(e) => Response::err(e),
+                    }
                 }
-                Response::ok("Camerino stopped")
             }
             Request::Status => {
                 let app = app_rc.borrow();
@@ -937,7 +950,7 @@ impl Drop for App {
     }
 }
 
-pub fn finish_stream_reply(
+pub fn finish_confirmation_reply(
     reply: Option<SyncSender<Response>>,
     result: Result<String, String>,
 ) -> Result<(), String> {
@@ -962,9 +975,9 @@ pub fn report_ui_error(app_rc: &Rc<RefCell<App>>, msg: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show_stream_confirm(
+fn show_confirmation(
     app_rc: &Rc<RefCell<App>>,
-    action: PendingStreamAction,
+    action: PendingConfirmAction,
     heading: &str,
     body: String,
     confirm_label: &str,
@@ -972,19 +985,41 @@ fn show_stream_confirm(
     reply: Option<SyncSender<Response>>,
 ) -> Result<(), String> {
     let gui = app_rc.borrow().gui.clone();
-    let Some(gui) = gui else {
-        return finish_stream_reply(reply, Err("Camerino window is not available".to_string()));
+    let shown = gui.is_some_and(|gui| {
+        gui.confirm_action(
+            app_rc,
+            action,
+            heading,
+            body,
+            confirm_label,
+            destructive,
+            reply.clone(),
+        )
+    });
+    if shown {
+        return Ok(());
+    }
+    let data = if action == PendingConfirmAction::Quit {
+        let app = app_rc.borrow();
+        Some(serde_json::json!({
+            "recording": app.engine.recording.is_some(),
+            "streaming": app.engine.stream.is_some(),
+        }))
+    } else {
+        None
     };
-    gui.confirm_stream(
-        app_rc,
-        action,
-        heading,
-        body,
-        confirm_label,
-        destructive,
-        reply,
-    );
-    Ok(())
+    let resp = Response {
+        ok: false,
+        message: Some(WINDOW_UNAVAILABLE_ERROR.to_string()),
+        data,
+    };
+    match reply {
+        Some(tx) => {
+            let _ = tx.send(resp);
+            Ok(())
+        }
+        None => Err(WINDOW_UNAVAILABLE_ERROR.to_string()),
+    }
 }
 
 fn should_auto_start_recording(record_while_streaming: bool, recording_active: bool) -> bool {
@@ -1033,17 +1068,20 @@ fn request_stream_start(
     let confirm = {
         let app = app_rc.borrow();
         if app.gui.as_ref().is_some_and(|gui| gui.confirmation_open()) {
-            return finish_stream_reply(
+            return finish_confirmation_reply(
                 reply,
-                Err("A streaming confirmation is already open".to_string()),
+                Err("A confirmation dialog is already open".to_string()),
             );
         }
         if app.engine.stream.is_some() {
-            return finish_stream_reply(reply, Err("Already streaming".to_string()));
+            return finish_confirmation_reply(reply, Err("Already streaming".to_string()));
         }
         let url = app.profile.stream.url.trim().to_string();
         if url.is_empty() {
-            return finish_stream_reply(reply, Err("Stream URL is not configured".to_string()));
+            return finish_confirmation_reply(
+                reply,
+                Err("Stream URL is not configured".to_string()),
+            );
         }
         if app.global.confirm_stream_start {
             let recording_starts = should_auto_start_recording(
@@ -1058,15 +1096,15 @@ fn request_stream_start(
         } else {
             drop(app);
             let res = app_rc.borrow_mut().start_stream_now();
-            return finish_stream_reply(reply, res);
+            return finish_confirmation_reply(reply, res);
         }
     };
     let Some(body) = confirm else {
         return Ok(());
     };
-    show_stream_confirm(
+    show_confirmation(
         app_rc,
-        PendingStreamAction::Start,
+        PendingConfirmAction::StartStream,
         "Start streaming?",
         body,
         "Start Streaming",
@@ -1082,13 +1120,13 @@ fn request_stream_stop(
     let confirm = {
         let app = app_rc.borrow();
         if app.gui.as_ref().is_some_and(|gui| gui.confirmation_open()) {
-            return finish_stream_reply(
+            return finish_confirmation_reply(
                 reply,
-                Err("A streaming confirmation is already open".to_string()),
+                Err("A confirmation dialog is already open".to_string()),
             );
         }
         if app.engine.stream.is_none() {
-            return finish_stream_reply(reply, Err("Not streaming".to_string()));
+            return finish_confirmation_reply(reply, Err("Not streaming".to_string()));
         }
         if app.global.confirm_stream_stop {
             let auto_recording_active =
@@ -1102,15 +1140,15 @@ fn request_stream_stop(
         } else {
             drop(app);
             let res = app_rc.borrow_mut().stop_stream_now();
-            return finish_stream_reply(reply, res);
+            return finish_confirmation_reply(reply, res);
         }
     };
     let Some(body) = confirm else {
         return Ok(());
     };
-    show_stream_confirm(
+    show_confirmation(
         app_rc,
-        PendingStreamAction::Stop,
+        PendingConfirmAction::StopStream,
         "Stop streaming?",
         body,
         "Stop Streaming",
@@ -1136,13 +1174,85 @@ pub fn request_stream_action(
                 request_stream_start(app_rc, reply)
             }
         }
-        other => finish_stream_reply(
+        other => finish_confirmation_reply(
             reply,
             Err(format!(
                 "Unknown streaming action '{other}' (use start, stop or toggle)"
             )),
         ),
     }
+}
+
+pub fn quit_confirm_body(recording: bool, streaming: bool) -> String {
+    match (recording, streaming) {
+        (true, true) => {
+            "Recording and streaming are in progress. Quitting will stop both and finalize the recording."
+                .to_string()
+        }
+        (true, false) => {
+            "Recording is in progress. Quitting will stop it and finalize the recording."
+                .to_string()
+        }
+        (false, true) => "Streaming is in progress. Quitting will stop it.".to_string(),
+        (false, false) => String::new(),
+    }
+}
+
+pub fn quit_prompt_text(recording: bool, streaming: bool) -> String {
+    let status = match (recording, streaming) {
+        (true, true) => "Recording and streaming are in progress.",
+        (true, false) => "Recording is in progress.",
+        (false, true) => "Streaming is in progress.",
+        (false, false) => "Camerino has active outputs.",
+    };
+    format!("{status} Quit anyway? [y/N] ")
+}
+
+pub fn request_quit(
+    app_rc: &Rc<RefCell<App>>,
+    reply: Option<SyncSender<Response>>,
+) -> Result<(), String> {
+    let (recording, streaming, pending_action) = {
+        let app = app_rc.borrow();
+        (
+            app.engine.recording.is_some(),
+            app.engine.stream.is_some(),
+            app.gui.as_ref().and_then(|gui| gui.confirmation_action()),
+        )
+    };
+    if !recording && !streaming {
+        {
+            let mut app = app_rc.borrow_mut();
+            app.shutdown();
+        }
+        return finish_confirmation_reply(reply, Ok("Camerino stopped".to_string()));
+    }
+    match pending_action {
+        Some(PendingConfirmAction::Quit) => {
+            if reply.is_some() {
+                return finish_confirmation_reply(
+                    reply,
+                    Err("A confirmation dialog is already open".to_string()),
+                );
+            }
+            return Ok(());
+        }
+        Some(_) => {
+            if let Some(gui) = app_rc.borrow().gui.clone() {
+                gui.cancel_confirmation();
+            }
+        }
+        None => {}
+    }
+    show_confirmation(
+        app_rc,
+        PendingConfirmAction::Quit,
+        "Quit Camerino?",
+        quit_confirm_body(recording, streaming),
+        "Quit",
+        true,
+        reply,
+    )
 }
 
 fn should_show_tray(
@@ -1197,7 +1307,9 @@ pub fn handle_tray_actions(app_rc: &Rc<RefCell<App>>) {
                 }
             }
             TrayAction::Quit => {
-                let _ = App::handle_request(app_rc, Request::Quit);
+                if let Err(e) = request_quit(app_rc, None) {
+                    notify("Camerino error", &e);
+                }
             }
         }
     }
@@ -1212,6 +1324,14 @@ pub fn process_control_requests(app_rc: &Rc<RefCell<App>>) {
         match item.request {
             Request::Stream { action } => {
                 let _ = request_stream_action(app_rc, &action, Some(item.reply));
+            }
+            Request::Quit { confirmed } => {
+                if confirmed {
+                    let resp = App::handle_request(app_rc, Request::Quit { confirmed: true });
+                    let _ = item.reply.send(resp);
+                } else {
+                    let _ = request_quit(app_rc, Some(item.reply));
+                }
             }
             request => {
                 let resp = App::handle_request(app_rc, request);
@@ -1384,6 +1504,49 @@ mod tests {
         assert!(stop_recording.contains("recording started with this stream will also stop"));
         let stop_keep = stream_stop_confirm_body("default", "rtmp://example/live", true, true);
         assert!(stop_keep.contains("recording started with this stream will continue"));
+    }
+
+    #[test]
+    fn quit_confirmation_bodies_and_prompts_reflect_active_outputs() {
+        assert_eq!(quit_confirm_body(false, false), "");
+        assert!(quit_confirm_body(true, false).contains("Recording is in progress"));
+        assert!(quit_confirm_body(false, true).contains("Streaming is in progress"));
+        let both = quit_confirm_body(true, true);
+        assert!(both.contains("Recording and streaming are in progress"));
+        assert!(both.contains("stop both and finalize the recording"));
+
+        assert_eq!(
+            quit_prompt_text(true, true),
+            "Recording and streaming are in progress. Quit anyway? [y/N] "
+        );
+        assert_eq!(
+            quit_prompt_text(true, false),
+            "Recording is in progress. Quit anyway? [y/N] "
+        );
+        assert_eq!(
+            quit_prompt_text(false, true),
+            "Streaming is in progress. Quit anyway? [y/N] "
+        );
+        assert_eq!(
+            quit_prompt_text(false, false),
+            "Camerino has active outputs. Quit anyway? [y/N] "
+        );
+    }
+
+    #[test]
+    fn confirmation_cancelled_messages_are_action_specific() {
+        assert_eq!(
+            PendingConfirmAction::StartStream.cancelled_message(),
+            "Stream start cancelled"
+        );
+        assert_eq!(
+            PendingConfirmAction::StopStream.cancelled_message(),
+            "Stream stop cancelled"
+        );
+        assert_eq!(
+            PendingConfirmAction::Quit.cancelled_message(),
+            "Quit cancelled"
+        );
     }
 
     #[test]
