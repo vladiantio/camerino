@@ -1,0 +1,176 @@
+use super::*;
+
+impl Engine {
+    pub fn request_portal(
+        &mut self,
+        source_id: String,
+        kind: PortalSource,
+        restore_token: Option<String>,
+    ) {
+        if let Some(rt) = self.sources.get_mut(&source_id) {
+            if let Some(stop) = rt.portal_stop.take() {
+                let _ = stop.send(());
+            }
+            rt.capture = None;
+            rt.token = restore_token.clone();
+            rt.capture_status = "Selecting source…".to_string();
+        } else {
+            self.emit(EngineEvent::Error("Source not found".to_string()));
+            return;
+        }
+        portal::request_screencast(kind, restore_token, source_id, self.portal_tx.clone());
+    }
+
+    pub fn select_portal_source(&mut self, source_id: &str) -> Result<(), String> {
+        let Some(src) = self.profile.source(source_id) else {
+            return Err("Source not found".to_string());
+        };
+        let kind = match src.kind {
+            SourceKind::Monitor { .. } => PortalSource::Monitor,
+            SourceKind::Window { .. } => PortalSource::Window,
+            _ => return Err("Source is not a Monitor or Window".to_string()),
+        };
+        self.request_portal(source_id.to_string(), kind, None);
+        Ok(())
+    }
+
+    pub(crate) fn create_capture(
+        &mut self,
+        target_id: Option<u32>,
+        target_object: &str,
+        remote_fd: Option<i32>,
+        fixed_format: Option<(u32, u32, u32)>,
+    ) -> Result<CaptureRuntime, String> {
+        let latest = Arc::new(Mutex::new(CaptureLatest {
+            data: Vec::new(),
+            dma: None,
+            width: 0,
+            height: 0,
+            format_code: 0,
+            generation: 0,
+        }));
+        let hint_w = self.profile.canvas.width.max(640);
+        let hint_h = self.profile.canvas.height.max(360);
+        let cb_latest = latest.clone();
+        let dma_latest = latest.clone();
+        let modifiers = self.gl.dmabuf_modifiers(0x34325258); // DRM_FORMAT_XRGB8888 (SPA BGRx)
+        let capture = PwCapture::start(
+            remote_fd,
+            target_id,
+            target_object,
+            &modifiers,
+            hint_w,
+            hint_h,
+            fixed_format,
+            capture_callback_for(cb_latest),
+            dma_capture_callback_for(dma_latest),
+        )?;
+        Ok(CaptureRuntime {
+            latest,
+            _capture: capture,
+            uploaded_generation: 0,
+            import_error_logged: false,
+        })
+    }
+
+    pub(crate) fn start_capture_for(
+        &mut self,
+        src: &SourceConfig,
+        target_id: Option<u32>,
+        target_object: &str,
+        remote_fd: Option<i32>,
+    ) {
+        match self.create_capture(target_id, target_object, remote_fd, None) {
+            Ok(capture) => {
+                if let Some(rt) = self.sources.get_mut(&src.id) {
+                    rt.capture = Some(capture);
+                    rt.capture_status = "Capturing".to_string();
+                }
+            }
+            Err(e) => {
+                self.emit(EngineEvent::Error(format!(
+                    "Capture failed for '{}': {e}",
+                    src.name
+                )));
+                if let Some(rt) = self.sources.get_mut(&src.id) {
+                    rt.capture_status = format!("Capture error: {e}");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn poll_portal(&mut self) {
+        loop {
+            let event = match self.portal_rx.try_recv() {
+                Ok(e) => e,
+                Err(_) => break,
+            };
+            match event {
+                PortalEvent::Finished { user_id, result } => match result {
+                    Ok(started) => self.handle_portal_started(user_id, started),
+                    Err(e) => {
+                        let mut clear_token = false;
+                        if let Some(rt) = self.sources.get_mut(&user_id) {
+                            let had_token = rt.token.is_some();
+                            rt.capture_status = format!("Selection failed: {e}");
+                            if had_token {
+                                rt.token = None;
+                                clear_token = true;
+                            }
+                        }
+                        if clear_token {
+                            self.events.push(EngineEvent::SourceToken {
+                                source_id: user_id.clone(),
+                                token: None,
+                            });
+                        }
+                        self.emit(EngineEvent::Error(format!(
+                            "Screen capture selection failed: {e}"
+                        )));
+                    }
+                },
+            }
+        }
+    }
+
+    pub(crate) fn handle_portal_started(&mut self, source_id: String, started: PortalStarted) {
+        let Some(src) = self.profile.source(&source_id).cloned() else {
+            let _ = started.session_stop.send(());
+            return;
+        };
+        let PortalStarted {
+            fd,
+            node_id,
+            serial,
+            width,
+            height,
+            restore_token,
+            session_stop,
+        } = started;
+        if let Some(rt) = self.sources.get_mut(&source_id) {
+            rt.token = restore_token.clone();
+            rt.portal_stop = Some(session_stop);
+        }
+        let fd_raw = {
+            use std::os::fd::AsRawFd;
+            fd.as_raw_fd()
+        };
+        let (target_id, target_object) = match serial {
+            Some(serial) => (None, serial.to_string()),
+            None => (Some(node_id), String::new()),
+        };
+        self.start_capture_for(&src, target_id, &target_object, Some(fd_raw));
+        drop(fd);
+        if restore_token.is_some() {
+            self.events.push(EngineEvent::SourceToken {
+                source_id,
+                token: restore_token,
+            });
+        } else {
+            self.emit(EngineEvent::Info(format!(
+                "Capture started ({}×{})",
+                width, height
+            )));
+        }
+    }
+}

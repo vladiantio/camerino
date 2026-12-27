@@ -1,0 +1,1284 @@
+
+use super::*;
+use camerino_model::config::{
+    BoundsMode, ColorRange, ColorSpace, ScaleFilter, ShadowConfig, ShadowKind, SourcePlacement,
+    StrokeAlign, TransitionsConfig,
+};
+
+// GPU tests create independent EGL contexts and DMA-BUF exports; running them
+// concurrently on the same render node makes driver operations flaky.
+static GL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn gl_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    GL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn preview_dims_fits_box_and_caps_to_canvas() {
+    let default = PreviewConfig::default();
+    assert_eq!(preview_dims(1920, 1080, &default), (480, 270));
+    assert_eq!(preview_dims(1280, 720, &default), (480, 270));
+    assert_eq!(preview_dims(1440, 1080, &default), (400, 300));
+    assert_eq!(preview_dims(640, 360, &default), (480, 270));
+    assert_eq!(preview_dims(160, 90, &default), (160, 90));
+
+    let high = PreviewConfig {
+        enabled: true,
+        max_width: 1920,
+        max_height: 1080,
+        fps: 30,
+    };
+    assert_eq!(preview_dims(1920, 1080, &high), (1920, 1080));
+    assert_eq!(preview_dims(3840, 2160, &high), (1920, 1080));
+    assert_eq!(preview_dims(1080, 1920, &high), (608, 1080));
+
+    let clamped = PreviewConfig {
+        enabled: true,
+        max_width: 0,
+        max_height: 99999,
+        fps: 0,
+    };
+    assert_eq!(preview_dims(1920, 1080, &clamped), (160, 90));
+}
+
+#[test]
+fn tick_without_outputs_invalidates_program_target_reuse() {
+    let _gl_guard = gl_test_lock();
+    let Some(mut engine) = transition_test_engine(false) else {
+        return;
+    };
+    engine.program_target_fresh = true;
+    engine.tick(Instant::now());
+    assert!(!engine.program_target_fresh);
+}
+
+#[test]
+fn dmabuf_export_roundtrip_preserves_orientation() {
+    let _gl_guard = gl_test_lock();
+    let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+        "/dev/dri/renderD129"
+    } else {
+        "/dev/dri/renderD128"
+    };
+    let Ok(gl) = GlEngine::new(render_node) else {
+        return;
+    };
+    if !gl.has_dmabuf_export() {
+        return;
+    }
+    gl.make_current();
+    let src = gl.target_new(4, 4);
+    let export_target = gl.target_new(4, 4);
+    let dst = gl.target_new(4, 4);
+    let red = [255u8, 0, 0, 255];
+    let blue = [0u8, 0, 255, 255];
+    let red_tex = gl.texture_create(1, 1, &red);
+    let blue_tex = gl.texture_create(1, 1, &blue);
+    gl.bind_target(Some(&src));
+    gl.clear(0.0, 0.0, 0.0, 1.0);
+    gl.draw_texture(
+        &src,
+        red_tex,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        4.0,
+        2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        FLAG_OPAQUE,
+        1.0,
+    );
+    gl.draw_texture(
+        &src,
+        blue_tex,
+        1.0,
+        1.0,
+        0.0,
+        2.0,
+        4.0,
+        2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        FLAG_OPAQUE,
+        1.0,
+    );
+    gl.bind_target(Some(&export_target));
+    gl.draw_target_ex(
+        &export_target,
+        &src,
+        0.0,
+        0.0,
+        4.0,
+        4.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        FLAG_COPY | FLAG_OPAQUE,
+        1.0,
+    );
+    let Some(export) = gl.export_target_dmabuf(&export_target) else {
+        panic!(
+            "dmabuf export failed: {}",
+            camerino_render::gl::last_gl_error()
+        );
+    };
+    let imported = gl.texture_create(4, 4, &[0u8; 64]);
+    assert!(gl.texture_update_dmabuf(
+        imported,
+        4,
+        4,
+        export.fourcc,
+        export.modifier,
+        export.fd,
+        export.offset,
+        export.stride,
+    ));
+    unsafe {
+        libc::close(export.fd);
+    }
+    gl.bind_target(Some(&dst));
+    gl.clear(0.0, 0.0, 0.0, 1.0);
+    gl.draw_texture(
+        &dst,
+        imported,
+        4.0,
+        4.0,
+        0.0,
+        0.0,
+        4.0,
+        4.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        FLAG_OPAQUE,
+        1.0,
+    );
+    let mut buf = vec![0u8; 4 * 4 * 4];
+    assert!(gl.read_target(&dst, &mut buf));
+    let top = &buf[0..4];
+    let bottom = &buf[3 * 4 * 4..3 * 4 * 4 + 4];
+    assert!(top[0] > 200 && top[2] < 50, "top row was {top:?}");
+    assert!(
+        bottom[2] > 200 && bottom[0] < 50,
+        "bottom row was {bottom:?}"
+    );
+    gl.texture_destroy(red_tex);
+    gl.texture_destroy(blue_tex);
+    gl.texture_destroy(imported);
+}
+
+#[test]
+fn placement_scale_filters_sample_and_clamp_to_crop() {
+    let _gl_guard = gl_test_lock();
+    let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+        "/dev/dri/renderD129"
+    } else {
+        "/dev/dri/renderD128"
+    };
+    let Ok(gl) = GlEngine::new(render_node) else {
+        return;
+    };
+    gl.make_current();
+    let red_blue = [
+        255u8, 0, 0, 255, //
+        0, 0, 255, 255,
+    ];
+    let tex = gl.texture_create(2, 1, &red_blue);
+    let dst = gl.target_new(4, 1);
+    let render = |scale_filter: ScaleFilter| {
+        gl.bind_target(Some(&dst));
+        gl.clear(0.0, 0.0, 0.0, 1.0);
+        gl.draw_texture_filtered(
+            &dst,
+            tex,
+            2.0,
+            1.0,
+            0.0,
+            0.0,
+            4.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_OPAQUE,
+            1.0,
+            scale_filter,
+        );
+        let mut buf = vec![0u8; 4 * 4];
+        assert!(gl.read_target(&dst, &mut buf));
+        buf
+    };
+    let nearest = render(ScaleFilter::Nearest);
+    assert!(
+        nearest[0] > 200 && nearest[2] < 50,
+        "nearest left {nearest:?}"
+    );
+    assert!(
+        nearest[8] < 50 && nearest[10] > 200,
+        "nearest right {nearest:?}"
+    );
+    let bilinear = render(ScaleFilter::Bilinear);
+    assert!(
+        bilinear[4] > 20 && bilinear[6] > 20,
+        "bilinear left blend {bilinear:?}"
+    );
+    assert!(
+        bilinear[8] > 20 && bilinear[10] > 20,
+        "bilinear right blend {bilinear:?}"
+    );
+    let area_dst = gl.target_new(1, 1);
+    gl.bind_target(Some(&area_dst));
+    gl.clear(0.0, 0.0, 0.0, 1.0);
+    gl.draw_texture_filtered(
+        &area_dst,
+        tex,
+        2.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        FLAG_OPAQUE,
+        1.0,
+        ScaleFilter::Area,
+    );
+    let mut area = vec![0u8; 4];
+    assert!(gl.read_target(&area_dst, &mut area));
+    assert!(
+        area[0] > 100 && area[2] > 100,
+        "area should average red and blue {area:?}"
+    );
+
+    let red_green_blue = [
+        255u8, 0, 0, 255, //
+        0, 255, 0, 255, //
+        0, 0, 255, 255,
+    ];
+    let crop_tex = gl.texture_create(3, 1, &red_green_blue);
+    let wide = gl.target_new(6, 1);
+    for scale_filter in [
+        ScaleFilter::Nearest,
+        ScaleFilter::Area,
+        ScaleFilter::Bilinear,
+        ScaleFilter::Bicubic,
+    ] {
+        gl.bind_target(Some(&wide));
+        gl.clear(0.0, 0.0, 0.0, 1.0);
+        gl.draw_texture_filtered(
+            &wide,
+            crop_tex,
+            3.0,
+            1.0,
+            0.0,
+            0.0,
+            6.0,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            FLAG_OPAQUE,
+            1.0,
+            scale_filter,
+        );
+        let mut buf = vec![0u8; 6 * 4];
+        assert!(gl.read_target(&wide, &mut buf));
+        for pixel in buf.as_chunks::<4>().0 {
+            assert!(
+                pixel[0] < 10 && pixel[2] < 10 && pixel[1] > 245,
+                "{scale_filter:?} leaked outside crop: {pixel:?}"
+            );
+        }
+    }
+    gl.texture_destroy(tex);
+    gl.texture_destroy(crop_tex);
+}
+
+#[test]
+fn gpu_rect_and_stroke_render_fill_and_alignment() {
+    let _gl_guard = gl_test_lock();
+    let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+        "/dev/dri/renderD129"
+    } else {
+        "/dev/dri/renderD128"
+    };
+    let Ok(gl) = GlEngine::new(render_node) else {
+        return;
+    };
+    gl.make_current();
+    let dst = gl.target_new(12, 12);
+    let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 12 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let render = |draw: &dyn Fn()| -> Vec<u8> {
+        gl.bind_target(Some(&dst));
+        gl.clear(0.0, 0.0, 0.0, 1.0);
+        draw();
+        let mut buf = vec![0u8; 12 * 12 * 4];
+        assert!(gl.read_target(&dst, &mut buf));
+        buf
+    };
+
+    let fill = render(&|| {
+        gl.draw_rect(&dst, 2.0, 2.0, 8.0, 8.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+    });
+    let inside = pixel(&fill, 2, 2);
+    assert!(
+        inside[0] > 240 && inside[1] < 15 && inside[2] < 15,
+        "{inside:?}"
+    );
+    let outside = pixel(&fill, 1, 1);
+    assert!(
+        outside[0] < 15 && outside[1] < 15 && outside[2] < 15,
+        "{outside:?}"
+    );
+
+    let alpha = render(&|| {
+        gl.draw_rect(&dst, 0.0, 0.0, 4.0, 4.0, 0.0, 1.0, 0.0, 0.0, 0.5, 1.0);
+    });
+    let half = pixel(&alpha, 2, 2);
+    assert!(
+        (100..=155).contains(&half[0]),
+        "alpha blend should halve red: {half:?}"
+    );
+
+    let inside_stroke = render(&|| {
+        gl.draw_rect(&dst, 2.0, 2.0, 8.0, 8.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+        gl.draw_rect_stroke(
+            &dst, 2.0, 2.0, 8.0, 8.0, 0.0, -2.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+        );
+    });
+    let border = pixel(&inside_stroke, 2, 2);
+    assert!(border[1] > 240 && border[0] < 15, "{border:?}");
+    let center = pixel(&inside_stroke, 6, 6);
+    assert!(center[0] > 240 && center[1] < 15, "{center:?}");
+
+    let outside_stroke = render(&|| {
+        gl.draw_rect_stroke(
+            &dst, 4.0, 4.0, 4.0, 4.0, 0.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+        );
+    });
+    let outer_ring = pixel(&outside_stroke, 2, 2);
+    assert!(outer_ring[2] > 240 && outer_ring[0] < 15, "{outer_ring:?}");
+    let outer_limit = pixel(&outside_stroke, 1, 1);
+    assert!(
+        outer_limit[2] < 15 && outer_limit[0] < 15,
+        "{outer_limit:?}"
+    );
+    let inner = pixel(&outside_stroke, 5, 5);
+    assert!(inner[2] < 15 && inner[0] < 15, "{inner:?}");
+
+    let center_stroke = render(&|| {
+        gl.draw_rect_stroke(
+            &dst, 3.0, 3.0, 6.0, 6.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+        );
+    });
+    let centered = pixel(&center_stroke, 3, 5);
+    assert!(centered[2] > 240 && centered[0] < 15, "{centered:?}");
+    let centered_out = pixel(&center_stroke, 2, 5);
+    assert!(
+        centered_out[2] > 240 && centered_out[0] < 15,
+        "{centered_out:?}"
+    );
+    let centered_in = pixel(&center_stroke, 5, 5);
+    assert!(
+        centered_in[2] < 15 && centered_in[0] < 15,
+        "{centered_in:?}"
+    );
+}
+
+#[test]
+fn gpu_rounded_rect_stroke_and_texture_clip_corners() {
+    let _gl_guard = gl_test_lock();
+    let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+        "/dev/dri/renderD129"
+    } else {
+        "/dev/dri/renderD128"
+    };
+    let Ok(gl) = GlEngine::new(render_node) else {
+        return;
+    };
+    gl.make_current();
+    let dst = gl.target_new(20, 20);
+    let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 20 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let render = |draw: &dyn Fn()| -> Vec<u8> {
+        gl.bind_target(Some(&dst));
+        gl.clear(0.0, 0.0, 0.0, 1.0);
+        draw();
+        let mut buf = vec![0u8; 20 * 20 * 4];
+        assert!(gl.read_target(&dst, &mut buf));
+        buf
+    };
+
+    let fill = render(&|| {
+        gl.draw_rect(&dst, 2.0, 2.0, 16.0, 16.0, 8.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+    });
+    let corner = pixel(&fill, 3, 3);
+    assert!(
+        corner[0] < 15 && corner[1] < 15 && corner[2] < 15,
+        "rounded fill corner not clipped {corner:?}"
+    );
+    let center = pixel(&fill, 10, 10);
+    assert!(
+        center[0] > 240 && center[1] < 15,
+        "rounded fill center {center:?}"
+    );
+    let near_corner = pixel(&fill, 6, 6);
+    assert!(
+        near_corner[0] > 240 && near_corner[1] < 15,
+        "rounded fill interior {near_corner:?}"
+    );
+
+    let stroke = render(&|| {
+        gl.draw_rect_stroke(
+            &dst, 4.0, 4.0, 12.0, 12.0, 4.0, -2.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+        );
+    });
+    let outer_corner = pixel(&stroke, 4, 4);
+    assert!(
+        outer_corner[2] < 15 && outer_corner[1] < 15,
+        "rounded stroke corner not clipped {outer_corner:?}"
+    );
+    let curved = pixel(&stroke, 5, 5);
+    assert!(
+        curved[2] > 240 && curved[1] < 15,
+        "rounded stroke curve {curved:?}"
+    );
+    let top = pixel(&stroke, 10, 4);
+    assert!(
+        top[2] > 240 && top[1] < 15,
+        "rounded stroke straight edge {top:?}"
+    );
+    let hollow = pixel(&stroke, 10, 10);
+    assert!(
+        hollow[2] < 15 && hollow[1] < 15,
+        "rounded stroke center {hollow:?}"
+    );
+
+    let red = [255u8, 0, 0, 255];
+    let tex = gl.texture_create(1, 1, &red);
+    let texture = render(&|| {
+        gl.draw_texture_filtered(
+            &dst,
+            tex,
+            1.0,
+            1.0,
+            2.0,
+            2.0,
+            16.0,
+            16.0,
+            8.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            FLAG_OPAQUE,
+            1.0,
+            ScaleFilter::Bilinear,
+        );
+    });
+    let texture_corner = pixel(&texture, 3, 3);
+    assert!(
+        texture_corner[0] < 15 && texture_corner[1] < 15 && texture_corner[2] < 15,
+        "rounded texture corner not clipped {texture_corner:?}"
+    );
+    let texture_center = pixel(&texture, 10, 10);
+    assert!(
+        texture_center[0] > 240 && texture_center[1] < 15,
+        "rounded texture center {texture_center:?}"
+    );
+    gl.texture_destroy(tex);
+}
+
+#[test]
+fn render_scene_draws_placement_fill_and_stroke_without_texture() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Missing", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 20.0;
+    placement.y = 10.0;
+    placement.w = 80.0;
+    placement.h = 60.0;
+    placement.fill_enabled = true;
+    placement.fill_color = "#ff0000".into();
+    placement.stroke_enabled = true;
+    placement.stroke_color = "#0000ff".into();
+    placement.stroke_width = 10.0;
+    placement.stroke_align = StrokeAlign::Inside;
+    profile.scenes[0].placements.push(placement);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let center = pixel(60, 40);
+    assert!(center[0] > 240 && center[2] < 15, "fill missing {center:?}");
+    let border = pixel(20, 10);
+    assert!(
+        border[2] > 240 && border[0] < 15,
+        "stroke missing {border:?}"
+    );
+    let outside = pixel(10, 5);
+    assert!(outside[0] < 15 && outside[2] < 15, "outside {outside:?}");
+}
+
+#[test]
+fn render_scene_rounds_solid_color_content_and_stroke_corners() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::SolidColor {
+        color: "#00ff00".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Green", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 20.0;
+    placement.y = 10.0;
+    placement.w = 80.0;
+    placement.h = 60.0;
+    placement.stroke_enabled = true;
+    placement.stroke_color = "#0000ff".into();
+    placement.stroke_width = 10.0;
+    placement.stroke_align = StrokeAlign::Inside;
+    placement.corner_radius = 30.0;
+    profile.scenes[0].placements.push(placement);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let center = pixel(60, 40);
+    assert!(
+        center[1] > 240 && center[0] < 15 && center[2] < 15,
+        "content missing {center:?}"
+    );
+    let top_border = pixel(60, 10);
+    assert!(
+        top_border[2] > 240 && top_border[0] < 15 && top_border[1] < 15,
+        "stroke missing {top_border:?}"
+    );
+    let corner = pixel(20, 10);
+    assert!(
+        corner[0] < 15 && corner[1] < 15 && corner[2] < 15,
+        "rounded corner should be clipped away {corner:?}"
+    );
+    let inner = pixel(40, 30);
+    assert!(
+        inner[1] > 240 && inner[0] < 15 && inner[2] < 15,
+        "content missing inside rounded corner {inner:?}"
+    );
+}
+
+#[test]
+fn render_scene_ignores_fill_for_solid_color() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::SolidColor {
+        color: "#00ff00".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Green", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 20.0;
+    placement.y = 10.0;
+    placement.w = 80.0;
+    placement.h = 60.0;
+    placement.bounds_mode = BoundsMode::Fit;
+    placement.bounds_w = 80.0;
+    placement.bounds_h = 80.0;
+    placement.fill_enabled = true;
+    placement.fill_color = "#ff0000".into();
+    profile.scenes[0].placements.push(placement);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let content = pixel(60, 50);
+    assert!(
+        content[1] > 240 && content[0] < 15,
+        "solid color content missing {content:?}"
+    );
+    let padding = pixel(60, 12);
+    assert!(
+        padding[0] < 15 && padding[1] < 15 && padding[2] < 15,
+        "fill should be ignored for Solid Color {padding:?}"
+    );
+}
+
+#[test]
+fn render_scene_draws_outer_shadow_behind_fill_and_clipped_outside_silhouette() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Missing", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 40.0;
+    placement.y = 20.0;
+    placement.w = 80.0;
+    placement.h = 50.0;
+    placement.fill_enabled = true;
+    placement.fill_color = "#00ff00".into();
+    placement.shadows.push(ShadowConfig {
+        enabled: true,
+        kind: ShadowKind::Outer,
+        color: "#0000ff".into(),
+        offset_x: 10.0,
+        offset_y: 10.0,
+        blur: 0.0,
+        spread: 0.0,
+    });
+    profile.scenes[0].placements.push(placement);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let inside = pixel(80, 45);
+    assert!(
+        inside[1] > 240 && inside[2] < 15,
+        "fill should cover shadow inside the silhouette {inside:?}"
+    );
+    let right = pixel(124, 50);
+    assert!(
+        right[2] > 240 && right[0] < 15 && right[1] < 15,
+        "outer shadow missing on the right {right:?}"
+    );
+    let bottom = pixel(80, 75);
+    assert!(
+        bottom[2] > 240 && bottom[0] < 15 && bottom[1] < 15,
+        "outer shadow missing below {bottom:?}"
+    );
+    let outside = pixel(35, 15);
+    assert!(
+        outside[0] < 15 && outside[1] < 15 && outside[2] < 15,
+        "shadow should not extend above-left {outside:?}"
+    );
+}
+
+#[test]
+fn render_scene_stacks_inner_shadows_in_list_order() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Missing", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 40.0;
+    placement.y = 20.0;
+    placement.w = 80.0;
+    placement.h = 50.0;
+    placement.fill_enabled = true;
+    placement.fill_color = "#00ff00".into();
+    placement.shadows.push(ShadowConfig {
+        enabled: true,
+        kind: ShadowKind::Inner,
+        color: "#ff0000".into(),
+        offset_x: 0.0,
+        offset_y: 0.0,
+        blur: 0.0,
+        spread: 10.0,
+    });
+    placement.shadows.push(ShadowConfig {
+        enabled: true,
+        kind: ShadowKind::Inner,
+        color: "#0000ff".into(),
+        offset_x: 0.0,
+        offset_y: 0.0,
+        blur: 0.0,
+        spread: 3.0,
+    });
+    profile.scenes[0].placements.push(placement);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let edge = pixel(41, 45);
+    assert!(
+        edge[2] > 240 && edge[0] < 15 && edge[1] < 15,
+        "second inner shadow should stack over the first {edge:?}"
+    );
+    let mid_ring = pixel(46, 45);
+    assert!(
+        mid_ring[0] > 240 && mid_ring[2] < 15 && mid_ring[1] < 15,
+        "first inner shadow should remain visible between the rings {mid_ring:?}"
+    );
+    let center = pixel(80, 45);
+    assert!(
+        center[1] > 240 && center[0] < 15 && center[2] < 15,
+        "inner shadows should leave the center uncovered {center:?}"
+    );
+    let outside = pixel(35, 45);
+    assert!(
+        outside[0] < 15 && outside[1] < 15 && outside[2] < 15,
+        "inner shadow should stay clipped inside the silhouette {outside:?}"
+    );
+}
+
+#[test]
+fn render_scene_blurs_outer_shadow_with_gaussian_falloff() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Missing", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 40.0;
+    placement.y = 20.0;
+    placement.w = 80.0;
+    placement.h = 50.0;
+    placement.fill_enabled = true;
+    placement.fill_color = "#00ff00".into();
+    placement.shadows.push(ShadowConfig {
+        enabled: true,
+        kind: ShadowKind::Outer,
+        color: "#0000ff".into(),
+        offset_x: 0.0,
+        offset_y: 0.0,
+        blur: 20.0,
+        spread: 0.0,
+    });
+    profile.scenes[0].placements.push(placement);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let near = pixel(125, 45);
+    assert!(
+        near[2] > 20 && near[2] < 230 && near[0] < 15 && near[1] < 15,
+        "blurred shadow should have partial coverage near the edge {near:?}"
+    );
+    let far = pixel(155, 45);
+    assert!(
+        far[0] < 15 && far[1] < 15 && far[2] < 15,
+        "blurred shadow should fade out away from the edge {far:?}"
+    );
+    let inside = pixel(80, 45);
+    assert!(
+        inside[1] > 240 && inside[2] < 15,
+        "fill should stay clean inside the silhouette {inside:?}"
+    );
+}
+
+#[test]
+fn gpu_yuv_conversion_preserves_orientation_and_color() {
+    let _gl_guard = gl_test_lock();
+    let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+        "/dev/dri/renderD129"
+    } else {
+        "/dev/dri/renderD128"
+    };
+    let Ok(gl) = GlEngine::new(render_node) else {
+        return;
+    };
+    gl.make_current();
+    let src = gl.target_new(4, 4);
+    let red = [255u8, 0, 0, 255];
+    let blue = [0u8, 0, 255, 255];
+    let red_tex = gl.texture_create(1, 1, &red);
+    let blue_tex = gl.texture_create(1, 1, &blue);
+    gl.bind_target(Some(&src));
+    gl.clear(0.0, 0.0, 0.0, 1.0);
+    gl.draw_texture(
+        &src,
+        red_tex,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        4.0,
+        2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        FLAG_OPAQUE,
+        1.0,
+    );
+    gl.draw_texture(
+        &src,
+        blue_tex,
+        1.0,
+        1.0,
+        0.0,
+        2.0,
+        4.0,
+        2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        FLAG_OPAQUE,
+        1.0,
+    );
+    let spec = YuvConversionSpec {
+        width: 4,
+        height: 4,
+        color_space: ColorSpace::Bt709,
+        color_range: ColorRange::Limited,
+    };
+    let check_frame = |frame: &VideoFrame| {
+        let data = frame.data();
+        assert_eq!(data.len(), 4 * 4 * 3 / 2);
+        assert_eq!(data[0], 63, "top red luma");
+        assert_eq!(data[12], 32, "bottom blue luma");
+        assert_eq!(data[16], 102, "red Cb");
+        assert_eq!(data[17], 240, "red Cr");
+    };
+    let converter = YuvFrameConverter::new(&gl, spec).unwrap();
+    let sync_frame = converter.convert_sync(&gl, &src).unwrap();
+    check_frame(&sync_frame);
+
+    let mut async_converter = YuvFrameConverter::new(&gl, spec).unwrap();
+    let immediate = async_converter.queue(&gl, &src);
+    let async_frame = match immediate {
+        Some(frame) => frame,
+        None => async_converter
+            .flush(&gl, Duration::from_secs(1))
+            .into_iter()
+            .next()
+            .expect("queued PBO frame was not flushed"),
+    };
+    check_frame(&async_frame);
+    gl.texture_destroy(red_tex);
+    gl.texture_destroy(blue_tex);
+}
+
+#[test]
+fn reconnect_backoff_grows_and_caps() {
+    assert_eq!(reconnect_delay(0), Duration::from_secs(1));
+    assert_eq!(reconnect_delay(1), Duration::from_secs(2));
+    assert_eq!(reconnect_delay(2), Duration::from_secs(4));
+    assert_eq!(reconnect_delay(3), Duration::from_secs(8));
+    assert_eq!(reconnect_delay(4), Duration::from_secs(16));
+    assert_eq!(reconnect_delay(5), Duration::from_secs(30));
+    assert_eq!(reconnect_delay(100), Duration::from_secs(30));
+}
+
+#[test]
+fn stream_handle_reports_reconnecting_phase() {
+    let mut handle = StreamHandle {
+        key: String::new(),
+        started_at: Instant::now(),
+        phase: StreamPhase::Live,
+        sink: None,
+        sink_id: None,
+        stall_timeout: Duration::from_secs(10),
+        ladder: vec![6000, 4200, 3000],
+        rung: 0,
+        audio_bitrate_kbps: 160,
+        pressure_since: None,
+        stable_since: None,
+        adjust_retry_at: None,
+    };
+    assert!(!handle.is_reconnecting());
+    assert_eq!(handle.total_bitrate_kbps(), 6160);
+    handle.phase = StreamPhase::Reconnecting {
+        attempt: 1,
+        next_attempt_at: None,
+    };
+    assert!(handle.is_reconnecting());
+}
+
+fn adaptive_test_handle(now: Instant) -> StreamHandle {
+    StreamHandle {
+        key: String::new(),
+        started_at: now,
+        phase: StreamPhase::Live,
+        sink: None,
+        sink_id: None,
+        stall_timeout: Duration::from_secs(10),
+        ladder: vec![6000, 4200, 3000],
+        rung: 0,
+        audio_bitrate_kbps: 160,
+        pressure_since: None,
+        stable_since: None,
+        adjust_retry_at: None,
+    }
+}
+
+#[test]
+fn adaptive_controller_uses_hysteresis_and_floor() {
+    let t0 = Instant::now();
+    let mut handle = adaptive_test_handle(t0);
+    assert_eq!(
+        handle.update_adaptive(t0, true, false, true, false, false),
+        AdaptiveDecision::None
+    );
+    assert_eq!(
+        handle.update_adaptive(t0, true, false, true, false, true),
+        AdaptiveDecision::None
+    );
+    assert_eq!(
+        handle.update_adaptive(
+            t0 + Duration::from_millis(1500),
+            true,
+            false,
+            true,
+            false,
+            true
+        ),
+        AdaptiveDecision::None
+    );
+    assert_eq!(
+        handle.update_adaptive(t0 + Duration::from_secs(2), true, false, true, false, true),
+        AdaptiveDecision::Down { immediate: false }
+    );
+    assert_eq!(
+        handle.update_adaptive(t0 + Duration::from_secs(3), true, false, true, true, false),
+        AdaptiveDecision::Down { immediate: true }
+    );
+    handle.rung = 2;
+    assert_eq!(
+        handle.update_adaptive(t0 + Duration::from_secs(4), true, false, true, true, false),
+        AdaptiveDecision::None
+    );
+    assert_eq!(
+        handle.update_adaptive(t0 + Duration::from_secs(4), true, true, true, true, true),
+        AdaptiveDecision::None
+    );
+    assert_eq!(
+        handle.update_adaptive(t0 + Duration::from_secs(4), false, false, true, true, true),
+        AdaptiveDecision::None
+    );
+    handle.rung = 2;
+    assert_eq!(handle.bitrate_kbps(), 3000);
+}
+
+#[test]
+fn adaptive_controller_ignores_congestion_before_sink_starts() {
+    let t0 = Instant::now();
+    let mut handle = adaptive_test_handle(t0);
+    // Connection setup backlog and blocked waits before the first keyframe
+    // reaches the server must not count as upload congestion.
+    assert_eq!(
+        handle.update_adaptive(t0, true, false, false, true, true),
+        AdaptiveDecision::None
+    );
+    assert_eq!(
+        handle.update_adaptive(t0 + Duration::from_secs(3), true, false, false, true, true),
+        AdaptiveDecision::None
+    );
+    assert!(handle.pressure_since.is_none());
+    assert!(handle.stable_since.is_none());
+    assert_eq!(handle.rung, 0);
+    // Once the sink is live, sustained pressure still lowers the bitrate.
+    assert_eq!(
+        handle.update_adaptive(t0 + Duration::from_secs(4), true, false, true, false, true),
+        AdaptiveDecision::None
+    );
+    assert_eq!(
+        handle.update_adaptive(t0 + Duration::from_secs(6), true, false, true, false, true),
+        AdaptiveDecision::Down { immediate: false }
+    );
+}
+
+#[test]
+fn adaptive_controller_upshifts_after_stable_period() {
+    let t0 = Instant::now();
+    let mut handle = adaptive_test_handle(t0);
+    handle.rung = 1;
+    assert_eq!(
+        handle.update_adaptive(t0, true, false, true, false, false),
+        AdaptiveDecision::None
+    );
+    assert_eq!(
+        handle.update_adaptive(
+            t0 + Duration::from_secs(29),
+            true,
+            false,
+            true,
+            false,
+            false
+        ),
+        AdaptiveDecision::None
+    );
+    assert_eq!(
+        handle.update_adaptive(
+            t0 + Duration::from_secs(31),
+            true,
+            false,
+            true,
+            false,
+            false
+        ),
+        AdaptiveDecision::Up
+    );
+    handle.adjust_retry_at = Some(t0 + Duration::from_secs(40));
+    assert_eq!(
+        handle.update_adaptive(
+            t0 + Duration::from_secs(35),
+            true,
+            false,
+            true,
+            false,
+            false
+        ),
+        AdaptiveDecision::None
+    );
+}
+
+fn transition_test_profile(studio_mode: bool) -> Profile {
+    Profile {
+        studio_mode,
+        scenes: vec![
+            SceneConfig::new("scene-1", "Scene 1"),
+            SceneConfig::new("scene-2", "Scene 2"),
+            SceneConfig::new("scene-3", "Scene 3"),
+        ],
+        transitions: TransitionsConfig {
+            selected: "fade".to_string(),
+            fade_duration_ms: 300,
+            ..TransitionsConfig::default()
+        },
+        ..Profile::default()
+    }
+}
+
+fn transition_test_engine(studio_mode: bool) -> Option<Engine> {
+    Engine::new(
+        transition_test_profile(studio_mode),
+        PreviewConfig::default(),
+    )
+    .ok()
+}
+
+#[test]
+fn transition_audio_mix_crossfades_and_switches_at_stinger_point() {
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let fade = scene_audio_mix_for_transition(0, 0.5, 150.0, 0, "scene-1".into(), "scene-2".into());
+    assert_eq!(fade.from.as_deref(), Some("scene-1"));
+    assert_eq!(fade.to.as_deref(), Some("scene-2"));
+    assert!((fade.from_gain - half).abs() < 1e-6);
+    assert!((fade.to_gain - half).abs() < 1e-6);
+
+    let slide = scene_audio_mix_for_transition(1, 0.0, 0.0, 0, "scene-1".into(), "scene-2".into());
+    assert_eq!(slide.from_gain, 1.0);
+    assert_eq!(slide.to_gain, 0.0);
+
+    let before =
+        scene_audio_mix_for_transition(2, 0.5, 400.0, 600, "scene-1".into(), "scene-2".into());
+    assert_eq!(before.from.as_deref(), Some("scene-1"));
+    assert!(before.to.is_none());
+    assert_eq!(before.from_gain, 1.0);
+
+    let after =
+        scene_audio_mix_for_transition(2, 0.7, 600.0, 600, "scene-1".into(), "scene-2".into());
+    assert!(after.from.is_none());
+    assert_eq!(after.to.as_deref(), Some("scene-2"));
+    assert_eq!(after.to_gain, 1.0);
+}
+
+#[test]
+fn non_studio_scene_selection_transitions_and_repeat_is_noop() {
+    let _gl_guard = gl_test_lock();
+    let Some(mut engine) = transition_test_engine(false) else {
+        return;
+    };
+    engine.select_scene_preview("scene-2").unwrap();
+    assert!(engine.transition_active());
+    assert_eq!(engine.preview_scene_id, "scene-2");
+    assert_eq!(engine.program_scene_id, "scene-1");
+    let started = engine.transition.as_ref().unwrap().started;
+    let (from, to) = engine.transition_scene_ids();
+    assert_eq!((from.as_str(), to.as_str()), ("scene-1", "scene-2"));
+    engine.select_scene_preview("scene-2").unwrap();
+    assert!(engine.transition_active());
+    assert_eq!(engine.transition.as_ref().unwrap().started, started);
+    assert_eq!(engine.program_scene_id, "scene-1");
+}
+
+#[test]
+fn non_studio_transition_survives_profile_edits_and_finishes_on_tick() {
+    let _gl_guard = gl_test_lock();
+    let Some(mut engine) = transition_test_engine(false) else {
+        return;
+    };
+    engine.select_scene_preview("scene-2").unwrap();
+    let mut edited = engine.profile.clone();
+    edited.transitions.fade_duration_ms = 900;
+    engine.apply_profile(&edited);
+    assert!(engine.transition_active());
+    assert_eq!(engine.preview_scene_id, "scene-2");
+    assert_eq!(engine.program_scene_id, "scene-1");
+    match &engine.transition.as_ref().unwrap().kind {
+        ActiveTransitionKind::Fade { duration_ms } => assert_eq!(*duration_ms, 300),
+        _ => panic!("expected fade transition"),
+    }
+    let started = engine.transition.as_ref().unwrap().started;
+    engine.tick(started + Duration::from_millis(301));
+    assert!(!engine.transition_active());
+    assert_eq!(engine.program_scene_id, "scene-2");
+    assert_eq!(engine.preview_scene_id, "scene-2");
+}
+
+#[test]
+fn non_studio_scene_change_mid_transition_commits_then_transitions() {
+    let _gl_guard = gl_test_lock();
+    let Some(mut engine) = transition_test_engine(false) else {
+        return;
+    };
+    engine.select_scene_preview("scene-2").unwrap();
+    assert_eq!(engine.scene_change("Scene 3", false).unwrap(), "Scene 3");
+    assert_eq!(engine.program_scene_id, "scene-2");
+    assert_eq!(engine.preview_scene_id, "scene-3");
+    let (from, to) = engine.transition_scene_ids();
+    assert_eq!((from.as_str(), to.as_str()), ("scene-2", "scene-3"));
+    let started = engine.transition.as_ref().unwrap().started;
+    assert_eq!(engine.scene_change("Scene 3", false).unwrap(), "Scene 3");
+    assert_eq!(engine.transition.as_ref().unwrap().started, started);
+    assert_eq!(engine.program_scene_id, "scene-2");
+    assert_eq!(engine.scene_change("Scene 3", true).unwrap(), "Scene 3");
+    assert!(!engine.transition_active());
+    assert_eq!(engine.program_scene_id, "scene-3");
+    assert_eq!(engine.preview_scene_id, "scene-3");
+}
+
+#[test]
+fn non_studio_failed_stinger_restores_current_scene() {
+    let _gl_guard = gl_test_lock();
+    let Some(mut engine) = transition_test_engine(false) else {
+        return;
+    };
+    let mut profile = engine.profile.clone();
+    profile.transitions.selected = "stinger".to_string();
+    profile.transitions.stinger_path = "/nonexistent/camerino-stinger.webm".to_string();
+    engine.apply_profile(&profile);
+    let err = engine.select_scene_preview("scene-2").unwrap_err();
+    assert!(err.contains("not found"), "unexpected error: {err}");
+    assert!(!engine.transition_active());
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert_eq!(engine.preview_scene_id, "scene-1");
+    assert!(engine
+        .events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::Error(_))));
+}
+
+#[test]
+fn studio_mode_scene_change_still_transitions() {
+    let _gl_guard = gl_test_lock();
+    let Some(mut engine) = transition_test_engine(true) else {
+        return;
+    };
+    assert_eq!(engine.scene_change("Scene 2", false).unwrap(), "Scene 2");
+    assert!(engine.transition_active());
+    assert_eq!(engine.preview_scene_id, "scene-2");
+    assert_eq!(engine.program_scene_id, "scene-1");
+}

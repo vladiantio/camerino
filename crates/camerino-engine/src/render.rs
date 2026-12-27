@@ -1,0 +1,850 @@
+use super::*;
+
+impl Engine {
+    pub(crate) fn transition_render_info(
+        &self,
+        now: Instant,
+    ) -> Option<(u8, SlideDir, f32, f64, u64, u64)> {
+        let t = self.transition.as_ref()?;
+        let elapsed_ms = now.saturating_duration_since(t.started).as_millis() as f64;
+        let (kind, duration_ms, dir, point_ms) = match &t.kind {
+            ActiveTransitionKind::Fade { duration_ms } => {
+                (0u8, *duration_ms as u64, SlideDir::Left, 0u64)
+            }
+            ActiveTransitionKind::Slide { dir, duration_ms } => {
+                (1u8, *duration_ms as u64, *dir, 0u64)
+            }
+            ActiveTransitionKind::Stinger {
+                point_ms,
+                duration_ms,
+                ..
+            } => (2u8, *duration_ms, SlideDir::Left, *point_ms),
+        };
+        let duration = duration_ms.max(1) as f64;
+        let progress = (elapsed_ms / duration).clamp(0.0, 1.0) as f32;
+        Some((kind, dir, progress, elapsed_ms, point_ms, duration_ms))
+    }
+
+    pub(crate) fn transition_scene_ids(&self) -> (String, String) {
+        match &self.transition {
+            Some(tr) => (tr.from_scene.clone(), tr.to_scene.clone()),
+            None => (String::new(), String::new()),
+        }
+    }
+
+    pub(crate) fn render_transition_scene_pair(
+        &self,
+        profile: &Profile,
+        from_id: &str,
+        to_id: &str,
+    ) {
+        if let Some(scene) = profile.scene(from_id) {
+            self.render_scene(scene, &self.scene_a, 1.0);
+        } else {
+            self.gl.bind_target(Some(&self.scene_a));
+            self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        }
+        if let Some(scene) = profile.scene(to_id) {
+            self.render_scene(scene, &self.scene_b, 1.0);
+        } else {
+            self.gl.bind_target(Some(&self.scene_b));
+            self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        }
+    }
+
+    /// Renders the preview canvas (and optionally the Program preview pane) on demand.
+    /// Returns true when the preview images changed and should be uploaded to the UI.
+    pub fn render_previews(&mut self, include_program: bool) -> bool {
+        let mut browser_changed = false;
+        let mut browser_updates: Vec<(String, u64)> = Vec::new();
+        for (id, rt) in &self.sources {
+            if let Some(b) = rt.browser.as_ref() {
+                if let Ok(gpu) = b.shared.try_borrow() {
+                    let seen = self.browser_seen.get(id).copied();
+                    if seen != Some(gpu.seq) {
+                        browser_changed = true;
+                    }
+                    browser_updates.push((id.clone(), gpu.seq));
+                }
+            }
+        }
+        let transition_active = self.transition.is_some();
+        let pending = self.has_pending_frames();
+        if !self.preview_dirty && !pending && !browser_changed && !transition_active {
+            return false;
+        }
+        self.gl.make_current();
+        self.upload_pending_frames();
+        self.update_stinger_texture();
+        let profile = self.profile.clone();
+        let cw = profile.canvas.width.max(2);
+        let ch = profile.canvas.height.max(2);
+        let preview_w = self.preview_target.width;
+        let preview_scale = preview_w as f32 / cw as f32;
+        let now = Instant::now();
+        let transition_info = self.transition_render_info(now);
+        if transition_info.is_some() {
+            self.update_audio_scene_mix(now);
+        }
+
+        if !profile.studio_mode {
+            if let Some((kind, dir, t, elapsed_ms, point_ms, _duration)) = transition_info {
+                let (from_id, to_id) = self.transition_scene_ids();
+                self.render_transition_scene_pair(&profile, &from_id, &to_id);
+                self.composite_transition_preview(
+                    &self.preview_target,
+                    kind,
+                    dir,
+                    t,
+                    elapsed_ms,
+                    point_ms,
+                    cw,
+                    ch,
+                    preview_scale,
+                );
+            } else if self.has_active_outputs() && self.program_target_fresh {
+                // Program already rendered this exact scene for an active
+                // Output; copy it at preview resolution instead of compositing
+                // the scene a second time.
+                self.gl.bind_target(Some(&self.preview_target));
+                self.gl.draw_target_ex(
+                    &self.preview_target,
+                    &self.program_target,
+                    0.0,
+                    0.0,
+                    self.preview_target.width as f32,
+                    self.preview_target.height as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_COPY | FLAG_FLIP | FLAG_OPAQUE,
+                    1.0,
+                );
+            } else {
+                let preview_scene_id = self.program_scene_id.clone();
+                if let Some(scene) = profile.scene(&preview_scene_id).cloned() {
+                    self.render_scene(&scene, &self.preview_target, preview_scale);
+                } else {
+                    self.gl.bind_target(Some(&self.preview_target));
+                    self.gl.clear(0.0, 0.0, 0.0, 1.0);
+                }
+            }
+        } else {
+            let preview_scene_id = self.preview_scene_id.clone();
+            if let Some(scene) = profile.scene(&preview_scene_id).cloned() {
+                self.render_scene(&scene, &self.preview_target, preview_scale);
+            } else {
+                self.gl.bind_target(Some(&self.preview_target));
+                self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            }
+        }
+
+        if !include_program {
+            self.preview_dirty = false;
+            for (id, seq) in browser_updates {
+                self.browser_seen.insert(id, seq);
+            }
+            return true;
+        }
+        if let Some((kind, dir, t, elapsed_ms, point_ms, _duration)) = transition_info {
+            let (from_id, to_id) = self.transition_scene_ids();
+            self.render_transition_scene_pair(&profile, &from_id, &to_id);
+            self.composite_transition_preview(
+                &self.program_preview_target,
+                kind,
+                dir,
+                t,
+                elapsed_ms,
+                point_ms,
+                cw,
+                ch,
+                preview_scale,
+            );
+        } else {
+            let program_scene_id = self.program_scene_id.clone();
+            if let Some(scene) = profile.scene(&program_scene_id).cloned() {
+                self.render_scene(&scene, &self.program_preview_target, preview_scale);
+            } else {
+                self.gl.bind_target(Some(&self.program_preview_target));
+                self.gl.clear(0.0, 0.0, 0.0, 1.0);
+            }
+        }
+        self.preview_dirty = false;
+        for (id, seq) in browser_updates {
+            self.browser_seen.insert(id, seq);
+        }
+        true
+    }
+
+    pub(crate) fn upload_pending_frames(&mut self) -> bool {
+        let mut uploaded_any = false;
+        // Upload media / capture frames.
+        let source_ids: Vec<String> = self.sources.keys().cloned().collect();
+        for id in &source_ids {
+            let gl = self.gl.clone();
+            let Some(rt) = self.sources.get_mut(id) else {
+                continue;
+            };
+            let media_frame = rt.media.as_ref().and_then(|m| {
+                let uploaded = m.uploaded_generation;
+                m.latest_frame().filter(|f| f.generation != uploaded)
+            });
+            if let Some(frame) = media_frame {
+                let tex_flags = if frame.bgra {
+                    FLAG_SWIZZLE | FLAG_OPAQUE
+                } else {
+                    0
+                };
+                match &mut rt.texture {
+                    SourceTexture::Texture {
+                        texture,
+                        width,
+                        height,
+                        flags,
+                    } => {
+                        if *texture != 0 && *width == frame.width && *height == frame.height {
+                            gl.texture_update(*texture, frame.width, frame.height, &frame.data);
+                            *flags = tex_flags;
+                        } else {
+                            if *texture != 0 {
+                                gl.texture_destroy(*texture);
+                            }
+                            *texture = gl.texture_create(frame.width, frame.height, &frame.data);
+                            *width = frame.width;
+                            *height = frame.height;
+                            *flags = tex_flags;
+                        }
+                    }
+                    other => {
+                        if let SourceTexture::Texture { texture, .. } = other {
+                            if *texture != 0 {
+                                gl.texture_destroy(*texture);
+                            }
+                        }
+                        let tex = gl.texture_create(frame.width, frame.height, &frame.data);
+                        *other = SourceTexture::Texture {
+                            texture: tex,
+                            width: frame.width,
+                            height: frame.height,
+                            flags: tex_flags,
+                        };
+                    }
+                }
+                uploaded_any = true;
+                if let Some(media) = rt.media.as_mut() {
+                    media.uploaded_generation = frame.generation;
+                }
+            }
+
+            let cap_info = rt.capture.as_ref().and_then(|cap| {
+                let uploaded = cap.uploaded_generation;
+                let l = cap.latest.lock().unwrap();
+                let has_frame = !l.data.is_empty() || l.dma.is_some();
+                if l.generation != uploaded && l.width > 0 && l.height > 0 && has_frame {
+                    Some((l.width, l.height, l.format_code, l.generation))
+                } else {
+                    None
+                }
+            });
+            if let Some((w, h, fmt, gen)) = cap_info {
+                let flags = FLAG_OPAQUE | if fmt == 0 { FLAG_SWIZZLE } else { 0 };
+                let mut import_error: Option<String> = None;
+                if let Some(cap) = rt.capture.as_ref() {
+                    let l = cap.latest.lock().unwrap();
+                    match &mut rt.texture {
+                        SourceTexture::Texture {
+                            texture,
+                            width,
+                            height,
+                            flags: f,
+                        } if *texture != 0 && *width == w && *height == h => {
+                            if let Some(dma) = l.dma.as_ref() {
+                                if !gl.texture_update_dmabuf(
+                                    *texture,
+                                    w,
+                                    h,
+                                    dma.fourcc,
+                                    dma.modifier,
+                                    dma.fd,
+                                    dma.offset,
+                                    dma.stride,
+                                ) {
+                                    import_error = Some(camerino_render::gl::last_gl_error());
+                                }
+                            } else {
+                                gl.texture_update(*texture, w, h, &l.data);
+                            }
+                            *f = flags;
+                        }
+                        other => {
+                            if let SourceTexture::Texture { texture, .. } = other {
+                                if *texture != 0 {
+                                    gl.texture_destroy(*texture);
+                                }
+                            }
+                            let tex = if let Some(dma) = l.dma.as_ref() {
+                                let tex = gl.texture_create(w, h, &[]);
+                                if !gl.texture_update_dmabuf(
+                                    tex,
+                                    w,
+                                    h,
+                                    dma.fourcc,
+                                    dma.modifier,
+                                    dma.fd,
+                                    dma.offset,
+                                    dma.stride,
+                                ) {
+                                    import_error = Some(camerino_render::gl::last_gl_error());
+                                }
+                                tex
+                            } else {
+                                gl.texture_create(w, h, &l.data)
+                            };
+                            *other = SourceTexture::Texture {
+                                texture: tex,
+                                width: w,
+                                height: h,
+                                flags,
+                            };
+                        }
+                    }
+                }
+                uploaded_any = true;
+                if let Some(cap_mut) = rt.capture.as_mut() {
+                    cap_mut.uploaded_generation = gen;
+                    if let Some(err) = import_error {
+                        if !cap_mut.import_error_logged {
+                            cap_mut.import_error_logged = true;
+                            eprintln!("camerino: dmabuf texture import failed: {err}");
+                        }
+                    }
+                }
+            }
+        }
+        uploaded_any
+    }
+
+    pub(crate) fn has_pending_frames(&self) -> bool {
+        for rt in self.sources.values() {
+            if let Some(media) = rt.media.as_ref() {
+                if media.latest_generation() != media.uploaded_generation {
+                    return true;
+                }
+            }
+            if let Some(cap) = rt.capture.as_ref() {
+                let uploaded = cap.uploaded_generation;
+                let l = cap.latest.lock().unwrap();
+                if l.generation != uploaded
+                    && l.width > 0
+                    && l.height > 0
+                    && (!l.data.is_empty() || l.dma.is_some())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn update_stinger_texture(&mut self) {
+        // Update stinger texture.
+        let gl_stinger = self.gl.clone();
+        if let Some(t) = self.transition.as_mut() {
+            if let ActiveTransitionKind::Stinger { runtime, .. } = &mut t.kind {
+                if let Some(frame) = runtime.latest_frame() {
+                    if frame.generation != runtime.uploaded_generation {
+                        if self.stinger_texture == 0
+                            || self.stinger_tex_w != frame.width
+                            || self.stinger_tex_h != frame.height
+                        {
+                            if self.stinger_texture != 0 {
+                                gl_stinger.texture_destroy(self.stinger_texture);
+                            }
+                            self.stinger_texture =
+                                gl_stinger.texture_create(frame.width, frame.height, &frame.data);
+                            self.stinger_tex_w = frame.width;
+                            self.stinger_tex_h = frame.height;
+                        } else {
+                            gl_stinger.texture_update(
+                                self.stinger_texture,
+                                frame.width,
+                                frame.height,
+                                &frame.data,
+                            );
+                        }
+                        self.stinger_uploaded_generation = frame.generation;
+                        runtime.uploaded_generation = frame.generation;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn composite_transition(
+        &self,
+        kind: u8,
+        dir: SlideDir,
+        t: f32,
+        elapsed_ms: f64,
+        point_ms: u64,
+        cw: u32,
+        ch: u32,
+        scale: f32,
+    ) {
+        self.gl.bind_target(Some(&self.program_target));
+        self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        let w = cw as f32;
+        let h = ch as f32;
+        let stinger_tex = self.stinger_texture;
+        let stinger_w = self.stinger_tex_w as f32;
+        let stinger_h = self.stinger_tex_h as f32;
+        let target = &self.program_target;
+        let a = &self.scene_a;
+        let b = &self.scene_b;
+        let gl = &self.gl;
+        match kind {
+            0 => {
+                gl.draw_target_ex(
+                    target,
+                    a,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                gl.draw_target_ex(
+                    target,
+                    b,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    t,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+            }
+            1 => {
+                let (ax, ay, bx, by) = match dir {
+                    SlideDir::Left => (-w * t, 0.0, w * (1.0 - t), 0.0),
+                    SlideDir::Right => (w * t, 0.0, -w * (1.0 - t), 0.0),
+                    SlideDir::Up => (0.0, -h * t, 0.0, h * (1.0 - t)),
+                    SlideDir::Down => (0.0, h * t, 0.0, -h * (1.0 - t)),
+                };
+                gl.draw_target_ex(
+                    target,
+                    a,
+                    ax,
+                    ay,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                gl.draw_target_ex(
+                    target,
+                    b,
+                    bx,
+                    by,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+            }
+            _ => {
+                let show_b = elapsed_ms >= point_ms as f64;
+                let scene = if show_b { b } else { a };
+                gl.draw_target_ex(
+                    target,
+                    scene,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                if stinger_tex != 0 {
+                    gl.draw_texture(
+                        target,
+                        stinger_tex,
+                        stinger_w,
+                        stinger_h,
+                        0.0,
+                        0.0,
+                        w,
+                        h,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        0,
+                        scale,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn composite_transition_preview(
+        &self,
+        target: &GlTarget,
+        kind: u8,
+        dir: SlideDir,
+        t: f32,
+        elapsed_ms: f64,
+        point_ms: u64,
+        cw: u32,
+        ch: u32,
+        scale: f32,
+    ) {
+        self.gl.bind_target(Some(target));
+        self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        let w = cw as f32;
+        let h = ch as f32;
+        let stinger_tex = self.stinger_texture;
+        let stinger_w = self.stinger_tex_w as f32;
+        let stinger_h = self.stinger_tex_h as f32;
+        let a = &self.scene_a;
+        let b = &self.scene_b;
+        let gl = &self.gl;
+        match kind {
+            0 => {
+                gl.draw_target_ex(
+                    target,
+                    a,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                gl.draw_target_ex(
+                    target,
+                    b,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    t,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+            }
+            1 => {
+                let (ax, ay, bx, by) = match dir {
+                    SlideDir::Left => (-w * t, 0.0, w * (1.0 - t), 0.0),
+                    SlideDir::Right => (w * t, 0.0, -w * (1.0 - t), 0.0),
+                    SlideDir::Up => (0.0, -h * t, 0.0, h * (1.0 - t)),
+                    SlideDir::Down => (0.0, h * t, 0.0, -h * (1.0 - t)),
+                };
+                gl.draw_target_ex(
+                    target,
+                    a,
+                    ax,
+                    ay,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                gl.draw_target_ex(
+                    target,
+                    b,
+                    bx,
+                    by,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+            }
+            _ => {
+                let show_b = elapsed_ms >= point_ms as f64;
+                let scene = if show_b { b } else { a };
+                gl.draw_target_ex(
+                    target,
+                    scene,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    FLAG_FLIP | FLAG_OPAQUE,
+                    scale,
+                );
+                if stinger_tex != 0 {
+                    gl.draw_texture(
+                        target,
+                        stinger_tex,
+                        stinger_w,
+                        stinger_h,
+                        0.0,
+                        0.0,
+                        w,
+                        h,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        0,
+                        scale,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn render_scene(&self, scene: &SceneConfig, target: &GlTarget, scale: f32) {
+        self.gl.bind_target(Some(target));
+        self.gl.clear(0.0, 0.0, 0.0, 1.0);
+        for placement in &scene.placements {
+            if !placement.visible || placement.opacity <= 0.0 {
+                continue;
+            }
+            if self
+                .profile
+                .source(&placement.source_id)
+                .is_some_and(|source| source.kind.is_audio())
+            {
+                continue;
+            }
+            let opacity = placement.opacity.clamp(0.0, 1.0);
+            let kind = self
+                .profile
+                .source(&placement.source_id)
+                .map(|source| &source.kind);
+            let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
+            let content_visible = self
+                .sources
+                .get(&placement.source_id)
+                .and_then(|rt| placement_visible_content_rect(rt, placement, kind));
+            let silhouette = bounds::shadow_silhouette(placement, content_visible, kind);
+            let shadow_radius =
+                silhouette.map(|rect| bounds::clamped_corner_radius(placement.corner_radius, rect));
+            if let (Some(silhouette), Some(radius)) = (silhouette, shadow_radius) {
+                for shadow in &placement.shadows {
+                    if shadow.kind == ShadowKind::Outer {
+                        draw_placement_shadow(
+                            &self.gl, target, silhouette, radius, shadow, opacity, scale,
+                        );
+                    }
+                }
+            }
+            let frame = bounds::decoration_frame(placement);
+            if placement.fill_enabled && !solid {
+                if let Some(frame) = frame {
+                    let [r, g, b, a] = color_to_rgb(&placement.fill_color);
+                    let radius = bounds::clamped_corner_radius(placement.corner_radius, frame);
+                    self.gl.draw_rect(
+                        target,
+                        frame.x,
+                        frame.y,
+                        frame.w,
+                        frame.h,
+                        radius,
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        (a as f32 / 255.0) * opacity,
+                        scale,
+                    );
+                }
+            }
+            if let Some(rt) = self.sources.get(&placement.source_id) {
+                match &rt.texture {
+                    SourceTexture::None => {}
+                    SourceTexture::Texture {
+                        texture,
+                        width,
+                        height,
+                        flags,
+                    } => {
+                        if *texture != 0 {
+                            let runtime_dims = Some((*width as f32, *height as f32));
+                            let intrinsic = kind
+                                .and_then(|k| bounds::intrinsic_size(k, placement, runtime_dims));
+                            if let Some(geometry) = bounds::placement_geometry(placement, intrinsic)
+                            {
+                                let visible = geometry.visible;
+                                let radius =
+                                    bounds::clamped_corner_radius(placement.corner_radius, visible);
+                                if solid && placement.bounds_mode.is_active() {
+                                    // Solid Color is a uniform 1x1 texture; bounds geometry uses
+                                    // the stored Auto size as its reference aspect, while the draw
+                                    // samples the full 1x1 texture into the computed rectangle.
+                                    self.gl.draw_texture_filtered(
+                                        target,
+                                        *texture,
+                                        1.0,
+                                        1.0,
+                                        visible.x,
+                                        visible.y,
+                                        visible.w,
+                                        visible.h,
+                                        radius,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                        opacity,
+                                        *flags,
+                                        scale,
+                                        placement.scale_filter,
+                                    );
+                                } else {
+                                    self.gl.draw_texture_filtered(
+                                        target,
+                                        *texture,
+                                        *width as f32,
+                                        *height as f32,
+                                        visible.x,
+                                        visible.y,
+                                        visible.w,
+                                        visible.h,
+                                        radius,
+                                        geometry.crop_left,
+                                        geometry.crop_top,
+                                        geometry.crop_right,
+                                        geometry.crop_bottom,
+                                        opacity,
+                                        *flags,
+                                        scale,
+                                        placement.scale_filter,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    SourceTexture::Browser => {
+                        if let Some(browser) = rt.browser.as_ref() {
+                            if let Ok(gpu) = browser.shared.try_borrow() {
+                                let runtime_dims =
+                                    Some((gpu.target.width as f32, gpu.target.height as f32));
+                                let intrinsic = kind.and_then(|k| {
+                                    bounds::intrinsic_size(k, placement, runtime_dims)
+                                });
+                                if let Some(geometry) =
+                                    bounds::placement_geometry(placement, intrinsic)
+                                {
+                                    let visible = geometry.visible;
+                                    let radius = bounds::clamped_corner_radius(
+                                        placement.corner_radius,
+                                        visible,
+                                    );
+                                    self.gl.draw_target_ex_filtered(
+                                        target,
+                                        &gpu.target,
+                                        visible.x,
+                                        visible.y,
+                                        visible.w,
+                                        visible.h,
+                                        radius,
+                                        geometry.crop_left,
+                                        geometry.crop_top,
+                                        geometry.crop_right,
+                                        geometry.crop_bottom,
+                                        opacity,
+                                        FLAG_FLIP | FLAG_PREMULT,
+                                        scale,
+                                        placement.scale_filter,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(silhouette), Some(radius)) = (silhouette, shadow_radius) {
+                for shadow in &placement.shadows {
+                    if shadow.kind == ShadowKind::Inner {
+                        draw_placement_shadow(
+                            &self.gl, target, silhouette, radius, shadow, opacity, scale,
+                        );
+                    }
+                }
+            }
+            if placement.stroke_enabled {
+                if let (Some(frame), Some((inner, outer))) = (
+                    frame,
+                    bounds::stroke_distances(placement.stroke_width, placement.stroke_align),
+                ) {
+                    let [r, g, b, a] = color_to_rgb(&placement.stroke_color);
+                    let radius = bounds::clamped_corner_radius(placement.corner_radius, frame);
+                    self.gl.draw_rect_stroke(
+                        target,
+                        frame.x,
+                        frame.y,
+                        frame.w,
+                        frame.h,
+                        radius,
+                        inner,
+                        outer,
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        (a as f32 / 255.0) * opacity,
+                        scale,
+                    );
+                }
+            }
+        }
+    }
+}
