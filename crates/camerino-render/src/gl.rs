@@ -1,5 +1,5 @@
-use crate::config::{ColorRange, ColorSpace, ScaleFilter};
 use camerino_contracts::frame::{FramePool, VideoFrame};
+use camerino_model::config::{ColorRange, ColorSpace, ScaleFilter, YuvConversionSpec};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
@@ -262,14 +262,6 @@ extern "C" {
     fn camerino_gl_sync_destroy(gl: *mut CamerinoGL, sync: *mut c_void);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct YuvConversionSpec {
-    pub width: u32,
-    pub height: u32,
-    pub color_space: ColorSpace,
-    pub color_range: ColorRange,
-}
-
 const PBO_RING_SLOTS: usize = 3;
 const FRAME_POOL_MAX_BUFFERS: usize = 6;
 
@@ -482,8 +474,18 @@ impl Drop for YuvFrameConverter {
     }
 }
 
+/// Makes the GL context owning `ptr` current on the calling thread.
+///
+/// # Safety
+/// `ptr` must be a live pointer returned by [`GlEngine::raw`].
 pub unsafe fn raw_make_current(ptr: *mut CamerinoGL) {
     camerino_gl_make_current(ptr);
+}
+
+pub extern "C" fn make_current_from_user(user: *mut c_void) {
+    if !user.is_null() {
+        unsafe { raw_make_current(user as *mut CamerinoGL) };
+    }
 }
 
 pub fn last_gl_error() -> String {
@@ -516,6 +518,16 @@ impl GlEngine {
 
     pub fn raw(&self) -> *mut CamerinoGL {
         self.ptr
+    }
+
+    pub fn gl_access(&self) -> camerino_contracts::gl::GlAccess {
+        camerino_contracts::gl::GlAccess {
+            egl_display: self.egl_display(),
+            drm_card: self.drm_card(),
+            drm_render_node: self.drm_render_node(),
+            make_current: make_current_from_user,
+            user: self.raw() as *mut c_void,
+        }
     }
 
     pub fn make_current(&self) {
@@ -850,7 +862,11 @@ impl GlEngine {
         }
     }
 
-    pub fn texture_bind_egl_image(&self, texture: u32, egl_image: *mut c_void) -> bool {
+    /// Binds an existing EGLImage to `texture`.
+    ///
+    /// # Safety
+    /// `egl_image` must be a valid `EGLImage` handle for the current EGL display.
+    pub unsafe fn texture_bind_egl_image(&self, texture: u32, egl_image: *mut c_void) -> bool {
         unsafe { camerino_gl_texture_bind_egl_image(self.ptr, texture, egl_image) != 0 }
     }
 

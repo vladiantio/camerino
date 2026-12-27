@@ -1178,6 +1178,15 @@ impl ColorRange {
     }
 }
 
+/// Output dimensions and color conversion parameters for GPU YUV readback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct YuvConversionSpec {
+    pub width: u32,
+    pub height: u32,
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
+}
+
 #[derive(Clone, Copy, Debug, Default, Hash, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ScaleFilter {

@@ -1,4 +1,4 @@
-use crate::engine::gl::{raw_make_current, CamerinoGL, GlEngine};
+use camerino_contracts::gl::GlAccess;
 use std::ffi::{c_char, c_int, c_void, CString};
 
 #[repr(C)]
@@ -57,25 +57,19 @@ extern "C" {
     fn camerino_web_destroy(web: *mut CamerinoWeb);
 }
 
-extern "C" fn prepare_gl(user: *mut c_void) {
-    if !user.is_null() {
-        unsafe { raw_make_current(user as *mut CamerinoGL) };
-    }
-}
-
 pub struct WebEngine;
 
 impl WebEngine {
-    pub fn init(gl: &GlEngine) -> Result<Self, String> {
-        let card = CString::new(gl.drm_card()).map_err(|e| e.to_string())?;
-        let render = CString::new(gl.drm_render_node()).map_err(|e| e.to_string())?;
+    pub fn init(access: GlAccess) -> Result<Self, String> {
+        let card = CString::new(access.drm_card).map_err(|e| e.to_string())?;
+        let render = CString::new(access.drm_render_node).map_err(|e| e.to_string())?;
         let ok = unsafe {
             camerino_web_init(
-                gl.egl_display(),
+                access.egl_display,
                 card.as_ptr(),
                 render.as_ptr(),
-                Some(prepare_gl),
-                gl.raw() as *mut c_void,
+                Some(access.make_current),
+                access.user,
             )
         };
         if ok == 0 {
@@ -91,8 +85,13 @@ pub struct WebView {
 }
 
 impl WebView {
+    /// Creates a WPE web view whose frame callback receives `user`.
+    ///
+    /// # Safety
+    /// `user` must stay valid until this `WebView` is dropped, and `cb` must
+    /// only interpret it according to that lifetime.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub unsafe fn new(
         url: &str,
         width: u32,
         height: u32,

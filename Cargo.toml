@@ -3,6 +3,8 @@ members = [
     "crates/camerino-app",
     "crates/camerino-contracts",
     "crates/camerino-model",
+    "crates/camerino-render",
+    "crates/camerino-web",
 ]
 resolver = "2"
 

@@ -10,7 +10,6 @@ mod preview_snap;
 mod profiles;
 mod secrets;
 mod tray;
-mod web;
 
 pub use camerino_model::{bounds, config, history, snapping};
 
@@ -60,7 +59,7 @@ fn print_response(resp: Response, json: bool) -> i32 {
 }
 
 fn run_server(show_gui: bool, started_headless: bool) -> i32 {
-    crate::web::configure_gstreamer_ranks();
+    camerino_web::configure_gstreamer_ranks();
     let app_rc = match App::new(started_headless) {
         Ok(a) => a,
         Err(e) => {

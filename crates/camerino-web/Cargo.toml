@@ -1,0 +1,13 @@
+[package]
+name = "camerino-web"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "WPE WebKit platform shim for Camerino Browser sources"
+
+[dependencies]
+camerino-contracts = { path = "../camerino-contracts" }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

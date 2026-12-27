@@ -1,9 +1,7 @@
 pub mod aac;
-pub mod gl;
 pub mod media;
 pub mod mp4;
 pub mod output;
-pub mod render_util;
 pub mod rtmp;
 pub mod stinger;
 pub mod video_encoder;
@@ -18,18 +16,19 @@ use crate::config::{
     AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
     ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
 };
-use crate::engine::gl::{
-    GlEngine, GlTarget, YuvConversionSpec, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE,
-    FLAG_PREMULT, FLAG_SWIZZLE, TARGET_RGB8,
-};
 use crate::engine::media::MediaRuntime;
 use crate::engine::output::{
     OutputHandle, OutputKind, RecordingSink, SharedVideoEncoder, StreamSinkHandle,
 };
-use crate::engine::render_util::{color_to_rgb, load_image, render_text};
 use crate::engine::stinger::StingerRuntime;
-use crate::web::{WebEngine, WebView};
 use camerino_contracts::frame::VideoFrame;
+use camerino_model::config::YuvConversionSpec;
+use camerino_render::gl::{
+    GlEngine, GlTarget, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE, FLAG_PREMULT,
+    FLAG_SWIZZLE, TARGET_RGB8,
+};
+use camerino_render::render_util::{color_to_rgb, load_image, render_text};
+use camerino_web::{WebEngine, WebView};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -618,7 +617,7 @@ fn preview_dims(canvas_w: u32, canvas_h: u32, preview: &PreviewConfig) -> (u32, 
 
 extern "C" fn browser_frame_callback(
     user: *mut c_void,
-    _web: *mut crate::web::CamerinoWeb,
+    _web: *mut camerino_web::CamerinoWeb,
     width: c_int,
     height: c_int,
     egl_image: *mut c_void,
@@ -643,7 +642,7 @@ extern "C" fn browser_frame_callback(
         if gpu.temp_texture == 0 {
             gpu.temp_texture = gl.texture_create(w, h, &[]);
         }
-        if gl.texture_bind_egl_image(gpu.temp_texture, egl_image) {
+        if unsafe { gl.texture_bind_egl_image(gpu.temp_texture, egl_image) } {
             gl.bind_target(Some(&gpu.target));
             gl.clear(0.0, 0.0, 0.0, 0.0);
             gl.draw_texture(
@@ -710,7 +709,7 @@ fn capture_callback_for(
         if format_code == 2 {
             // MJPEG camera frame: decode to RGBA.
             let size = (stride.max(0) as usize).min(data.len());
-            if let Some(img) = crate::engine::render_util::decode_image_memory(&data[..size]) {
+            if let Some(img) = camerino_render::render_util::decode_image_memory(&data[..size]) {
                 let mut guard = latest.lock().unwrap();
                 guard.data = img.rgba;
                 guard.dma = None;
@@ -871,7 +870,7 @@ impl Engine {
 
     pub fn ensure_web_engine(&mut self) -> Result<(), String> {
         if self.web_engine.is_none() {
-            match WebEngine::init(&self.gl) {
+            match WebEngine::init(self.gl.gl_access()) {
                 Ok(engine) => self.web_engine = Some(engine),
                 Err(e) => {
                     self.emit(EngineEvent::Error(e.clone()));
@@ -1300,17 +1299,19 @@ impl Engine {
                         seq: 0,
                     }));
                     let shared_ptr = Rc::as_ptr(&shared) as *mut c_void;
-                    match WebView::new(
-                        url,
-                        w,
-                        h,
-                        *transparent,
-                        css,
-                        js,
-                        *muted,
-                        browser_frame_callback,
-                        shared_ptr,
-                    ) {
+                    match unsafe {
+                        WebView::new(
+                            url,
+                            w,
+                            h,
+                            *transparent,
+                            css,
+                            js,
+                            *muted,
+                            browser_frame_callback,
+                            shared_ptr,
+                        )
+                    } {
                         Some(view) => {
                             rt.browser = Some(BrowserRuntime {
                                 view,
@@ -3273,7 +3274,7 @@ impl Engine {
                                     dma.offset,
                                     dma.stride,
                                 ) {
-                                    import_error = Some(crate::engine::gl::last_gl_error());
+                                    import_error = Some(camerino_render::gl::last_gl_error());
                                 }
                             } else {
                                 gl.texture_update(*texture, w, h, &l.data);
@@ -3298,7 +3299,7 @@ impl Engine {
                                     dma.offset,
                                     dma.stride,
                                 ) {
-                                    import_error = Some(crate::engine::gl::last_gl_error());
+                                    import_error = Some(camerino_render::gl::last_gl_error());
                                 }
                                 tex
                             } else {
@@ -4086,7 +4087,7 @@ mod tests {
         let Some(export) = gl.export_target_dmabuf(&export_target) else {
             panic!(
                 "dmabuf export failed: {}",
-                crate::engine::gl::last_gl_error()
+                camerino_render::gl::last_gl_error()
             );
         };
         let imported = gl.texture_create(4, 4, &[0u8; 64]);

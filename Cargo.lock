@@ -143,6 +143,8 @@ dependencies = [
  "ashpd",
  "camerino-contracts",
  "camerino-model",
+ "camerino-render",
+ "camerino-web",
  "cc",
  "gdk4",
  "gio",
@@ -169,6 +171,25 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "camerino-render"
+version = "0.1.0"
+dependencies = [
+ "camerino-contracts",
+ "camerino-model",
+ "cc",
+ "pkg-config",
+]
+
+[[package]]
+name = "camerino-web"
+version = "0.1.0"
+dependencies = [
+ "camerino-contracts",
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]

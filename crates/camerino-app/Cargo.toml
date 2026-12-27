@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 camerino-contracts = { path = "../camerino-contracts" }
 camerino-model = { path = "../camerino-model" }
+camerino-render = { path = "../camerino-render" }
+camerino-web = { path = "../camerino-web" }
 gtk4 = { version = "0.11", features = ["v4_24"] }
 libadwaita = { version = "0.9", features = ["v1_10"] }
 glib = "0.22"

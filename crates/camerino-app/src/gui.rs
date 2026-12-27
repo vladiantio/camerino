@@ -1098,7 +1098,7 @@ where
     let parsed_initial = parse_hex_color_rgba(initial);
     let initial_valid = parsed_initial.is_some();
     let initial_rgba = parsed_initial
-        .unwrap_or_else(|| rgba_from_rgb(crate::engine::render_util::color_to_rgb(initial)));
+        .unwrap_or_else(|| rgba_from_rgb(camerino_render::render_util::color_to_rgb(initial)));
     button.set_rgba(&initial_rgba);
     if !initial_valid {
         entry.add_css_class("field-error");
@@ -2773,7 +2773,7 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                     let id2 = id.clone();
                     choose_file(&app_rc, "Choose image", move |path| {
                         let path_str = path.to_string_lossy().to_string();
-                        let dims = crate::engine::render_util::load_image(&path_str)
+                        let dims = camerino_render::render_util::load_image(&path_str)
                             .map(|i| (i.width, i.height));
                         let mut app = app_rc2.borrow_mut();
                         let cw = app.profile.canvas.width as f32;
