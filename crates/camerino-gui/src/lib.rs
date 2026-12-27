@@ -1,19 +1,22 @@
-use crate::app::{
+mod preview_snap;
+
+use crate::preview_snap::{PreviewRect, SnappedPreview};
+use camerino_capture::v4l2 as camera_v4l2;
+use camerino_engine::{ExportedPreview, PreviewExportError};
+use camerino_host::app::{
     default_duplicate_scene_name, default_new_scene_name, outputs_active, unique_source_name,
     validate_scene_name, App,
 };
-use crate::bounds;
-use crate::config::{
+use camerino_host::gui_bridge::GuiBridge;
+use camerino_host::secrets;
+use camerino_model::bounds;
+use camerino_model::config::{
     self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, CameraFormat, ColorRange,
     ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput,
     EncoderPreset, EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign,
     ScaleFilter, ShadowConfig, ShadowKind, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign,
     WindowClose, MAX_X264_THREADS,
 };
-use crate::preview_snap::{self, PreviewRect, SnappedPreview};
-use crate::secrets;
-use camerino_capture::v4l2 as camera_v4l2;
-use camerino_engine::{ExportedPreview, PreviewExportError};
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -24,6 +27,35 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+thread_local! {
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+}
+
+fn take_ui() -> Option<Ui> {
+    UI.with(|cell| cell.borrow_mut().take())
+}
+
+fn put_ui(ui: Ui) {
+    UI.with(|cell| *cell.borrow_mut() = Some(ui));
+}
+
+fn ui_monitor_refresh_mhz() -> i32 {
+    UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ui| ui.monitor_refresh_mhz)
+            .unwrap_or(0)
+    })
+}
+
+fn ui_window() -> Option<adw::ApplicationWindow> {
+    UI.with(|cell| cell.borrow().as_ref().map(|ui| ui.window.clone()))
+}
+
+fn ui_toast_overlay() -> Option<adw::ToastOverlay> {
+    UI.with(|cell| cell.borrow().as_ref().map(|ui| ui.toast_overlay.clone()))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DragMode {
@@ -45,7 +77,7 @@ struct DragState {
     orig: (f32, f32, f32, f32),
     last_canvas: (f32, f32),
     last_ctrl: bool,
-    guides: crate::snapping::SnapGuides,
+    guides: camerino_model::snapping::SnapGuides,
 }
 
 impl Default for DragState {
@@ -60,7 +92,7 @@ impl Default for DragState {
             orig: (0.0, 0.0, 0.0, 0.0),
             last_canvas: (0.0, 0.0),
             last_ctrl: false,
-            guides: crate::snapping::SnapGuides::default(),
+            guides: camerino_model::snapping::SnapGuides::default(),
         }
     }
 }
@@ -203,8 +235,8 @@ pub struct Ui {
     fps_measured: f64,
     cpu_percent: Option<f64>,
     ram_mb: Option<u64>,
-    system_monitor: crate::metrics::SystemMonitor,
-    gpu_monitor: crate::metrics::GpuMonitor,
+    system_monitor: camerino_host::metrics::SystemMonitor,
+    gpu_monitor: camerino_host::metrics::GpuMonitor,
 }
 
 const TRANSITION_NAMES: [&str; 8] = [
@@ -371,7 +403,10 @@ fn break_coalesce_on_focus_leave(widget: &impl IsA<gtk4::Widget>, app_rc: &Rc<Re
     widget.add_controller(focus);
 }
 
-fn scene_name_in(snapshot: &crate::history::UndoableProfile, scene_id: &str) -> Option<String> {
+fn scene_name_in(
+    snapshot: &camerino_model::history::UndoableProfile,
+    scene_id: &str,
+) -> Option<String> {
     snapshot
         .scenes
         .iter()
@@ -389,7 +424,7 @@ fn perform_history(app_rc: &Rc<RefCell<App>>, undo: bool) {
     let Some(step) = step else {
         return;
     };
-    let focus = crate::history::diff_focus(&step.before, &step.after);
+    let focus = camerino_model::history::diff_focus(&step.before, &step.after);
     let verb = if undo { "Undone" } else { "Redone" };
     let mut toast_msg: Option<String> = None;
     {
@@ -463,12 +498,7 @@ fn perform_history(app_rc: &Rc<RefCell<App>>, undo: bool) {
         app.history.break_coalesce();
     }
     if let Some(msg) = toast_msg {
-        let overlay = app_rc
-            .borrow()
-            .ui
-            .as_ref()
-            .map(|ui| ui.toast_overlay.clone());
-        if let Some(overlay) = overlay {
+        if let Some(overlay) = ui_toast_overlay() {
             toast(&overlay, &msg);
         }
     }
@@ -480,8 +510,8 @@ fn clear_box(box_: &gtk4::Box) {
     }
 }
 
-fn parent_window(app_rc: &Rc<RefCell<App>>) -> Option<adw::ApplicationWindow> {
-    app_rc.borrow().ui.as_ref().map(|u| u.window.clone())
+fn parent_window(_app_rc: &Rc<RefCell<App>>) -> Option<adw::ApplicationWindow> {
+    ui_window()
 }
 
 fn choose_file<F: Fn(PathBuf) + 'static>(app_rc: &Rc<RefCell<App>>, title: &str, cb: F) {
@@ -1588,18 +1618,18 @@ fn apply_drag_at(
         DragMode::Resize => bounds::Rect {
             x: orig.0,
             y: orig.1,
-            w: (orig.2 + dx).max(crate::snapping::MIN_SIZE),
-            h: (orig.3 + dy).max(crate::snapping::MIN_SIZE),
+            w: (orig.2 + dx).max(camerino_model::snapping::MIN_SIZE),
+            h: (orig.3 + dy).max(camerino_model::snapping::MIN_SIZE),
         },
         DragMode::None => unreachable!(),
     };
     let threshold = snapping_cfg.distance_px as f32 / scale;
     let result = if snap_enabled {
         let snap_mode = match mode {
-            DragMode::Resize => crate::snapping::SnapMode::Resize,
-            DragMode::Move | DragMode::None => crate::snapping::SnapMode::Move,
+            DragMode::Resize => camerino_model::snapping::SnapMode::Resize,
+            DragMode::Move | DragMode::None => camerino_model::snapping::SnapMode::Move,
         };
-        crate::snapping::snap_rect(
+        camerino_model::snapping::snap_rect(
             raw,
             snap_mode,
             (cw as f32, ch as f32),
@@ -1609,9 +1639,9 @@ fn apply_drag_at(
             snapping_cfg.snap_to_placements,
         )
     } else {
-        crate::snapping::SnapResult {
+        camerino_model::snapping::SnapResult {
             rect: raw,
-            guides: crate::snapping::SnapGuides::default(),
+            guides: camerino_model::snapping::SnapGuides::default(),
         }
     };
     let changed = match mode {
@@ -3209,15 +3239,11 @@ fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     let _ = (canvas_w, canvas_h);
 }
 
-fn notify_error(app_rc: &Rc<RefCell<App>>, msg: &str) {
-    let toast_overlay = {
-        let app = app_rc.borrow();
-        app.ui.as_ref().map(|u| u.toast_overlay.clone())
-    };
-    if let Some(t) = toast_overlay {
+fn notify_error(_app_rc: &Rc<RefCell<App>>, msg: &str) {
+    if let Some(t) = ui_toast_overlay() {
         toast(&t, msg);
     } else {
-        crate::notify::notify("Camerino error", msg);
+        camerino_host::notify::notify("Camerino error", msg);
     }
 }
 
@@ -5027,11 +5053,11 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                 let res = { app_rc.borrow_mut().switch_profile(name) };
                 match res {
                     Ok(msg) => {
-                        crate::notify::notify("Camerino", &msg);
+                        camerino_host::notify::notify("Camerino", &msg);
                         window.close();
                     }
                     Err(e) => {
-                        crate::notify::notify("Camerino error", &e);
+                        camerino_host::notify::notify("Camerino error", &e);
                     }
                 }
             }
@@ -5047,12 +5073,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                 let res = { app_rc2.borrow_mut().create_named_profile(&name) };
                 match res {
                     Ok(_) => {
-                        crate::notify::notify("Camerino", &format!("Profile '{name}' created"));
+                        camerino_host::notify::notify(
+                            "Camerino",
+                            &format!("Profile '{name}' created"),
+                        );
                         window2.close();
                         open_preferences(&app_rc2);
                     }
                     Err(e) => {
-                        crate::notify::notify("Camerino error", &e);
+                        camerino_host::notify::notify("Camerino error", &e);
                     }
                 }
             });
@@ -5078,12 +5107,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                     };
                     match res {
                         Ok(_) => {
-                            crate::notify::notify("Camerino", &format!("Profile '{name}' created"));
+                            camerino_host::notify::notify(
+                                "Camerino",
+                                &format!("Profile '{name}' created"),
+                            );
                             window2.close();
                             open_preferences(&app_rc2);
                         }
                         Err(e) => {
-                            crate::notify::notify("Camerino error", &e);
+                            camerino_host::notify::notify("Camerino error", &e);
                         }
                     }
                 },
@@ -5103,12 +5135,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                 let res = { app_rc2.borrow_mut().rename_named_profile(&old, &name) };
                 match res {
                     Ok(_) => {
-                        crate::notify::notify("Camerino", &format!("Profile renamed to '{name}'"));
+                        camerino_host::notify::notify(
+                            "Camerino",
+                            &format!("Profile renamed to '{name}'"),
+                        );
                         window2.close();
                         open_preferences(&app_rc2);
                     }
                     Err(e) => {
-                        crate::notify::notify("Camerino error", &e);
+                        camerino_host::notify::notify("Camerino error", &e);
                     }
                 }
             });
@@ -5124,12 +5159,15 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
                 let res = { app_rc.borrow_mut().delete_named_profile(name) };
                 match res {
                     Ok(_) => {
-                        crate::notify::notify("Camerino", &format!("Profile '{name}' deleted"));
+                        camerino_host::notify::notify(
+                            "Camerino",
+                            &format!("Profile '{name}' deleted"),
+                        );
                         window.close();
                         open_preferences(&app_rc);
                     }
                     Err(e) => {
-                        crate::notify::notify("Camerino error", &e);
+                        camerino_host::notify::notify("Camerino error", &e);
                     }
                 }
             }
@@ -5242,7 +5280,7 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             if let Err(e) = config::save_global(&global_copy) {
                 msg_label.set_text(&format!("Failed to save global config: {e}"));
             } else {
-                crate::notify::notify("Camerino", "Preferences saved");
+                camerino_host::notify::notify("Camerino", "Preferences saved");
                 window.close();
             }
         });
@@ -5730,7 +5768,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
 
     let metric_fps = StatusIndicator::new("video-display-symbolic", None, true);
     metric_fps.fix_label_width(&["FPS 240.0/240.0", "FPS —/240.0"]);
-    metric_fps.set_text(&crate::metrics::format_fps(false, 0.0, initial_canvas_fps));
+    metric_fps.set_text(&camerino_host::metrics::format_fps(
+        false,
+        0.0,
+        initial_canvas_fps,
+    ));
     let metric_gpu = StatusIndicator::new("applications-graphics-symbolic", None, true);
     metric_gpu.fix_label_width(&["GPU 100%", "GPU —"]);
     metric_gpu.set_text("GPU —");
@@ -5842,8 +5884,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         fps_measured: 0.0,
         cpu_percent: None,
         ram_mb: None,
-        system_monitor: crate::metrics::SystemMonitor::start(),
-        gpu_monitor: crate::metrics::GpuMonitor::start(),
+        system_monitor: camerino_host::metrics::SystemMonitor::start(),
+        gpu_monitor: camerino_host::metrics::GpuMonitor::start(),
     };
 
     // ---- Callbacks ----
@@ -5886,7 +5928,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let app_rc = app_rc.clone();
         let overlay = toast_overlay.clone();
         stream_button.connect_clicked(move |_| {
-            let res = crate::app::request_stream_action(&app_rc, "toggle", None);
+            let res = camerino_host::app::request_stream_action(&app_rc, "toggle", None);
             if let Err(e) = res {
                 toast(&overlay, &e);
             }
@@ -5973,7 +6015,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     {
         let app_rc = app_rc.clone();
         quit_button.connect_clicked(move |_| {
-            let _ = App::handle_request(&app_rc, crate::ipc::Request::Quit);
+            let _ = App::handle_request(&app_rc, camerino_host::ipc::Request::Quit);
         });
     }
 
@@ -5988,7 +6030,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     glib::Propagation::Stop
                 }
                 WindowClose::Quit => {
-                    let _ = App::handle_request(&app_rc, crate::ipc::Request::Quit);
+                    let _ = App::handle_request(&app_rc, camerino_host::ipc::Request::Quit);
                     glib::Propagation::Stop
                 }
             }
@@ -6436,7 +6478,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 d.orig = (sx, sy, sw, sh);
                 d.last_canvas = d.start_canvas;
                 d.last_ctrl = ctrl_held();
-                d.guides = crate::snapping::SnapGuides::default();
+                d.guides = camerino_model::snapping::SnapGuides::default();
             }
             area_pressed.queue_draw();
         });
@@ -6505,7 +6547,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 d.dragging = false;
                 d.mode = DragMode::None;
                 d.source_id = None;
-                d.guides = crate::snapping::SnapGuides::default();
+                d.guides = camerino_model::snapping::SnapGuides::default();
                 (active, dragging, mode)
             };
             if was_active && was_dragging {
@@ -6687,14 +6729,8 @@ pub fn preview_period(configured_fps: u32, monitor_refresh_mhz: i32) -> Duration
 }
 
 pub fn preview_frame_interval(app_rc: &Rc<RefCell<App>>) -> Duration {
-    let app = app_rc.borrow();
-    let fps = app.global.preview.clamped().fps;
-    let refresh_mhz = app
-        .ui
-        .as_ref()
-        .map(|ui| ui.monitor_refresh_mhz)
-        .unwrap_or(0);
-    preview_period(fps, refresh_mhz)
+    let fps = app_rc.borrow().global.preview.clamped().fps;
+    preview_period(fps, ui_monitor_refresh_mhz())
 }
 
 /// While a Transition is active, drives `tick_preview()` from GTK's frame
@@ -6702,17 +6738,14 @@ pub fn preview_frame_interval(app_rc: &Rc<RefCell<App>>) -> Duration {
 /// low-rate preview timer. Returns true when the frame-clock driver owns
 /// preview presentation in this main-loop iteration.
 pub fn sync_transition_preview_driver(app_rc: &Rc<RefCell<App>>) -> bool {
-    let (active, window, flag) = {
-        let app = app_rc.borrow();
-        let Some(ui) = app.ui.as_ref() else {
-            return false;
-        };
-        (
-            app.engine.transition_active(),
-            ui.window.clone(),
-            ui.transition_tick_active.clone(),
-        )
+    let Some((window, flag)) = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ui| (ui.window.clone(), ui.transition_tick_active.clone()))
+    }) else {
+        return false;
     };
+    let active = app_rc.borrow().engine.transition_active();
     if !active {
         return false;
     }
@@ -6807,7 +6840,7 @@ fn set_memory_picture(picture: &gtk4::Picture, data: Vec<u8>, w: u32, h: u32) {
 }
 
 pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
-    let ui_opt = { app_rc.borrow_mut().ui.take() };
+    let ui_opt = take_ui();
     let Some(mut ui) = ui_opt else {
         return;
     };
@@ -6820,7 +6853,7 @@ pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
         )
     };
     if !visible || !enabled {
-        app_rc.borrow_mut().ui = Some(ui);
+        put_ui(ui);
         return;
     }
     let changed = {
@@ -6828,7 +6861,7 @@ pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
         app.engine.render_previews(studio)
     };
     if !changed {
-        app_rc.borrow_mut().ui = Some(ui);
+        put_ui(ui);
         return;
     }
 
@@ -6894,11 +6927,11 @@ pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
             }
         }
     }
-    app_rc.borrow_mut().ui = Some(ui);
+    put_ui(ui);
 }
 
 pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
-    let ui_opt = { app_rc.borrow_mut().ui.take() };
+    let ui_opt = take_ui();
     let Some(mut ui) = ui_opt else {
         return;
     };
@@ -7034,7 +7067,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             d.dragging = false;
             d.mode = DragMode::None;
             d.source_id = None;
-            d.guides = crate::snapping::SnapGuides::default();
+            d.guides = camerino_model::snapping::SnapGuides::default();
         }
     }
     if preview_enabled != ui.last_preview_enabled {
@@ -7155,7 +7188,10 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             "media-record-symbolic"
         });
         ui.status_recording
-            .set_text(&crate::metrics::recording_status_text(paused, rec_elapsed));
+            .set_text(&camerino_host::metrics::recording_status_text(
+                paused,
+                rec_elapsed,
+            ));
     }
     ui.status_streaming.set_visible(stream_active);
     if let Some(reconnecting) = stream_reconnecting {
@@ -7177,7 +7213,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             ui.last_stream_icon_class = icon_class;
         }
         ui.status_streaming
-            .set_text(&crate::metrics::streaming_status_text(
+            .set_text(&camerino_host::metrics::streaming_status_text(
                 reconnecting,
                 stream_elapsed,
                 stream_bitrate,
@@ -7217,12 +7253,12 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             0.0
         };
     }
-    ui.metric_fps.set_text(&crate::metrics::format_fps(
+    ui.metric_fps.set_text(&camerino_host::metrics::format_fps(
         outputs_active,
         ui.fps_measured,
         profile_snapshot.canvas.fps.max(1) as f64,
     ));
-    match crate::metrics::format_gpu(ui.gpu_monitor.reading()) {
+    match camerino_host::metrics::format_gpu(ui.gpu_monitor.reading()) {
         Some(text) => {
             ui.metric_gpu.set_visible(true);
             ui.metric_gpu.set_text(&text);
@@ -7230,9 +7266,9 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         None => ui.metric_gpu.set_visible(false),
     }
     ui.metric_cpu
-        .set_text(&crate::metrics::format_cpu(ui.cpu_percent));
+        .set_text(&camerino_host::metrics::format_cpu(ui.cpu_percent));
     ui.metric_ram
-        .set_text(&crate::metrics::format_ram(ui.ram_mb));
+        .set_text(&camerino_host::metrics::format_ram(ui.ram_mb));
 
     // Transition controls sync
     let selected_idx = TRANSITION_IDS
@@ -7301,10 +7337,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         ui.monitor_refresh_mhz = monitor_refresh_rate_mhz(&ui.window);
     }
 
-    {
-        let mut app = app_rc.borrow_mut();
-        app.ui = Some(ui);
-    }
+    put_ui(ui);
 }
 
 fn redraw_mixer_vus(ui: &Ui) {
@@ -7322,6 +7355,51 @@ fn redraw_mixer_vus(ui: &Ui) {
         }
         child = widget.next_sibling();
     }
+}
+
+struct GuiBridgeImpl;
+
+impl GuiBridge for GuiBridgeImpl {
+    fn is_built(&self) -> bool {
+        UI.with(|cell| cell.borrow().is_some())
+    }
+
+    fn build(&self, app_rc: &Rc<RefCell<App>>) {
+        let ui = build_ui(app_rc);
+        put_ui(ui);
+    }
+
+    fn present(&self) {
+        UI.with(|cell| {
+            if let Some(ui) = cell.borrow().as_ref() {
+                ui.window.present();
+            }
+        });
+    }
+
+    fn hide(&self) {
+        UI.with(|cell| {
+            if let Some(ui) = cell.borrow().as_ref() {
+                ui.window.set_visible(false);
+            }
+        });
+    }
+
+    fn toast(&self, message: &str) -> bool {
+        let Some(overlay) = ui_toast_overlay() else {
+            return false;
+        };
+        overlay.add_toast(adw::Toast::new(message));
+        true
+    }
+
+    fn window(&self) -> Option<adw::ApplicationWindow> {
+        ui_window()
+    }
+}
+
+pub fn gui_bridge() -> Rc<dyn GuiBridge> {
+    Rc::new(GuiBridgeImpl)
 }
 
 #[cfg(test)]

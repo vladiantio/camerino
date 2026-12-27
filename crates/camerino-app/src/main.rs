@@ -1,17 +1,6 @@
-mod app;
-mod gui;
-mod ipc;
-mod metrics;
-mod notify;
-mod preview_snap;
-mod profiles;
-mod secrets;
-mod tray;
-
-pub use camerino_model::{bounds, config, history, snapping};
-
-use crate::app::App;
-use crate::ipc::{Request, Response};
+use camerino_host::app::App;
+use camerino_host::ipc::{self, Request, Response};
+use camerino_model::config;
 use gio::prelude::*;
 use libadwaita as adw;
 use std::cell::Cell;
@@ -64,6 +53,7 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
             return 1;
         }
     };
+    app_rc.borrow_mut().gui = Some(camerino_gui::gui_bridge());
     if std::env::var_os("GSK_RENDERER").is_none() {
         // The GL renderer lets GTK present the engine's DMA-BUF preview textures
         // without a GPU->CPU->GPU round trip.
@@ -96,21 +86,21 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
     let mut last_ui = Instant::now() - Duration::from_secs(1);
     let mut last_tray = Instant::now() - Duration::from_secs(1);
     glib::timeout_add_local(Duration::from_millis(4), move || {
-        crate::app::process_control_requests(&app_rc_timer);
-        crate::app::handle_tray_actions(&app_rc_timer);
+        camerino_host::app::process_control_requests(&app_rc_timer);
+        camerino_host::app::handle_tray_actions(&app_rc_timer);
         let now = Instant::now();
         // Publish the preview before the engine queues Output conversion and
         // readback in this iteration, so preview presentation never waits on
         // Output GPU work.
-        let transition_driven = crate::gui::sync_transition_preview_driver(&app_rc_timer);
+        let transition_driven = camerino_gui::sync_transition_preview_driver(&app_rc_timer);
         if !transition_driven && now >= next_preview.get() {
-            let period = crate::gui::preview_frame_interval(&app_rc_timer);
+            let period = camerino_gui::preview_frame_interval(&app_rc_timer);
             let mut next = next_preview.get() + period;
             if next + period < now {
                 next = now + period;
             }
             next_preview.set(next);
-            crate::gui::tick_preview(&app_rc_timer);
+            camerino_gui::tick_preview(&app_rc_timer);
         }
         if now >= next_tick.get() {
             let fps = { app_rc_timer.borrow().profile.canvas.fps.max(1) };
@@ -130,7 +120,7 @@ fn run_server(show_gui: bool, started_headless: bool) -> i32 {
         }
         if now.duration_since(last_ui) >= Duration::from_millis(30) {
             last_ui = now;
-            crate::gui::tick_ui(&app_rc_timer, now);
+            camerino_gui::tick_ui(&app_rc_timer, now);
         }
         let quitting = app_rc_timer.borrow().quitting;
         if quitting {

@@ -140,26 +140,14 @@ dependencies = [
 name = "camerino-app"
 version = "0.1.0"
 dependencies = [
- "camerino-audio",
- "camerino-capture",
- "camerino-contracts",
- "camerino-engine",
+ "camerino-gui",
+ "camerino-host",
  "camerino-model",
- "camerino-output",
- "camerino-render",
  "camerino-web",
- "gdk4",
  "gio",
  "glib",
- "gtk4",
- "ksni",
  "libadwaita",
- "libc",
- "secret-service",
- "serde",
  "serde_json",
- "tokio",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -199,6 +187,43 @@ dependencies = [
  "libc",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "camerino-gui"
+version = "0.1.0"
+dependencies = [
+ "camerino-capture",
+ "camerino-engine",
+ "camerino-host",
+ "camerino-model",
+ "camerino-render",
+ "gio",
+ "glib",
+ "gtk4",
+ "libadwaita",
+ "libc",
+]
+
+[[package]]
+name = "camerino-host"
+version = "0.1.0"
+dependencies = [
+ "camerino-audio",
+ "camerino-capture",
+ "camerino-contracts",
+ "camerino-engine",
+ "camerino-model",
+ "camerino-output",
+ "gio",
+ "glib",
+ "gtk4",
+ "ksni",
+ "libadwaita",
+ "libc",
+ "secret-service",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

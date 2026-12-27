@@ -24,24 +24,17 @@ crates/
   camerino-output/             encoders (NVENC/x264/AAC), MP4, RTMP, output sinks
                                (video_encoder_shim.c)
   camerino-web/                WPE WebKit platform shim (wpe_platform.c)
-  camerino-app/                binary crate `camerino`; composition root and
-                               wiring, lifecycle, IPC, tray, GTK UI, engine
-                               orchestration, media/stinger, secrets, metrics
+  camerino-engine/             scene graph runtime, transitions, media/stinger
+                               playback, output sessions and tick scheduling
+  camerino-host/               application core: App state, profile/secret/IPC,
+                               tray, metrics, notifications, GuiBridge trait
+  camerino-gui/                GTK4/libadwaita window, editor, inspector, mixer,
+                               dialogs, preview presentation (preview_snap)
+  camerino-app/                binary crate `camerino`: composition root (main.rs),
+                               CLI parsing, main-loop wiring and GuiBridge install
 scripts/
   check-boundaries.py          verifies the crate dependency rules below
 ```
-
-Planned crates, in extraction order:
-
-```text
-  camerino-engine/             scene orchestration, transitions, media, tick
-  camerino-gui/                GTK4/libadwaita interface
-```
-
-Until `camerino-engine` and `camerino-gui` are extracted, their code lives inside
-`camerino-app`, which wires the platform crates directly. Splitting them moves
-the remaining cross-crate traits into `camerino-contracts` and breaks the UI ↔
-application cycle.
 
 The binary name stays `camerino`; only the package location changes (`cargo install --path crates/camerino-app`).
 
@@ -49,25 +42,27 @@ The binary name stays `camerino`; only the package location changes (`cargo inst
 
 | Crate | Responsibility | Doesn't know |
 |---|---|---|
-| `camerino-model` | Profiles, global config, validation/normalization, geometry (bounds, snapping), undo/redo history, `SecretStore` port | GTK, GL, FFI, async runtimes, keyring implementation |
-| `camerino-contracts` | Traits and plain types crossing crate boundaries: capture, audio, encoder/output sinks, clock, engine events/commands, preview frames, secret store | Concrete backends, devices, GTK widgets |
+| `camerino-model` | Profiles, global config, validation/normalization, geometry (bounds, snapping), undo/redo history, `SecretStore` port, shared color/YUV conversion spec | GTK, GL, FFI, async runtimes, keyring implementation |
+| `camerino-contracts` | Shared plain types crossing crate boundaries: pooled frames and the GL→web handoff | Concrete backends, devices, GTK widgets |
 | `camerino-render` | OpenGL/EGL context, composition shaders, frame import/export, preview presentation primitives | Profiles, UI, capture protocols, output encoding |
 | `camerino-capture` | Portal ScreenCast sessions, PipeWire and V4L2 capture producing frames | Scene composition, audio mixing, encoding |
 | `camerino-audio` | Audio capture/monitoring, mixer thread, gate/compressor/RNNoise filters | Video, scenes, profile storage |
 | `camerino-output` | Video/audio encoders, FLV/MP4 muxing, RTMP transport, recording/stream sinks | UI, scenes, capture, profile storage |
 | `camerino-web` | WPE WebKit platform shim and browser source frame delivery | Engine orchestration, outputs |
-| `camerino-engine` | Scene graph runtime, transitions, media/stinger playback, tick scheduling, output session orchestration | GTK widgets, concrete capture/audio/web backends (uses contracts), IPC/CLI |
-| `camerino-gui` | GTK4/libadwaita window, canvas editor, inspector, mixer, dialogs | Concrete engine/platform services, file persistence details |
-| `camerino-app` | Composition root (`wiring.rs`), lifecycle, single-instance IPC, CLI, tray, secrets adapter, metrics | Reimplementing domain or service logic |
+| `camerino-engine` | Scene graph runtime, transitions, media/stinger playback, tick scheduling, output session orchestration | GTK widgets, host state, IPC/CLI, profile persistence policy |
+| `camerino-host` | `App` state and profile actions, IPC server, tray, metrics/status formatting, secrets adapter, notifications, `GuiBridge` trait | Concrete GUI widgets; it talks to the GUI only through `GuiBridge` |
+| `camerino-gui` | GTK4/libadwaita window, canvas editor, inspector, mixer, dialogs, preview presentation; owns concrete `Ui` state | Composition wiring, backend construction, file persistence details |
+| `camerino-app` | Composition root (`main.rs`): CLI, single-instance dispatch, main-loop wiring, `GuiBridge` installation | Reimplementing domain, engine, host or UI logic |
 
 Internal dependency rules:
 
 - `camerino-model` and `camerino-contracts` have no internal dependencies. Their external dependencies are limited to serialization crates (`serde`, `serde_json`, `toml`); they contain no `unsafe`, no build script and no FFI.
 - Platform service crates (`camerino-render`, `camerino-capture`, `camerino-audio`, `camerino-output`, `camerino-web`) depend internally only on `camerino-model` and `camerino-contracts`, never on each other.
-- `camerino-engine` depends internally only on `camerino-model`, `camerino-contracts` and `camerino-render`.
-- `camerino-gui` depends internally only on `camerino-model` and `camerino-contracts`. The app passes a controller/handle to the UI instead of the UI importing the app crate, which avoids a UI ↔ application cycle.
+- `camerino-engine` is the orchestration layer: it may depend on the platform service crates plus `camerino-model` and `camerino-contracts`. It does not depend on host, GUI or app.
+- `camerino-host` depends on `camerino-model`, `camerino-contracts`, `camerino-engine` and the platform crates it manages. It never depends on `camerino-gui`; UI actions cross through the `GuiBridge` trait.
+- `camerino-gui` depends on `camerino-host`, `camerino-model`, `camerino-contracts`, `camerino-engine` preview types and render/capture helpers (`camerino-render`, `camerino-capture`). It never depends on `camerino-app`.
 - `camerino-app` is the only composition root and may depend on any workspace crate. No workspace crate may depend on `camerino-app`.
-- Build scripts (`build.rs`, `cc`, `pkg-config`) live only in the platform service crates; `camerino-model`, `camerino-contracts`, `camerino-engine`, `camerino-gui` and `camerino-app` have none.
+- Build scripts (`build.rs`, `cc`, `pkg-config`) live only in the platform service crates; `camerino-model`, `camerino-contracts`, `camerino-engine`, `camerino-host`, `camerino-gui` and `camerino-app` have none.
 - Optional Cargo features are not used: all crates always compile for this machine's stack. If a feature is ever introduced, `#[cfg(feature = ...)]` stays confined to `crates/camerino-app/src/wiring/`.
 
 Run `python3 scripts/check-boundaries.py` after moving code between crates or adding a dependency. The script is the executable version of this section.
@@ -76,11 +71,11 @@ Run `python3 scripts/check-boundaries.py` after moving code between crates or ad
 
 Example: switching profile or applying an edit.
 
-1. The UI (or CLI/IPC in `camerino-app`) translates the user intent into a command and never touches backends directly.
-2. `camerino-app` validates policy (for example, refusing a profile switch while any Output is active), persists the profile through `camerino-model`, and sends the new configuration to the engine through the contracts.
-3. `camerino-engine` reconciles the requested configuration with running sources and output sessions. It requests work from capture/audio/web/output backends through traits, so those crates stay independent of each other.
-4. `camerino-render` imports frames and composes the Canvas; `camerino-gui` only presents the preview surface handed to it.
-5. Outputs consume the same composed Program signal. Recording and Stream session errors flow back as engine events; the app decides how to surface them.
+1. The UI (`camerino-gui`) translates the user intent into a call on `camerino-host`'s `App`; it never constructs backends directly.
+2. `camerino-host` validates policy (for example, refusing a profile switch while any Output is active), persists the profile through `camerino-model`, and sends the new configuration to `camerino-engine`.
+3. `camerino-engine` reconciles the requested configuration with running sources and output sessions using the platform crates (`capture`, `audio`, `render`, `output`, `web`). Platform crates stay independent of each other.
+4. `camerino-render` imports frames and composes the Canvas; `camerino-gui` presents the preview surface handed to it through the `camerino-host` state.
+5. Outputs consume the same composed Program signal. Recording and Stream session errors flow back as engine events; the host decides how to surface them (toast through `GuiBridge` or desktop notification).
 
 ## Testing seams
 

@@ -1,0 +1,23 @@
+[package]
+name = "camerino-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Application state, session orchestration and host services for Camerino"
+
+[dependencies]
+camerino-audio = { path = "../camerino-audio" }
+camerino-capture = { path = "../camerino-capture" }
+camerino-contracts = { path = "../camerino-contracts" }
+camerino-engine = { path = "../camerino-engine" }
+camerino-model = { path = "../camerino-model" }
+camerino-output = { path = "../camerino-output" }
+gio = "0.22"
+glib = "0.22"
+gtk4 = { version = "0.11", features = ["v4_24"] }
+ksni = { version = "0.3.9", default-features = false, features = ["blocking", "tokio"] }
+libadwaita = { version = "0.9", features = ["v1_10"] }
+libc = "0.2"
+secret-service = { version = "5.2", default-features = false, features = ["rt-tokio-crypto-rust"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

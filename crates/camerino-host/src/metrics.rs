@@ -74,6 +74,12 @@ pub struct SystemSampler {
     cpu: CpuMeter,
 }
 
+impl Default for SystemSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SystemSampler {
     pub fn new() -> Self {
         let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };

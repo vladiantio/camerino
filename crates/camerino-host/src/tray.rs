@@ -134,6 +134,12 @@ pub struct TrayManager {
     last_attempt: Option<Instant>,
 }
 
+impl Default for TrayManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TrayManager {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();

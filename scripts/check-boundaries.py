@@ -32,7 +32,22 @@ INTERNAL_DEPS = {
     "camerino-output": {"camerino-model", "camerino-contracts"},
     "camerino-web": {"camerino-model", "camerino-contracts"},
     "camerino-engine": SERVICE_CRATES | {"camerino-model", "camerino-contracts"},
-    "camerino-gui": {"camerino-model", "camerino-contracts"},
+    "camerino-host": {
+        "camerino-model",
+        "camerino-contracts",
+        "camerino-engine",
+        "camerino-audio",
+        "camerino-capture",
+        "camerino-output",
+    },
+    "camerino-gui": {
+        "camerino-model",
+        "camerino-contracts",
+        "camerino-host",
+        "camerino-engine",
+        "camerino-render",
+        "camerino-capture",
+    },
 }
 BUILD_SCRIPT_ALLOWED = SERVICE_CRATES
 UNSAFE_FORBIDDEN = PURE_CRATES

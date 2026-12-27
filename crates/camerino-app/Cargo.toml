@@ -3,30 +3,18 @@ name = "camerino-app"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Lightweight OBS-like capture, composition, recording and streaming app"
+description = "Camerino composition root and CLI binary"
 
 [[bin]]
 name = "camerino"
 path = "src/main.rs"
 
 [dependencies]
-camerino-audio = { path = "../camerino-audio" }
-camerino-capture = { path = "../camerino-capture" }
-camerino-contracts = { path = "../camerino-contracts" }
-camerino-engine = { path = "../camerino-engine" }
+camerino-gui = { path = "../camerino-gui" }
+camerino-host = { path = "../camerino-host" }
 camerino-model = { path = "../camerino-model" }
-camerino-output = { path = "../camerino-output" }
-camerino-render = { path = "../camerino-render" }
 camerino-web = { path = "../camerino-web" }
-gtk4 = { version = "0.11", features = ["v4_24"] }
-libadwaita = { version = "0.9", features = ["v1_10"] }
-glib = "0.22"
 gio = "0.22"
-gdk4 = { version = "0.11", features = ["v4_24"] }
-serde = { version = "1", features = ["derive"] }
+glib = "0.22"
+libadwaita = { version = "0.9", features = ["v1_10"] }
 serde_json = "1"
-toml = "0.8"
-ksni = { version = "0.3.9", default-features = false, features = ["blocking", "tokio"] }
-secret-service = { version = "5.2", default-features = false, features = ["rt-tokio-crypto-rust"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
-libc = "0.2"

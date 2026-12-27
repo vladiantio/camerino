@@ -2,6 +2,7 @@ use crate::config::{
     self, AudioChannelConfig, AudioChannelKind, FilterConfig, GlobalConfig, Profile, SceneConfig,
     SourceConfig, SourceKind, SourcePlacement, WindowClose,
 };
+use crate::gui_bridge::GuiBridge;
 use crate::history::{History, HistoryStep};
 use crate::ipc::{ControlServer, Request, Response};
 use crate::notify::notify;
@@ -13,7 +14,6 @@ use camerino_audio::mixer::{BROWSER_MONITOR_SOURCE, BROWSER_SINK};
 use camerino_engine::media::probe_video_size;
 use camerino_engine::{Engine, EngineEvent};
 use gio::prelude::*;
-use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
@@ -155,7 +155,7 @@ pub struct App {
     pub started_headless: bool,
     pub window_visible: bool,
     pub has_window: bool,
-    pub ui: Option<crate::gui::Ui>,
+    pub gui: Option<Rc<dyn GuiBridge>>,
     pub browser_sink_module: Option<String>,
     pub application: Option<libadwaita::Application>,
     pub main_loop: Option<glib::MainLoop>,
@@ -198,7 +198,7 @@ impl App {
             started_headless,
             window_visible: false,
             has_window: false,
-            ui: None,
+            gui: None,
             browser_sink_module,
             application: None,
             main_loop: None,
@@ -798,29 +798,24 @@ impl App {
     }
 
     pub fn show_window(app_rc: &Rc<RefCell<App>>) {
-        let needs_build = {
-            let app = app_rc.borrow();
-            app.ui.is_none()
+        let gui = app_rc.borrow().gui.clone();
+        let Some(gui) = gui else {
+            return;
         };
-        if needs_build {
-            // build_ui must not borrow App.
-            let ui = crate::gui::build_ui(app_rc);
-            let mut app = app_rc.borrow_mut();
-            app.ui = Some(ui);
-            app.has_window = true;
+        if !gui.is_built() {
+            // Building the UI must not hold a borrow on App.
+            gui.build(app_rc);
+            app_rc.borrow_mut().has_window = true;
         }
-        let mut app = app_rc.borrow_mut();
-        app.window_visible = true;
-        if let Some(ui) = app.ui.as_ref() {
-            ui.window.present();
-        }
+        app_rc.borrow_mut().window_visible = true;
+        gui.present();
     }
 
     pub fn hide_window(&mut self) {
         self.cancel_pending_stream_confirm();
         self.history.break_coalesce();
-        if let Some(ui) = self.ui.as_ref() {
-            ui.window.set_visible(false);
+        if let Some(gui) = self.gui.as_ref() {
+            gui.hide();
         }
         self.window_visible = false;
     }
@@ -975,10 +970,8 @@ fn finish_stream_reply(
 }
 
 fn report_ui_error(app_rc: &Rc<RefCell<App>>, msg: &str) {
-    let overlay = app_rc.borrow().ui.as_ref().map(|u| u.toast_overlay.clone());
-    if let Some(overlay) = overlay {
-        overlay.add_toast(adw::Toast::new(msg));
-    } else {
+    let gui = app_rc.borrow().gui.clone();
+    if !gui.is_some_and(|gui| gui.toast(msg)) {
         notify("Camerino error", msg);
     }
 }
@@ -993,7 +986,8 @@ fn show_stream_confirm(
     reply: Option<SyncSender<Response>>,
 ) -> Result<(), String> {
     App::show_window(app_rc);
-    let Some(parent) = app_rc.borrow().ui.as_ref().map(|u| u.window.clone()) else {
+    let parent = app_rc.borrow().gui.as_ref().and_then(|gui| gui.window());
+    let Some(parent) = parent else {
         return finish_stream_reply(reply, Err("Camerino window is not available".to_string()));
     };
     let dialog = adw::AlertDialog::builder()
