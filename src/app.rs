@@ -16,6 +16,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -163,6 +164,7 @@ pub struct App {
     pub selected_source_id: Option<String>,
     pub selected_audio_channel: Option<String>,
     pub pending_stream_confirm: Option<PendingStreamConfirm>,
+    pub recording_started_by_stream: bool,
 }
 
 impl App {
@@ -204,6 +206,7 @@ impl App {
             selected_source_id: None,
             selected_audio_channel: None,
             pending_stream_confirm: None,
+            recording_started_by_stream: false,
         };
         Ok(Rc::new(RefCell::new(app)))
     }
@@ -306,17 +309,31 @@ impl App {
         }
     }
 
+    fn start_recording_output(&mut self) -> Result<(PathBuf, bool), String> {
+        let path = self.engine.start_recording()?;
+        let shared = self
+            .engine
+            .recording
+            .as_ref()
+            .map(|h| h.uses_stream_encoder())
+            .unwrap_or(false);
+        if shared {
+            notify(
+                "Recording started",
+                &format!("{} (using stream encoder)", path.display()),
+            );
+        } else {
+            notify("Recording started", &path.display().to_string());
+        }
+        Ok((path, shared))
+    }
+
     pub fn do_record_action(&mut self, action: &str) -> Result<String, String> {
         let action = if action.is_empty() { "toggle" } else { action };
         match action {
             "start" => {
-                let path = self.engine.start_recording()?;
-                let shared = self
-                    .engine
-                    .recording
-                    .as_ref()
-                    .map(|h| h.uses_stream_encoder())
-                    .unwrap_or(false);
+                let (path, shared) = self.start_recording_output()?;
+                self.recording_started_by_stream = false;
                 let msg = if shared {
                     format!(
                         "Recording started (using stream encoder): {}",
@@ -325,18 +342,11 @@ impl App {
                 } else {
                     format!("Recording started: {}", path.display())
                 };
-                if shared {
-                    notify(
-                        "Recording started",
-                        &format!("{} (using stream encoder)", path.display()),
-                    );
-                } else {
-                    notify("Recording started", &path.display().to_string());
-                }
                 Ok(msg)
             }
             "stop" => {
                 let path = self.engine.stop_recording()?;
+                self.recording_started_by_stream = false;
                 let msg = match path {
                     Some(p) => format!("Recording stopped: {}", p.display()),
                     None => "Recording stopped".to_string(),
@@ -375,11 +385,32 @@ impl App {
         let key = secrets::get_stream_key(&self.profile_name)?.unwrap_or_default();
         self.engine.start_stream(&key)?;
         notify("Stream started", "Streaming to the configured RTMP server");
+        if should_auto_start_recording(
+            self.profile.recording.record_while_streaming,
+            self.engine.recording.is_some(),
+        ) {
+            match self.start_recording_output() {
+                Ok(_) => self.recording_started_by_stream = true,
+                Err(e) => {
+                    notify("Camerino error", &format!("Recording failed to start: {e}"));
+                }
+            }
+        }
         Ok("Stream started".to_string())
     }
 
     pub fn stop_stream_now(&mut self) -> Result<String, String> {
         self.engine.stop_stream()?;
+        let auto_recording = std::mem::take(&mut self.recording_started_by_stream);
+        if should_stop_auto_recording(
+            auto_recording,
+            self.profile.recording.keep_recording_after_stream,
+            self.engine.recording.is_some(),
+        ) {
+            if let Err(e) = self.engine.stop_recording() {
+                notify("Camerino error", &format!("Failed to stop recording: {e}"));
+            }
+        }
         notify("Stream stopped", "Streaming stopped");
         Ok("Stream stopped".to_string())
     }
@@ -1006,6 +1037,45 @@ fn show_stream_confirm(
     Ok(())
 }
 
+fn should_auto_start_recording(record_while_streaming: bool, recording_active: bool) -> bool {
+    record_while_streaming && !recording_active
+}
+
+fn should_stop_auto_recording(
+    auto_started: bool,
+    keep_recording: bool,
+    recording_active: bool,
+) -> bool {
+    auto_started && !keep_recording && recording_active
+}
+
+fn stream_start_confirm_body(profile_name: &str, url: &str, recording_starts: bool) -> String {
+    let mut body = format!("Stream profile \"{profile_name}\" to {url}?");
+    if recording_starts {
+        body.push_str("\n\nA recording will start automatically with the stream.");
+    }
+    body
+}
+
+fn stream_stop_confirm_body(
+    profile_name: &str,
+    url: &str,
+    auto_recording_active: bool,
+    keep_recording: bool,
+) -> String {
+    let mut body = format!("Stop streaming profile \"{profile_name}\" to {url}?");
+    if auto_recording_active {
+        if keep_recording {
+            body.push_str(
+                "\n\nThe recording started with this stream will continue after streaming stops.",
+            );
+        } else {
+            body.push_str("\n\nThe recording started with this stream will also stop.");
+        }
+    }
+    body
+}
+
 fn request_stream_start(
     app_rc: &Rc<RefCell<App>>,
     reply: Option<SyncSender<Response>>,
@@ -1026,21 +1096,29 @@ fn request_stream_start(
             return finish_stream_reply(reply, Err("Stream URL is not configured".to_string()));
         }
         if app.global.confirm_stream_start {
-            Some((app.profile_name.clone(), url))
+            let recording_starts = should_auto_start_recording(
+                app.profile.recording.record_while_streaming,
+                app.engine.recording.is_some(),
+            );
+            Some(stream_start_confirm_body(
+                &app.profile_name,
+                &url,
+                recording_starts,
+            ))
         } else {
             drop(app);
             let res = app_rc.borrow_mut().start_stream_now();
             return finish_stream_reply(reply, res);
         }
     };
-    let Some((profile_name, url)) = confirm else {
+    let Some(body) = confirm else {
         return Ok(());
     };
     show_stream_confirm(
         app_rc,
         PendingStreamAction::Start,
         "Start streaming?",
-        format!("Stream profile \"{profile_name}\" to {url}?"),
+        body,
         "Start Streaming",
         adw::ResponseAppearance::Suggested,
         reply,
@@ -1063,9 +1141,13 @@ fn request_stream_stop(
             return finish_stream_reply(reply, Err("Not streaming".to_string()));
         }
         if app.global.confirm_stream_stop {
-            Some((
-                app.profile_name.clone(),
-                app.profile.stream.url.trim().to_string(),
+            let auto_recording_active =
+                app.recording_started_by_stream && app.engine.recording.is_some();
+            Some(stream_stop_confirm_body(
+                &app.profile_name,
+                app.profile.stream.url.trim(),
+                auto_recording_active,
+                app.profile.recording.keep_recording_after_stream,
             ))
         } else {
             drop(app);
@@ -1073,14 +1155,14 @@ fn request_stream_stop(
             return finish_stream_reply(reply, res);
         }
     };
-    let Some((profile_name, url)) = confirm else {
+    let Some(body) = confirm else {
         return Ok(());
     };
     show_stream_confirm(
         app_rc,
         PendingStreamAction::Stop,
         "Stop streaming?",
-        format!("Stop streaming profile \"{profile_name}\" to {url}?"),
+        body,
         "Stop Streaming",
         adw::ResponseAppearance::Destructive,
         reply,
@@ -1318,6 +1400,40 @@ mod tests {
         assert_eq!(fmt_duration(Duration::from_secs(5)), "00:05");
         assert_eq!(fmt_duration(Duration::from_secs(65)), "01:05");
         assert_eq!(fmt_duration(Duration::from_secs(3661)), "01:01:01");
+    }
+
+    #[test]
+    fn automatic_stream_recording_decisions() {
+        assert!(should_auto_start_recording(true, false));
+        assert!(!should_auto_start_recording(false, false));
+        assert!(!should_auto_start_recording(true, true));
+
+        assert!(should_stop_auto_recording(true, false, true));
+        assert!(!should_stop_auto_recording(true, true, true));
+        assert!(!should_stop_auto_recording(false, false, true));
+        assert!(!should_stop_auto_recording(true, false, false));
+    }
+
+    #[test]
+    fn stream_confirmation_bodies_mention_automatic_recording() {
+        let start_plain = stream_start_confirm_body("default", "rtmp://example/live", false);
+        assert_eq!(
+            start_plain,
+            "Stream profile \"default\" to rtmp://example/live?"
+        );
+        let start_recording = stream_start_confirm_body("default", "rtmp://example/live", true);
+        assert!(start_recording.contains("recording will start automatically"));
+
+        let stop_plain = stream_stop_confirm_body("default", "rtmp://example/live", false, false);
+        assert_eq!(
+            stop_plain,
+            "Stop streaming profile \"default\" to rtmp://example/live?"
+        );
+        let stop_recording =
+            stream_stop_confirm_body("default", "rtmp://example/live", true, false);
+        assert!(stop_recording.contains("recording started with this stream will also stop"));
+        let stop_keep = stream_stop_confirm_body("default", "rtmp://example/live", true, true);
+        assert!(stop_keep.contains("recording started with this stream will continue"));
     }
 
     #[test]

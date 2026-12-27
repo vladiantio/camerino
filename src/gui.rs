@@ -4682,6 +4682,51 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_split_note.set_wrap(true);
     rec_split_note.add_css_class("dim-label");
     rec_grid.attach(&rec_split_note, 0, 9, 2, 1);
+    let rec_auto_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let rec_auto_lbl = gtk4::Label::new(Some("Record automatically while streaming"));
+    rec_auto_lbl.set_xalign(0.0);
+    rec_auto_lbl.set_hexpand(true);
+    let rec_auto = gtk4::Switch::new();
+    rec_auto.set_active(profile.recording.record_while_streaming);
+    rec_auto_row.append(&rec_auto_lbl);
+    rec_auto_row.append(&rec_auto);
+    rec_grid.attach(&rec_auto_row, 0, 10, 2, 1);
+    let rec_auto_note = gtk4::Label::new(Some(
+        "Start a Recording when a Stream starts. A Recording already active when the Stream starts is left untouched, and a failed start never stops the Stream.",
+    ));
+    rec_auto_note.set_xalign(0.0);
+    rec_auto_note.set_hexpand(true);
+    rec_auto_note.set_wrap(true);
+    rec_auto_note.add_css_class("dim-label");
+    rec_grid.attach(&rec_auto_note, 0, 11, 2, 1);
+    let rec_keep_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let rec_keep_lbl = gtk4::Label::new(Some("Keep recording after streaming stops"));
+    rec_keep_lbl.set_xalign(0.0);
+    rec_keep_lbl.set_hexpand(true);
+    let rec_keep = gtk4::Switch::new();
+    rec_keep.set_active(profile.recording.keep_recording_after_stream);
+    rec_keep_row.append(&rec_keep_lbl);
+    rec_keep_row.append(&rec_keep);
+    rec_keep_row.set_sensitive(rec_auto.is_active());
+    rec_grid.attach(&rec_keep_row, 0, 12, 2, 1);
+    let rec_keep_note = gtk4::Label::new(Some(
+        "When the automatically started Recording is active as the Stream stops, keep it running as a normal Recording instead of stopping it.",
+    ));
+    rec_keep_note.set_xalign(0.0);
+    rec_keep_note.set_hexpand(true);
+    rec_keep_note.set_wrap(true);
+    rec_keep_note.add_css_class("dim-label");
+    rec_keep_note.set_sensitive(rec_auto.is_active());
+    rec_grid.attach(&rec_keep_note, 0, 13, 2, 1);
+    {
+        let rec_keep_row = rec_keep_row.clone();
+        let rec_keep_note = rec_keep_note.clone();
+        rec_auto.connect_active_notify(move |sw| {
+            let active = sw.is_active();
+            rec_keep_row.set_sensitive(active);
+            rec_keep_note.set_sensitive(active);
+        });
+    }
     content.append(&rec_grid);
     let rec_encoder_controls = encoder_options_expander(
         &content,
@@ -5157,6 +5202,8 @@ fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.profile.recording.separate_audio_tracks = rec_tracks.is_active();
             app.profile.recording.use_stream_encoder = rec_stream.is_active();
             app.profile.recording.split_on_stream_bitrate_change = rec_split.is_active();
+            app.profile.recording.record_while_streaming = rec_auto.is_active();
+            app.profile.recording.keep_recording_after_stream = rec_keep.is_active();
             app.profile.stream.url = url_entry.text().to_string();
             app.profile.stream.codec =
                 codec_ids[st_codec.selected() as usize % codec_ids.len()].to_string();

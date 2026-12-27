@@ -1397,6 +1397,10 @@ pub struct RecordingConfig {
     pub use_stream_encoder: bool,
     #[serde(default)]
     pub split_on_stream_bitrate_change: bool,
+    #[serde(default)]
+    pub record_while_streaming: bool,
+    #[serde(default)]
+    pub keep_recording_after_stream: bool,
     #[serde(flatten)]
     pub encoder: EncoderConfig,
 }
@@ -1425,6 +1429,8 @@ impl Default for RecordingConfig {
             separate_audio_tracks: false,
             use_stream_encoder: true,
             split_on_stream_bitrate_change: false,
+            record_while_streaming: false,
+            keep_recording_after_stream: false,
             encoder: EncoderConfig::default(),
         }
     }
@@ -2526,6 +2532,8 @@ mod tests {
         assert_eq!(parsed.stream.bitrate_kbps, 6000);
         assert!(parsed.stream.adaptive_bitrate);
         assert!(!parsed.recording.split_on_stream_bitrate_change);
+        assert!(!parsed.recording.record_while_streaming);
+        assert!(!parsed.recording.keep_recording_after_stream);
         let value: toml::Value = toml::from_str(&text).unwrap();
         for section in ["recording", "stream"] {
             let section = value[section].as_table().unwrap();
@@ -2551,6 +2559,30 @@ mod tests {
         let disabled_text = text.replace("use_stream_encoder = true", "use_stream_encoder = false");
         let disabled: Profile = toml::from_str(&disabled_text).unwrap();
         assert!(!disabled.recording.use_stream_encoder);
+
+        let legacy_stream_recording = text
+            .replace("record_while_streaming = false\n", "")
+            .replace("keep_recording_after_stream = false\n", "");
+        let legacy_stream_recording: Profile = toml::from_str(&legacy_stream_recording).unwrap();
+        assert!(!legacy_stream_recording.recording.record_while_streaming);
+        assert!(
+            !legacy_stream_recording
+                .recording
+                .keep_recording_after_stream
+        );
+
+        let enabled_text = text
+            .replace(
+                "record_while_streaming = false",
+                "record_while_streaming = true",
+            )
+            .replace(
+                "keep_recording_after_stream = false",
+                "keep_recording_after_stream = true",
+            );
+        let enabled: Profile = toml::from_str(&enabled_text).unwrap();
+        assert!(enabled.recording.record_while_streaming);
+        assert!(enabled.recording.keep_recording_after_stream);
     }
 
     #[test]

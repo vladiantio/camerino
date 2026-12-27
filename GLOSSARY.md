@@ -164,6 +164,10 @@ _Avoid_: ABR, dynamic bitrate
 A Recording behavior where, while a Stream is active, the Recording reuses the Stream's encoded video and follows its video settings instead of encoding the video again. Adaptive Bitrate adjustments are suspended during reuse unless the Recording is configured to split files on bitrate changes.
 _Avoid_: Shared output, double recording
 
+**Automatic Stream Recording**:
+A Recording started automatically when a Stream starts, configured per Profile. It stops with an explicit Stream stop, including while paused, unless the Profile is configured to keep recording after the Stream stops; Stream Reconnection does not end it, and a Recording already active when the Stream starts is never adopted.
+_Avoid_: auto-record, mirrored recording
+
 **Stream Key**:
 Secret credential that authorizes publishing to a Stream's remote server.
 _Avoid_: Stream token, broadcast key
