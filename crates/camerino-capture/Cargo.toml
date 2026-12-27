@@ -6,6 +6,7 @@ license = "MIT"
 description = "ScreenCast portal, PipeWire and V4L2 capture backends for Camerino"
 
 [dependencies]
+camerino-contracts = { path = "../camerino-contracts" }
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 

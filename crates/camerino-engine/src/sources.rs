@@ -54,16 +54,18 @@ impl Engine {
         let cb_latest = latest.clone();
         let dma_latest = latest.clone();
         let modifiers = self.gl.dmabuf_modifiers(0x34325258); // DRM_FORMAT_XRGB8888 (SPA BGRx)
-        let capture = PwCapture::start(
-            remote_fd,
-            target_id,
-            target_object,
-            &modifiers,
-            hint_w,
-            hint_h,
-            fixed_format,
-            capture_callback_for(cb_latest),
-            dma_capture_callback_for(dma_latest),
+        let capture = self.capture.start_capture(
+            camerino_contracts::capture::CaptureRequest {
+                remote_fd,
+                target_id,
+                target_object: target_object.to_string(),
+                modifiers,
+                width_hint: hint_w,
+                height_hint: hint_h,
+                fixed_format,
+            },
+            Box::new(capture_callback_for(cb_latest)),
+            Box::new(dma_capture_callback_for(dma_latest)),
         )?;
         Ok(CaptureRuntime {
             latest,

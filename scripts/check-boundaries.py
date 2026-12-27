@@ -30,13 +30,13 @@ SERVICE_CRATES = {
 }
 INTERNAL_DEPS = {
     "camerino-model": set(),
-    "camerino-contracts": set(),
+    "camerino-contracts": {"camerino-model"},
     "camerino-render": {"camerino-model", "camerino-contracts"},
     "camerino-capture": {"camerino-model", "camerino-contracts"},
     "camerino-audio": {"camerino-model", "camerino-contracts"},
     "camerino-output": {"camerino-model", "camerino-contracts"},
     "camerino-web": {"camerino-model", "camerino-contracts"},
-    "camerino-engine": SERVICE_CRATES | {"camerino-model", "camerino-contracts"},
+    "camerino-engine": SERVICE_CRATES | {"camerino-model", "camerino-contracts", "camerino-testkit"},
     "camerino-host": {
         "camerino-model",
         "camerino-contracts",
@@ -45,6 +45,7 @@ INTERNAL_DEPS = {
         "camerino-capture",
         "camerino-output",
     },
+    "camerino-testkit": {"camerino-model", "camerino-contracts"},
     "camerino-gui": {
         "camerino-model",
         "camerino-contracts",
@@ -184,7 +185,9 @@ def check() -> list[str]:
                     if not FEATURE_CFG_RE.search(code):
                         continue
                     rel = rs.relative_to(ROOT)
-                    inside_wiring = rel.parts[:4] == FEATURE_WIRING_PREFIX.parts
+                    inside_wiring = rel.parts[:4] == FEATURE_WIRING_PREFIX.parts or rel == Path(
+                        "crates/camerino-app/src/wiring.rs"
+                    )
                     if not inside_wiring:
                         errors.append(
                             f"feature cfg outside app wiring at {rel}:{lineno}"

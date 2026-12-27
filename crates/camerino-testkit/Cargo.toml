@@ -1,0 +1,10 @@
+[package]
+name = "camerino-testkit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Deterministic test doubles for Camerino backend contracts"
+
+[dependencies]
+camerino-contracts = { path = "../camerino-contracts" }
+camerino-model = { path = "../camerino-model" }

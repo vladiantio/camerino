@@ -17,10 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug)]
-pub enum OutputKind {
-    Recording { path: PathBuf },
-}
+pub use camerino_contracts::output::OutputKind;
 
 pub struct OutputHandle {
     pub kind: OutputKind,

@@ -10,6 +10,22 @@ impl Engine {
         preview: PreviewConfig,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, String> {
+        Self::new_with_deps(
+            profile,
+            preview,
+            clock,
+            Box::new(RealOutputBackend::new()),
+            Arc::new(PipeWireCaptureBackend),
+        )
+    }
+
+    pub fn new_with_deps(
+        profile: Profile,
+        preview: PreviewConfig,
+        clock: Arc<dyn Clock>,
+        output: Box<dyn OutputBackend>,
+        capture: Arc<dyn CaptureBackend>,
+    ) -> Result<Self, String> {
         let render_node = std::env::var("CAMERINO_RENDER_NODE").unwrap_or_else(|_| {
             if std::path::Path::new("/dev/dri/renderD129").exists() {
                 "/dev/dri/renderD129".to_string()
@@ -60,7 +76,8 @@ impl Engine {
             stinger_uploaded_generation: 0,
             recording: None,
             stream: None,
-            shared_encoder: None,
+            output,
+            capture,
             recording_sink_id: None,
             next_sink_id: 1,
             audio,

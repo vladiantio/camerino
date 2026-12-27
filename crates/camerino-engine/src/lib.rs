@@ -14,20 +14,19 @@ use crate::stinger::StingerRuntime;
 use camerino_audio::filter::SAMPLE_RATE;
 use camerino_audio::mixer::{AudioEngine, AudioRing, SceneAudioMix};
 use camerino_capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
-use camerino_capture::pw::PwCapture;
+use camerino_capture::pw::PipeWireCaptureBackend;
 use camerino_capture::v4l2 as camera_v4l2;
+use camerino_contracts::capture::{CaptureBackend, CaptureStream};
 use camerino_contracts::clock::{system_clock, Clock};
 use camerino_contracts::frame::VideoFrame;
+use camerino_contracts::output::{OutputBackend, OutputKind};
 use camerino_model::bounds;
 use camerino_model::config::YuvConversionSpec;
 use camerino_model::config::{
     AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
     ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
 };
-use camerino_output::output;
-use camerino_output::output::{
-    OutputHandle, OutputKind, RecordingSink, SharedVideoEncoder, StreamSinkHandle,
-};
+use camerino_output::backend::RealOutputBackend;
 use camerino_render::gl::{
     GlEngine, GlTarget, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE, FLAG_PREMULT,
     FLAG_SWIZZLE, TARGET_RGB8,
@@ -105,6 +104,14 @@ struct ActiveTransition {
 }
 
 impl ActiveTransition {
+    pub(crate) fn elapsed_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_millis() as u64
+    }
+
+    pub(crate) fn is_finished(&self, now: Instant) -> bool {
+        self.elapsed_ms(now) >= self.duration_ms()
+    }
+
     fn duration_ms(&self) -> u64 {
         match &self.kind {
             ActiveTransitionKind::Fade { duration_ms } => *duration_ms as u64,
@@ -180,7 +187,7 @@ struct CaptureLatest {
 
 struct CaptureRuntime {
     latest: Arc<Mutex<CaptureLatest>>,
-    _capture: PwCapture,
+    _capture: Box<dyn CaptureStream>,
     uploaded_generation: u64,
     import_error_logged: bool,
 }
@@ -222,38 +229,87 @@ impl SourceRuntime {
 pub struct RecordingHandle {
     pub kind: OutputKind,
     mode: RecordingMode,
+    conversion: YuvConversionSpec,
     clock: Arc<dyn Clock>,
 }
 
 enum RecordingMode {
-    Own(OutputHandle),
+    Own(OwnRecordingState),
     Shared(SharedRecordingState),
+}
+
+struct OwnRecordingState {
+    started_at: Instant,
+    paused: bool,
+    paused_total: Duration,
+    paused_since: Option<Instant>,
 }
 
 struct SharedRecordingState {
     rec: RecordingConfig,
     track_channels: Vec<(String, String)>,
-    segment: Option<RecordingSink>,
     started_at: Instant,
     frozen_elapsed: Duration,
+    paused: bool,
+}
+
+impl OwnRecordingState {
+    fn new(now: Instant) -> Self {
+        Self {
+            started_at: now,
+            paused: false,
+            paused_total: Duration::ZERO,
+            paused_since: None,
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    fn elapsed(&self, now: Instant) -> Duration {
+        let running = now.saturating_duration_since(self.started_at);
+        let mut paused = self.paused_total;
+        if let Some(since) = self.paused_since {
+            paused += now.saturating_duration_since(since);
+        }
+        running.saturating_sub(paused)
+    }
+
+    fn pause(&mut self, now: Instant) {
+        if !self.paused {
+            self.paused = true;
+            self.paused_since = Some(now);
+        }
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if self.paused {
+            if let Some(since) = self.paused_since.take() {
+                self.paused_total += now.saturating_duration_since(since);
+            }
+            self.paused = false;
+        }
+    }
 }
 
 impl RecordingHandle {
     pub fn is_paused(&self) -> bool {
         match &self.mode {
-            RecordingMode::Own(handle) => handle.is_paused(),
-            RecordingMode::Shared(state) => state.segment.is_none(),
+            RecordingMode::Own(state) => state.is_paused(),
+            RecordingMode::Shared(state) => state.paused,
         }
     }
 
     pub fn elapsed(&self) -> Duration {
+        let now = self.clock.now();
         match &self.mode {
-            RecordingMode::Own(handle) => handle.elapsed(),
+            RecordingMode::Own(state) => state.elapsed(now),
             RecordingMode::Shared(state) => {
-                if state.segment.is_some() {
-                    self.clock.now().saturating_duration_since(state.started_at)
-                } else {
+                if state.paused {
                     state.frozen_elapsed
+                } else {
+                    now.saturating_duration_since(state.started_at)
                 }
             }
         }
@@ -261,6 +317,21 @@ impl RecordingHandle {
 
     pub fn uses_stream_encoder(&self) -> bool {
         matches!(&self.mode, RecordingMode::Shared(_))
+    }
+
+    pub(crate) fn conversion(&self) -> YuvConversionSpec {
+        self.conversion
+    }
+
+    pub(crate) fn is_own(&self) -> bool {
+        matches!(&self.mode, RecordingMode::Own(_))
+    }
+
+    pub(crate) fn shared_tracks(&self) -> Option<Vec<(String, String)>> {
+        match &self.mode {
+            RecordingMode::Shared(state) => Some(state.track_channels.clone()),
+            RecordingMode::Own(_) => None,
+        }
     }
 }
 
@@ -299,8 +370,8 @@ pub struct StreamHandle {
     clock: Arc<dyn Clock>,
     started_at: Instant,
     phase: StreamPhase,
-    sink: Option<StreamSinkHandle>,
-    sink_id: Option<u64>,
+    sink_present: bool,
+    audio_sink_id: Option<u64>,
     stall_timeout: Duration,
     ladder: Vec<u32>,
     rung: usize,
@@ -308,6 +379,7 @@ pub struct StreamHandle {
     pressure_since: Option<Instant>,
     stable_since: Option<Instant>,
     adjust_retry_at: Option<Instant>,
+    conversion: YuvConversionSpec,
 }
 
 impl StreamHandle {
@@ -325,6 +397,56 @@ impl StreamHandle {
 
     pub fn total_bitrate_kbps(&self) -> u32 {
         self.bitrate_kbps().saturating_add(self.audio_bitrate_kbps)
+    }
+
+    pub(crate) fn note_lost(&mut self, now: Instant, was_live: bool) -> Option<Duration> {
+        if was_live {
+            self.phase = StreamPhase::Reconnecting {
+                attempt: 0,
+                next_attempt_at: Some(now + reconnect_delay(0)),
+            };
+            None
+        } else if let StreamPhase::Reconnecting {
+            attempt,
+            next_attempt_at,
+        } = &mut self.phase
+        {
+            *attempt = attempt.saturating_add(1);
+            let delay = reconnect_delay(*attempt);
+            *next_attempt_at = Some(now + delay);
+            Some(delay)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn note_reconnect_failed(&mut self, now: Instant) -> Duration {
+        if let StreamPhase::Reconnecting {
+            attempt,
+            next_attempt_at,
+        } = &mut self.phase
+        {
+            *attempt = attempt.saturating_add(1);
+            let delay = reconnect_delay(*attempt);
+            *next_attempt_at = Some(now + delay);
+            delay
+        } else {
+            reconnect_delay(0)
+        }
+    }
+
+    pub(crate) fn note_reconnected(&mut self) {
+        self.phase = StreamPhase::Live;
+    }
+
+    pub(crate) fn reconnect_due(&self, now: Instant) -> bool {
+        matches!(
+            &self.phase,
+            StreamPhase::Reconnecting {
+                next_attempt_at: Some(at),
+                ..
+            } if now >= *at
+        )
     }
 
     fn update_adaptive(
@@ -556,7 +678,8 @@ pub struct Engine {
     stinger_uploaded_generation: u64,
     pub recording: Option<RecordingHandle>,
     pub stream: Option<StreamHandle>,
-    shared_encoder: Option<SharedVideoEncoder>,
+    output: Box<dyn OutputBackend>,
+    capture: Arc<dyn CaptureBackend>,
     recording_sink_id: Option<u64>,
     next_sink_id: u64,
     pub audio: AudioEngine,
@@ -865,13 +988,7 @@ impl Engine {
         }
 
         // Check transition completion.
-        let mut transition_done = false;
-        if let Some(t) = &self.transition {
-            let elapsed = now.saturating_duration_since(t.started).as_millis() as u64;
-            if elapsed >= t.duration_ms() {
-                transition_done = true;
-            }
-        }
+        let transition_done = self.transition.as_ref().is_some_and(|t| t.is_finished(now));
         if transition_done {
             self.finish_transition();
         }
@@ -909,16 +1026,20 @@ impl Engine {
         let shared_consumer = self.shared_output_active();
         let mut own_spec: Option<YuvConversionSpec> = None;
         let mut shared_spec: Option<YuvConversionSpec> = None;
-        if let Some(rec) = self.recording.as_mut() {
-            if let RecordingMode::Own(handle) = &mut rec.mode {
-                if !handle.is_paused() {
-                    own_spec = Some(handle.conversion);
+        if let Some(rec) = self.recording.as_ref() {
+            if let RecordingMode::Own(state) = &rec.mode {
+                if !state.is_paused() {
+                    own_spec = Some(rec.conversion());
                 }
             }
         }
         if shared_consumer {
-            if let Some(encoder) = self.shared_encoder.as_ref() {
-                shared_spec = Some(encoder.spec().conversion());
+            if let Some(stream) = self.stream.as_ref() {
+                shared_spec = Some(stream.conversion);
+            } else if let Some(rec) = self.recording.as_ref() {
+                if matches!(&rec.mode, RecordingMode::Shared(state) if !state.paused) {
+                    shared_spec = Some(rec.conversion());
+                }
             }
         }
         if own_spec.is_some() || shared_spec.is_some() {
@@ -1020,27 +1141,15 @@ fn draw_placement_shadow(
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(handle) = self.recording.take() {
-            if let Some(id) = self.recording_sink_id.take() {
-                self.audio.remove_output_sink(id);
-            }
-            match handle.mode {
-                RecordingMode::Own(own) => own.stop(),
-                RecordingMode::Shared(mut state) => {
-                    if let Some(segment) = state.segment.take() {
-                        if let Some(encoder) = self.shared_encoder.as_ref() {
-                            segment.stop(encoder);
-                        }
-                    }
-                }
-            }
+        if let Some(id) = self.recording_sink_id.take() {
+            self.audio.remove_output_sink(id);
         }
-        if self.stream.is_some() {
-            let _ = self.stop_stream();
+        if let Some(id) = self.stream.as_mut().and_then(|h| h.audio_sink_id.take()) {
+            self.audio.remove_output_sink(id);
         }
-        if let Some(encoder) = self.shared_encoder.take() {
-            encoder.stop();
-        }
+        self.recording = None;
+        self.stream = None;
+        self.output = Box::new(RealOutputBackend::new());
         self.cancel_transition();
         let ids: Vec<String> = self.sources.keys().cloned().collect();
         for id in ids {

@@ -164,6 +164,7 @@ name = "camerino-capture"
 version = "0.1.0"
 dependencies = [
  "ashpd",
+ "camerino-contracts",
  "cc",
  "pkg-config",
  "tokio",
@@ -172,6 +173,9 @@ dependencies = [
 [[package]]
 name = "camerino-contracts"
 version = "0.1.0"
+dependencies = [
+ "camerino-model",
+]
 
 [[package]]
 name = "camerino-engine"
@@ -183,6 +187,7 @@ dependencies = [
  "camerino-model",
  "camerino-output",
  "camerino-render",
+ "camerino-testkit",
  "camerino-web",
  "libc",
  "serde_json",
@@ -252,6 +257,14 @@ dependencies = [
  "camerino-model",
  "cc",
  "pkg-config",
+]
+
+[[package]]
+name = "camerino-testkit"
+version = "0.1.0"
+dependencies = [
+ "camerino-contracts",
+ "camerino-model",
 ]
 
 [[package]]

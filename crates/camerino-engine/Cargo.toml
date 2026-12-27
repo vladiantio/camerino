@@ -16,3 +16,6 @@ camerino-web = { path = "../camerino-web" }
 libc = "0.2"
 serde_json = "1"
 tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+camerino-testkit = { path = "../camerino-testkit" }

@@ -10,6 +10,7 @@ members = [
     "crates/camerino-model",
     "crates/camerino-output",
     "crates/camerino-render",
+    "crates/camerino-testkit",
     "crates/camerino-web",
 ]
 resolver = "2"

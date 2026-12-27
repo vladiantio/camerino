@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Shared traits and value types crossing Camerino crate boundaries"
+
+[dependencies]
+camerino-model = { path = "../camerino-model" }

@@ -1,8 +1,11 @@
 use super::*;
+use camerino_contracts::clock::ManualClock;
+use camerino_contracts::output::OutputBackend;
 use camerino_model::config::{
     BoundsMode, ColorRange, ColorSpace, ScaleFilter, ShadowConfig, ShadowKind, SourcePlacement,
     StrokeAlign, TransitionsConfig,
 };
+use camerino_model::history::{History, COALESCE_WINDOW};
 
 // GPU tests create independent EGL contexts and DMA-BUF exports; running them
 // concurrently on the same render node makes driver operations flaky.
@@ -977,8 +980,8 @@ fn stream_handle_reports_reconnecting_phase() {
         clock: system_clock(),
         started_at: Instant::now(),
         phase: StreamPhase::Live,
-        sink: None,
-        sink_id: None,
+        sink_present: false,
+        audio_sink_id: None,
         stall_timeout: Duration::from_secs(10),
         ladder: vec![6000, 4200, 3000],
         rung: 0,
@@ -986,6 +989,12 @@ fn stream_handle_reports_reconnecting_phase() {
         pressure_since: None,
         stable_since: None,
         adjust_retry_at: None,
+        conversion: YuvConversionSpec {
+            width: 16,
+            height: 16,
+            color_space: camerino_model::config::ColorSpace::Bt709,
+            color_range: camerino_model::config::ColorRange::Limited,
+        },
     };
     assert!(!handle.is_reconnecting());
     assert_eq!(handle.total_bitrate_kbps(), 6160);
@@ -1002,8 +1011,8 @@ fn adaptive_test_handle(now: Instant) -> StreamHandle {
         clock: system_clock(),
         started_at: now,
         phase: StreamPhase::Live,
-        sink: None,
-        sink_id: None,
+        sink_present: false,
+        audio_sink_id: None,
         stall_timeout: Duration::from_secs(10),
         ladder: vec![6000, 4200, 3000],
         rung: 0,
@@ -1011,6 +1020,12 @@ fn adaptive_test_handle(now: Instant) -> StreamHandle {
         pressure_since: None,
         stable_since: None,
         adjust_retry_at: None,
+        conversion: YuvConversionSpec {
+            width: 16,
+            height: 16,
+            color_space: camerino_model::config::ColorSpace::Bt709,
+            color_range: camerino_model::config::ColorRange::Limited,
+        },
     }
 }
 
@@ -1282,4 +1297,195 @@ fn studio_mode_scene_change_still_transitions() {
     assert!(engine.transition_active());
     assert_eq!(engine.preview_scene_id, "scene-2");
     assert_eq!(engine.program_scene_id, "scene-1");
+}
+
+#[test]
+fn history_coalescing_uses_manual_clock() {
+    let mut profile = Profile::default();
+    let mut history = History::new(&profile);
+    let clock = ManualClock::new(Instant::now());
+    let key = Some("master-volume");
+
+    profile.master_volume = 0.8;
+    history.record_at(&profile, "Change Master Volume", key, clock.now());
+    clock.advance(Duration::from_millis(200));
+    profile.master_volume = 0.6;
+    history.record_at(&profile, "Change Master Volume", key, clock.now());
+    clock.advance(Duration::from_millis(100));
+    profile.master_volume = 0.5;
+    history.record_at(&profile, "Change Master Volume", key, clock.now());
+
+    let step = history.undo(&profile).unwrap();
+    history.apply_step(&mut profile, &step);
+    assert_eq!(profile.master_volume, 1.0);
+    assert!(!history.can_undo());
+
+    let mut profile = Profile::default();
+    let mut history = History::new(&profile);
+    let clock = ManualClock::new(Instant::now());
+    profile.master_volume = 0.8;
+    history.record_at(&profile, "Change Master Volume", key, clock.now());
+    clock.advance(COALESCE_WINDOW + Duration::from_millis(1));
+    profile.master_volume = 0.6;
+    history.record_at(&profile, "Change Master Volume", key, clock.now());
+    let step = history.undo(&profile).unwrap();
+    history.apply_step(&mut profile, &step);
+    assert_eq!(profile.master_volume, 0.8);
+    let step = history.undo(&profile).unwrap();
+    history.apply_step(&mut profile, &step);
+    assert_eq!(profile.master_volume, 1.0);
+}
+
+#[test]
+fn transition_timing_uses_manual_clock_without_gpu() {
+    let clock = ManualClock::new(Instant::now());
+    let transition = ActiveTransition {
+        from_scene: "scene-1".to_string(),
+        to_scene: "scene-2".to_string(),
+        kind: ActiveTransitionKind::Fade { duration_ms: 300 },
+        started: clock.now(),
+    };
+    assert_eq!(transition.elapsed_ms(clock.now()), 0);
+    assert!(!transition.is_finished(clock.now()));
+    clock.advance(Duration::from_millis(150));
+    assert_eq!(transition.elapsed_ms(clock.now()), 150);
+    assert!(!transition.is_finished(clock.now()));
+    clock.advance(Duration::from_millis(150));
+    assert_eq!(transition.elapsed_ms(clock.now()), 300);
+    assert!(transition.is_finished(clock.now()));
+}
+
+#[test]
+fn recording_lifecycle_with_fake_sink_and_manual_clock() {
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let fake = camerino_testkit::FakeOutputBackend::new();
+    let mut backend: Box<dyn OutputBackend> = Box::new(fake.clone());
+    let profile = Profile::default();
+    let start = backend
+        .start_recording(
+            &profile,
+            vec![("mic".to_string(), "Microphone".to_string())],
+            clock.clone(),
+        )
+        .unwrap();
+    let OutputKind::Recording { path } = &start.kind;
+    let path = path.clone();
+    let conversion = start.conversion;
+    let mut handle = RecordingHandle {
+        kind: start.kind,
+        mode: RecordingMode::Own(OwnRecordingState::new(clock.now())),
+        conversion,
+        clock: clock.clone(),
+    };
+
+    clock.advance(Duration::from_secs(2));
+    assert_eq!(handle.elapsed(), Duration::from_secs(2));
+    assert!(!handle.is_paused());
+
+    assert!(backend.pause_recording().unwrap().is_none());
+    if let RecordingMode::Own(state) = &mut handle.mode {
+        state.pause(clock.now());
+    }
+    assert!(handle.is_paused());
+    clock.advance(Duration::from_secs(3));
+    assert_eq!(handle.elapsed(), Duration::from_secs(2));
+
+    assert!(backend
+        .resume_recording(&profile, Vec::new(), clock.clone())
+        .unwrap()
+        .is_none());
+    if let RecordingMode::Own(state) = &mut handle.mode {
+        state.resume(clock.now());
+    }
+    assert!(!handle.is_paused());
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(handle.elapsed(), Duration::from_secs(3));
+
+    let frame = VideoFrame::new(vec![0u8; 16]);
+    assert!(backend.send_video(&conversion, frame));
+    assert_eq!(fake.with_state(|s| s.recording.as_ref().unwrap().frames), 1);
+    assert_eq!(backend.stop_recording().unwrap(), Some(path));
+    assert_eq!(
+        fake.with_state(|s| (
+            s.recording_starts,
+            s.recording_pauses,
+            s.recording_resumes,
+            s.recording_stops
+        )),
+        (1, 1, 1, 1)
+    );
+}
+
+#[test]
+fn stream_reconnect_and_adaptive_use_manual_clock_and_fake_sink() {
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let fake = camerino_testkit::FakeOutputBackend::new();
+    let mut backend: Box<dyn OutputBackend> = Box::new(fake.clone());
+    let profile = Profile::default();
+    let start = backend
+        .start_stream(&profile, "key", clock.clone())
+        .unwrap();
+    let mut handle = StreamHandle {
+        key: "key".to_string(),
+        clock: clock.clone(),
+        started_at: clock.now(),
+        phase: StreamPhase::Live,
+        sink_present: true,
+        audio_sink_id: None,
+        stall_timeout: start.stall_timeout,
+        ladder: vec![6000, 4200, 3000],
+        rung: 0,
+        audio_bitrate_kbps: 160,
+        pressure_since: None,
+        stable_since: None,
+        adjust_retry_at: None,
+        conversion: start.conversion,
+    };
+    assert_eq!(handle.elapsed(), Duration::ZERO);
+    clock.advance(Duration::from_secs(2));
+    assert_eq!(handle.elapsed(), Duration::from_secs(2));
+
+    let now = clock.now();
+    assert_eq!(
+        handle.update_adaptive(now, true, false, true, false, true),
+        AdaptiveDecision::None
+    );
+    clock.advance(Duration::from_secs(2));
+    assert_eq!(
+        handle.update_adaptive(clock.now(), true, false, true, false, true),
+        AdaptiveDecision::Down { immediate: false }
+    );
+
+    let bitrate_txs = backend
+        .change_stream_bitrate(&profile, "key", 4200, true)
+        .unwrap();
+    assert!(bitrate_txs.is_some());
+    assert_eq!(fake.with_state(|s| s.bitrate_changes.clone()), vec![4200]);
+    handle.rung = 1;
+    assert_eq!(handle.bitrate_kbps(), 4200);
+    assert_eq!(handle.total_bitrate_kbps(), 4360);
+
+    fake.push_stream_signals(Err("connection lost".to_string()));
+    assert!(backend
+        .stream_signals(clock.now(), Duration::from_secs(5))
+        .is_err());
+    let now = clock.now();
+    assert!(handle.note_lost(now, true).is_none());
+    assert!(handle.is_reconnecting());
+    assert!(!handle.reconnect_due(now));
+    clock.advance(Duration::from_secs(1));
+    assert!(handle.reconnect_due(clock.now()));
+    let delay = handle.note_reconnect_failed(clock.now());
+    assert_eq!(delay, Duration::from_secs(2));
+    clock.advance(Duration::from_secs(1));
+    assert!(!handle.reconnect_due(clock.now()));
+    clock.advance(Duration::from_secs(1));
+    assert!(handle.reconnect_due(clock.now()));
+    handle.note_reconnected();
+    assert!(!handle.is_reconnecting());
+    backend.stop_stream(&profile, false, true).unwrap();
+    assert_eq!(
+        fake.with_state(|s| (s.stream_starts, s.stream_stops)),
+        (1, 1)
+    );
 }

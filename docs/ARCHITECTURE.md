@@ -14,9 +14,9 @@ crates/
   camerino-model/              pure domain: profile/config schema, normalization,
                                bounds, snapping, undo/redo history, SecretStore port,
                                shared color/YUV conversion spec
-  camerino-contracts/          shared types crossing crate boundaries: pooled
-                               VideoFrame/FramePool, GlAccess handoff and
-                               Clock/SystemClock/ManualClock
+  camerino-contracts/          shared contracts: pooled VideoFrame/FramePool,
+                               GlAccess handoff, Clock/SystemClock/ManualClock,
+                               CaptureBackend and OutputBackend traits
   camerino-render/             OpenGL/EGL compositor (gl + gl_compositor.c),
                                image/text rendering helpers (render_util)
   camerino-capture/            portal ScreenCast, PipeWire and V4L2 camera (C shims)
@@ -29,6 +29,8 @@ crates/
                                playback, output sessions and tick scheduling;
                                lib.rs facade + lifecycle/sources/transitions/
                                outputs/streaming/preview/render modules
+  camerino-testkit/            dev-only doubles: FakeCaptureBackend, in-memory
+                               FakeOutputBackend; re-exports ManualClock
   camerino-host/               application core (no GTK): App state, profile/secret/
                                IPC, tray, metrics, notifications, GuiBridge trait
   camerino-gui/                GTK4/libadwaita window, editor, inspector, mixer,
@@ -36,8 +38,9 @@ crates/
                                GTK Application/MainLoop/confirmation dialog;
                                lib.rs facade + lists/editing/inspector/camera/
                                dialogs/preview modules
-  camerino-app/                binary crate `camerino`: composition root (main.rs),
-                               CLI parsing, main-loop wiring and GuiBridge install
+  camerino-app/                binary crate `camerino`: main.rs CLI parsing and
+                               composition root wiring.rs (GTK runtime, GuiBridge
+                               install and main-loop driving)
 scripts/
   check-boundaries.py          verifies the crate dependency rules below
 ```
@@ -49,7 +52,8 @@ The binary name stays `camerino`; only the package location changes (`cargo inst
 | Crate | Responsibility | Doesn't know |
 |---|---|---|
 | `camerino-model` | Profiles, global config, validation/normalization, geometry (bounds, snapping), undo/redo history, `SecretStore` port, shared color/YUV conversion spec | GTK, GL, FFI, async runtimes, keyring implementation |
-| `camerino-contracts` | Shared plain types crossing crate boundaries: pooled frames and the GL→web handoff | Concrete backends, devices, GTK widgets |
+| `camerino-contracts` | Shared types and traits crossing crate boundaries: pooled frames, GL→web handoff, injectable `Clock`, `CaptureBackend` (frame stream only), high-level `OutputBackend` sessions | Concrete backends, devices, GTK widgets |
+| `camerino-testkit` | Dev-only doubles: fake capture backend, in-memory fake output backend and shared test clock | Production wiring, real devices, GTK widgets |
 | `camerino-render` | OpenGL/EGL context, composition shaders, frame import/export, preview presentation primitives | Profiles, UI, capture protocols, output encoding |
 | `camerino-capture` | Portal ScreenCast sessions, PipeWire and V4L2 capture producing frames | Scene composition, audio mixing, encoding |
 | `camerino-audio` | Audio capture/monitoring, mixer thread, gate/compressor/RNNoise filters | Video, scenes, profile storage |
@@ -65,12 +69,13 @@ Internal dependency rules:
 - `camerino-model` has no internal dependencies; `camerino-contracts` may depend on `camerino-model` (it must not depend on any other workspace crate). Their external dependencies are limited to serialization crates (`serde`, `serde_json`, `toml`); they contain no `unsafe`, no build script and no FFI.
 - `camerino-host` must not depend on GTK/GLib crates (`gtk4`, `libadwaita`, `gio`, `glib`, `gdk4`); those stay in `camerino-gui`.
 - Platform service crates (`camerino-render`, `camerino-capture`, `camerino-audio`, `camerino-output`, `camerino-web`) depend internally only on `camerino-model` and `camerino-contracts`, never on each other.
-- `camerino-engine` is the orchestration layer: it may depend on the platform service crates plus `camerino-model` and `camerino-contracts`. It does not depend on host, GUI or app.
+- `camerino-engine` is the orchestration layer: it may depend on the platform service crates plus `camerino-model` and `camerino-contracts`. Engine state machines use `OutputBackend`/`CaptureBackend`/`Clock` trait objects (defaulting to `RealOutputBackend` and `PipeWireCaptureBackend`) and keep pure session handles (`RecordingHandle`, `StreamHandle`, transition timing) testable without GPU. It does not depend on host, GUI or app.
+- `camerino-testkit` is a dev-only helper crate for `camerino-engine` tests and must not be depended on by production code.
 - `camerino-host` depends on `camerino-model`, `camerino-contracts`, `camerino-engine` and the platform crates it manages. It has no GTK/GLib dependencies and never depends on `camerino-gui`; UI actions cross through the `GuiBridge` trait.
 - `camerino-gui` owns the GTK runtime/UX and depends on `camerino-host`, `camerino-model`, `camerino-contracts`, `camerino-engine` preview types and render/capture helpers (`camerino-render`, `camerino-capture`). It never depends on `camerino-app`.
 - `camerino-app` is the only composition root and may depend on any workspace crate. No workspace crate may depend on `camerino-app`.
 - Build scripts (`build.rs`, `cc`, `pkg-config`) live only in the platform service crates; `camerino-model`, `camerino-contracts`, `camerino-engine`, `camerino-host`, `camerino-gui` and `camerino-app` have none.
-- Optional Cargo features are not used: all crates always compile for this machine's stack. If a feature is ever introduced, `#[cfg(feature = ...)]` stays confined to `crates/camerino-app/src/wiring/`.
+- Optional Cargo features are not used: all crates always compile for this machine's stack. If a feature is ever introduced, `#[cfg(feature = ...)]` stays confined to `crates/camerino-app/src/wiring.rs` (or a `wiring/` directory).
 
 Run `python3 scripts/check-boundaries.py` after moving code between crates or adding a dependency. The script is the executable version of this section, and `cargo test` enforces it through `crates/camerino-app/tests/boundaries.rs`.
 

@@ -200,7 +200,8 @@ WPE WebKit 2.54 does not expose a per-view PCM callback. Page audio from all Bro
 The repository is a Cargo workspace; see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for crate boundaries and `python3 scripts/check-boundaries.py` for the automated check. The binary package `camerino-app` lives in `crates/camerino-app` and produces the `camerino` binary.
 
 - `crates/camerino-model/`: pure domain — global config and named profiles (`config.rs`), Undo/Redo history (`history.rs`), Bounds geometry (`bounds.rs`), Snapping (`snapping.rs`), the `SecretStore` port and the shared YUV conversion spec.
-- `crates/camerino-contracts/`: shared cross-boundary types — pooled `VideoFrame`/`FramePool` (`frame.rs`) and the `GlAccess` handoff (`gl.rs`).
+- `crates/camerino-contracts/`: shared cross-boundary contracts — pooled `VideoFrame`/`FramePool` (`frame.rs`), `GlAccess` (`gl.rs`), `Clock`/`ManualClock` (`clock.rs`), `CaptureBackend` (`capture.rs`) and `OutputBackend` (`output.rs`).
+- `crates/camerino-testkit/`: dev-only doubles — `FakeCaptureBackend`, in-memory `FakeOutputBackend` and `ManualClock` re-export for deterministic scenario tests.
 - `crates/camerino-render/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), GPU output scaling and NV12 YUV conversion for all video codecs with asynchronous PBO readback and a pooled frame buffer, text/image helpers (`render_util.rs` + `render_util.c`).
 - `crates/camerino-capture/`: ScreenCast portal session via `ashpd`, PipeWire capture (`pw_capture.c`), V4L2 camera discovery and controls (`v4l2_camera.c`).
 - `crates/camerino-audio/`: PipeWire/Pulse capture and monitoring (`pulse.c`), mixer thread, gate/compressor/RNNoise filters, device discovery through `pactl`.
@@ -209,7 +210,7 @@ The repository is a Cargo workspace; see [`docs/ARCHITECTURE.md`](docs/ARCHITECT
 - `crates/camerino-engine/`: scene graph runtime, transitions, media/stinger playback (`media.rs`, `stinger.rs`; `ffmpeg` only for decoding and probes), output-session orchestration and measured Output FPS.
 - `crates/camerino-host/`: GTK-free application core — `App` state and profile actions, single instance socket (`ipc.rs`), tray (`tray.rs`), metrics/status formatting, profile wrappers, desktop keyring adapter, notifications and the `GuiBridge` trait.
 - `crates/camerino-gui/`: GTK4/libadwaita interface (`lib.rs` facade with `lists`/`editing`/`inspector`/`camera`/`dialogs`/`preview` modules), editor, mixer, dialogs, preview presentation (`preview_snap.rs`) and the GTK runtime/confirmation dialog.
-- `crates/camerino-app/src/`: the `camerino` binary — CLI parsing, single-instance dispatch, main-loop wiring and installation of the GUI bridge.
+- `crates/camerino-app/src/`: the `camerino` binary — `main.rs` CLI parsing and single-instance dispatch; `wiring.rs` is the composition point for the GTK runtime, GUI bridge installation and main loop. Integration tests live in `crates/camerino-app/tests/` (CLI and boundary gate).
 
 ## License
 

@@ -1,3 +1,6 @@
+use camerino_contracts::capture::{
+    CaptureBackend, CaptureRequest, CaptureStream, CpuFrameCallback, DmaFrameCallback,
+};
 use std::ffi::{c_char, c_int, c_void};
 
 #[repr(C)]
@@ -185,6 +188,11 @@ impl PwCapture {
         Ok(Self { ptr, user })
     }
 
+    pub fn stop_now(&mut self) {
+        self.cleanup();
+        self.user = std::ptr::null_mut();
+    }
+
     fn cleanup(&mut self) {
         if !self.ptr.is_null() {
             unsafe { camerino_pw_capture_stop(self.ptr) };
@@ -215,4 +223,37 @@ pub fn list_video_sources() -> Vec<VideoNode> {
     let n = unsafe { camerino_pw_list_video_sources(out.as_mut_ptr(), out.len() as c_int) };
     let n = (n.max(0) as usize).min(out.len());
     out[..n].to_vec()
+}
+
+impl CaptureStream for PwCapture {
+    fn stop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PipeWireCaptureBackend;
+
+impl CaptureBackend for PipeWireCaptureBackend {
+    fn start_capture(
+        &self,
+        request: CaptureRequest,
+        cpu_callback: CpuFrameCallback,
+        dma_callback: DmaFrameCallback,
+    ) -> Result<Box<dyn CaptureStream>, String> {
+        let capture = PwCapture::start(
+            request.remote_fd,
+            request.target_id,
+            &request.target_object,
+            &request.modifiers,
+            request.width_hint,
+            request.height_hint,
+            request.fixed_format,
+            move |data, w, h, stride, fourcc| cpu_callback(data, w, h, stride, fourcc),
+            move |fd, w, h, stride, offset, fourcc, modifier| {
+                dma_callback(fd, w, h, stride, offset, fourcc, modifier)
+            },
+        )?;
+        Ok(Box::new(capture))
+    }
 }
