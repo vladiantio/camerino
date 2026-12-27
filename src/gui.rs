@@ -676,13 +676,6 @@ fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 label.add_css_class("dim-label");
             }
             row_box.append(&label);
-            let used = profile.source_scene_count(&src.id);
-            if used > 1 {
-                let shared = gtk4::Label::new(Some(&format!("Used in {used} scenes")));
-                shared.add_css_class("dim-label");
-                shared.add_css_class("caption");
-                row_box.append(&shared);
-            }
             if is_audio {
                 let speaker_btn = gtk4::Button::from_icon_name(if placement.visible {
                     "audio-volume-high-symbolic"
