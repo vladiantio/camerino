@@ -137,7 +137,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "camerino"
+name = "camerino-app"
 version = "0.1.0"
 dependencies = [
  "ashpd",

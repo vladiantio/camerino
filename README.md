@@ -43,7 +43,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-Install for the current user:
+Install for the current user (or run `cargo install --path crates/camerino-app`):
 
 ```sh
 install -Dm755 target/release/camerino ~/.local/bin/camerino
@@ -197,18 +197,20 @@ WPE WebKit 2.54 does not expose a per-view PCM callback. Page audio from all Bro
 
 ## Architecture summary
 
-- `src/main.rs`, `src/app.rs`, `src/ipc.rs`: lifecycle, single instance socket, CLI, tray actions, output orchestration.
-- `src/config.rs`: global config and named profiles.
-- `src/history.rs`: per-Profile Undo/Redo history of the undoable Profile slice and change-focus diffing.
-- `src/bounds.rs`: Bounds geometry (scaling modes, alignment, Crop to Bounds and Auto transitions).
-- `src/engine/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), scenes/transitions/stinger, media and PipeWire capture (`pw_capture.c`), GPU output scaling and NV12 YUV conversion for all video codecs with asynchronous PBO readback and a pooled frame buffer, `aac.rs` (in-process AAC-LC encoder through `libfdk-aac`), `video_encoder.rs` + `video_encoder_shim.c` (in-process NVENC through `libnvidia-encode`/CUDA and x264 through `libx264`, producing FLV video tags), `mp4.rs` (in-process fragmented MP4 muxer with incremental `moof`/`mdat` fragments), `rtmp.rs` (in-process RTMP/RTMPS publish session with direct audio, video and script sends), the shared in-process video encoder fanning FLV tags out to the in-process Stream and Recording sinks when Stream Encoder Reuse applies, a dedicated in-process encoder for Own Recordings, the reusable in-process recording sink (`AacEncoder` + `FragmentedMp4Writer`), `ffmpeg` only for media/stinger decoding and probes, text/image helpers.
-- `src/audio/`: PipeWire/Pulse capture and monitoring (`pulse.c`), mixer thread, gate/compressor/RNNoise filters, device discovery through `pactl`.
-- `src/web/`: WPE WebKit 2.54 custom WPE Platform shim (`wpe_platform.c`).
-- `src/capture/portal.rs`: ScreenCast portal session via `ashpd`.
-- `src/gui.rs`: GTK4/libadwaita interface, editor, inspector, mixer, dialogs.
-- `src/preview_snap.rs`: device-pixel-aligned container for `GtkGraphicsOffload` preview presentation and its shared overlay coordinate transform.
-- `src/metrics.rs`: status-bar Output state labels, measured Output FPS, process/CPU/RAM sampling and GPU monitoring.
-- `src/tray.rs`: StatusNotifierItem + DBusMenu via `ksni`.
+The repository is a Cargo workspace; see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for crate boundaries and `python3 scripts/check-boundaries.py` for the automated check. The binary package `camerino-app` lives in `crates/camerino-app` and produces the `camerino` binary.
+
+- `crates/camerino-app/src/main.rs`, `app.rs`, `ipc.rs`: lifecycle, single instance socket, CLI, tray actions, output orchestration.
+- `crates/camerino-app/src/config.rs`: global config and named profiles.
+- `crates/camerino-app/src/history.rs`: per-Profile Undo/Redo history of the undoable Profile slice and change-focus diffing.
+- `crates/camerino-app/src/bounds.rs`: Bounds geometry (scaling modes, alignment, Crop to Bounds and Auto transitions).
+- `crates/camerino-app/src/engine/`: compositor (`gl.rs` + `gl_compositor.c` with OpenGL/EGL on the NVIDIA render node), scenes/transitions/stinger, media and PipeWire capture (`pw_capture.c`), GPU output scaling and NV12 YUV conversion for all video codecs with asynchronous PBO readback and a pooled frame buffer, `aac.rs` (in-process AAC-LC encoder through `libfdk-aac`), `video_encoder.rs` + `video_encoder_shim.c` (in-process NVENC through `libnvidia-encode`/CUDA and x264 through `libx264`, producing FLV video tags), `mp4.rs` (in-process fragmented MP4 muxer with incremental `moof`/`mdat` fragments), `rtmp.rs` (in-process RTMP/RTMPS publish session with direct audio, video and script sends), the shared in-process video encoder fanning FLV tags out to the in-process Stream and Recording sinks when Stream Encoder Reuse applies, a dedicated in-process encoder for Own Recordings, the reusable in-process recording sink (`AacEncoder` + `FragmentedMp4Writer`), `ffmpeg` only for media/stinger decoding and probes, text/image helpers.
+- `crates/camerino-app/src/audio/`: PipeWire/Pulse capture and monitoring (`pulse.c`), mixer thread, gate/compressor/RNNoise filters, device discovery through `pactl`.
+- `crates/camerino-app/src/web/`: WPE WebKit 2.54 custom WPE Platform shim (`wpe_platform.c`).
+- `crates/camerino-app/src/capture/portal.rs`: ScreenCast portal session via `ashpd`.
+- `crates/camerino-app/src/gui.rs`: GTK4/libadwaita interface, editor, inspector, mixer, dialogs.
+- `crates/camerino-app/src/preview_snap.rs`: device-pixel-aligned container for `GtkGraphicsOffload` preview presentation and its shared overlay coordinate transform.
+- `crates/camerino-app/src/metrics.rs`: status-bar Output state labels, measured Output FPS, process/CPU/RAM sampling and GPU monitoring.
+- `crates/camerino-app/src/tray.rs`: StatusNotifierItem + DBusMenu via `ksni`.
 
 ## License
 

@@ -5,6 +5,7 @@ Camerino is a lightweight, OBS-like capture, composition, recording and streamin
 ## Context pointers
 
 - `GLOSSARY.md` — canonical domain terms (Scene, Source, Canvas, Preview, Program, Audio Channel, Profile, Output, Fragmented MP4). Read it before naming or modelling domain concepts; use these terms in code, UI and docs.
+- `docs/ARCHITECTURE.md` — crate boundaries, dependency rules and operation paths. Run `python3 scripts/check-boundaries.py` after moving code between crates or adding dependencies.
 - `docs/adr/` — architectural decisions. Read the relevant ADR before changing capture, rendering, encoding, browser source, process model or platform assumptions; add or supersede an ADR when a hard-to-reverse decision changes.
 
 ## Commands
@@ -13,6 +14,7 @@ Camerino is a lightweight, OBS-like capture, composition, recording and streamin
 - Test: `cargo test`
 - Format: `cargo fmt --check`
 - Lint: `cargo clippy --all-targets -- -D warnings`
+- Boundaries: `python3 scripts/check-boundaries.py`
 
 System dependencies: Rust/Cargo, GTK4 + libadwaita, PipeWire, EGL/OpenGL ES, WPE WebKit 2.54 (`wpe-webkit-2.0` pkg-config), librnnoise, xkbcommon, `libfdk-aac` (`fdk-aac` pkg-config), `ffnvcodec` headers with `libnvidia-encode`/`libcuda`, `x264` headers/library (`pkg-config x264`), the system `ffmpeg` binary (media/stinger decoding, probes and test validation; no output path spawns it) and GIO TLS for RTMPS. Spawn `ffmpeg` at runtime only for those non-output paths; never link libav or depend on OBS code.
 
