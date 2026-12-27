@@ -364,12 +364,16 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     }
     if transition_active {
         let mut d = ui.drag_state.borrow_mut();
-        if d.active || d.dragging || d.mode != DragMode::None {
+        if d.active || d.dragging || d.mode != DragMode::None || d.hover_handle.is_some() {
             d.active = false;
             d.dragging = false;
             d.mode = DragMode::None;
             d.source_id = None;
+            d.last_shift = false;
             d.guides = camerino_model::snapping::SnapGuides::default();
+            d.hover_handle = None;
+            d.cursor = None;
+            ui.editor_overlay.set_cursor_from_name(None);
         }
     }
     if preview_enabled != ui.last_preview_enabled {
@@ -378,6 +382,12 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         ui.syncing_preview_toggle.set(true);
         update_preview_toggle(&ui.preview_toggle, preview_enabled);
         ui.syncing_preview_toggle.set(false);
+        {
+            let mut d = ui.drag_state.borrow_mut();
+            d.hover_handle = None;
+            d.cursor = None;
+        }
+        ui.editor_overlay.set_cursor_from_name(None);
         ui.editor_overlay.queue_draw();
     }
 

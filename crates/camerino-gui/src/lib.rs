@@ -34,6 +34,7 @@ use camerino_model::config::{
     ScaleFilter, ShadowConfig, ShadowKind, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign,
     WindowClose, MAX_X264_THREADS,
 };
+use camerino_model::snapping::ResizeHandle;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -90,11 +91,22 @@ fn ui_toast_overlay() -> Option<adw::ToastOverlay> {
 enum DragMode {
     None,
     Move,
-    Resize,
+    Resize(ResizeHandle),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DragModifiers {
+    ctrl: bool,
+    shift: bool,
+    finalize: bool,
 }
 
 /// Pointer movement in screen pixels required before a press becomes a drag.
 const DRAG_START_DISTANCE_PX: f64 = 4.0;
+/// Transform handle square size in screen pixels.
+const HANDLE_SIZE_PX: f64 = 8.0;
+/// Maximum pointer distance in screen pixels from a handle center to grab it.
+const HANDLE_HIT_RADIUS_PX: f64 = 10.0;
 
 struct DragState {
     active: bool,
@@ -106,7 +118,10 @@ struct DragState {
     orig: (f32, f32, f32, f32),
     last_canvas: (f32, f32),
     last_ctrl: bool,
+    last_shift: bool,
     guides: camerino_model::snapping::SnapGuides,
+    hover_handle: Option<ResizeHandle>,
+    cursor: Option<&'static str>,
 }
 
 impl Default for DragState {
@@ -121,7 +136,10 @@ impl Default for DragState {
             orig: (0.0, 0.0, 0.0, 0.0),
             last_canvas: (0.0, 0.0),
             last_ctrl: false,
+            last_shift: false,
             guides: camerino_model::snapping::SnapGuides::default(),
+            hover_handle: None,
+            cursor: None,
         }
     }
 }
@@ -1608,7 +1626,14 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let drag = ui.drag_state.clone();
         let preview_rect = preview_rect.clone();
         editor_overlay.set_draw_func(move |_, cr, _w, _h| {
-            let guides = drag.borrow().guides;
+            let (guides, hover_handle, active_resize, orig, drag_active) = {
+                let d = drag.borrow();
+                let active = match d.mode {
+                    DragMode::Resize(handle) => Some(handle),
+                    _ => None,
+                };
+                (d.guides, d.hover_handle, active, d.orig, d.active)
+            };
             let (placement, canvas_w, canvas_h, preview_enabled, transition_active) = {
                 let app = app_rc.borrow();
                 let editor_scene = app.editor_scene_id();
@@ -1670,9 +1695,44 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             cr.rectangle(x, y, sw, sh);
             let _ = cr.stroke();
             if !src.locked {
-                cr.set_source_rgba(0.25, 0.65, 0.98, 1.0);
-                cr.rectangle(x + sw - 5.0, y + sh - 5.0, 10.0, 10.0);
-                let _ = cr.fill();
+                let active_handle = if drag_active {
+                    active_resize.map(|handle| {
+                        effective_resize_handle(
+                            bounds::Rect {
+                                x: orig.0,
+                                y: orig.1,
+                                w: orig.2,
+                                h: orig.3,
+                            },
+                            rect,
+                            handle,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let half = HANDLE_SIZE_PX / 2.0;
+                for handle in ResizeHandle::ALL {
+                    let (hx, hy) = handle_screen_point(rect, handle, scale, off_x, off_y);
+                    let highlighted = if drag_active {
+                        active_handle == Some(handle)
+                    } else {
+                        hover_handle == Some(handle)
+                    };
+                    if highlighted {
+                        cr.set_source_rgba(0.55, 0.80, 1.0, 1.0);
+                    } else {
+                        cr.set_source_rgba(0.25, 0.65, 0.98, 1.0);
+                    }
+                    cr.rectangle(hx - half, hy - half, HANDLE_SIZE_PX, HANDLE_SIZE_PX);
+                    let _ = cr.fill();
+                    if highlighted {
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.9);
+                        cr.set_line_width(1.0);
+                        cr.rectangle(hx - half, hy - half, HANDLE_SIZE_PX, HANDLE_SIZE_PX);
+                        let _ = cr.stroke();
+                    }
+                }
             }
         });
     }
@@ -1686,16 +1746,18 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let app_rc_pressed = app_rc.clone();
         let drag_pressed = drag.clone();
         let area_pressed = area.clone();
-        gesture.connect_pressed(move |_, _n, px, py| {
+        gesture.connect_pressed(move |gesture, _n, px, py| {
             {
                 let app = app_rc_pressed.borrow();
                 if !app.global.preview.enabled || app.engine.transition_active() {
                     return;
                 }
             }
-            let (source_hit, selected_before, transform) = {
+            let state = gesture.current_event_state();
+            let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            let started_cursor: Option<&'static str> = {
                 let mut app = app_rc_pressed.borrow_mut();
-                let editor_scene = app.editor_scene_id();
                 let cw = app.profile.canvas.width as f64;
                 let ch = app.profile.canvas.height as f64;
                 let Some((scale, off_x, off_y)) =
@@ -1705,61 +1767,48 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 };
                 let cx = (px - off_x) / scale;
                 let cy = (py - off_y) / scale;
-                let mut hit: Option<(String, f32, f32, f32, f32)> = None;
-                let audio_ids: HashSet<String> = app
-                    .profile
-                    .sources
-                    .iter()
-                    .filter(|source| source.kind.is_audio())
-                    .map(|source| source.id.clone())
-                    .collect();
-                if let Some(scene) = app.profile.scene(&editor_scene) {
-                    for p in scene.placements.iter().rev() {
-                        if !p.visible || p.locked || audio_ids.contains(&p.source_id) {
-                            continue;
-                        }
-                        let rect = bounds::placement_box(p);
-                        if cx >= rect.x as f64
-                            && cx <= (rect.x + rect.w) as f64
-                            && cy >= rect.y as f64
-                            && cy <= (rect.y + rect.h) as f64
-                        {
-                            hit = Some((p.source_id.clone(), rect.x, rect.y, rect.w, rect.h));
-                            break;
-                        }
-                    }
-                }
-                let selected_before = app.selected_source_id.clone();
-                if let Some((id, _, _, _, _)) = &hit {
+                if let Some((id, rect, handle)) =
+                    selected_handle_at(&app, scale, off_x, off_y, px, py)
+                {
+                    let mut d = drag_pressed.borrow_mut();
+                    d.active = true;
+                    d.dragging = false;
+                    d.mode = DragMode::Resize(handle);
+                    d.source_id = Some(id);
+                    d.start_widget = (px, py);
+                    d.start_canvas = (cx as f32, cy as f32);
+                    d.orig = (rect.x, rect.y, rect.w, rect.h);
+                    d.last_canvas = d.start_canvas;
+                    d.last_ctrl = ctrl;
+                    d.last_shift = shift;
+                    d.guides = camerino_model::snapping::SnapGuides::default();
+                    d.hover_handle = Some(handle);
+                    Some(handle_cursor_name(handle))
+                } else if let Some((id, rect)) = placement_hit_at(&app, cx, cy) {
                     if app.selected_source_id.as_deref() != Some(id.as_str()) {
                         app.history.break_coalesce();
                     }
                     app.selected_source_id = Some(id.clone());
-                }
-                (hit, selected_before, (scale, off_x, off_y))
-            };
-            let _ = selected_before;
-            if let Some((id, sx, sy, sw, sh)) = source_hit {
-                let (scale, off_x, off_y) = transform;
-                let cx = (px - off_x) / scale;
-                let cy = (py - off_y) / scale;
-                let near_handle = (cx as f32 - (sx + sw)).abs() <= 24.0 / scale as f32
-                    && (cy as f32 - (sy + sh)).abs() <= 24.0 / scale as f32;
-                let mut d = drag_pressed.borrow_mut();
-                d.active = true;
-                d.dragging = false;
-                d.mode = if near_handle {
-                    DragMode::Resize
+                    let mut d = drag_pressed.borrow_mut();
+                    d.active = true;
+                    d.dragging = false;
+                    d.mode = DragMode::Move;
+                    d.source_id = Some(id);
+                    d.start_widget = (px, py);
+                    d.start_canvas = (cx as f32, cy as f32);
+                    d.orig = (rect.x, rect.y, rect.w, rect.h);
+                    d.last_canvas = d.start_canvas;
+                    d.last_ctrl = ctrl;
+                    d.last_shift = shift;
+                    d.guides = camerino_model::snapping::SnapGuides::default();
+                    d.hover_handle = None;
+                    Some("move")
                 } else {
-                    DragMode::Move
-                };
-                d.source_id = Some(id);
-                d.start_widget = (px, py);
-                d.start_canvas = (cx as f32, cy as f32);
-                d.orig = (sx, sy, sw, sh);
-                d.last_canvas = d.start_canvas;
-                d.last_ctrl = ctrl_held();
-                d.guides = camerino_model::snapping::SnapGuides::default();
+                    None
+                }
+            };
+            if let Some(cursor) = started_cursor {
+                set_editor_cursor(&area_pressed, &drag_pressed, Some(cursor));
             }
             area_pressed.queue_draw();
         });
@@ -1771,18 +1820,73 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let area = editor_overlay.clone();
         let preview_rect_motion = preview_rect.clone();
         let motion = gtk4::EventControllerMotion::new();
-        motion.connect_motion(move |_, px, py| {
-            {
-                let app = app_rc.borrow();
-                if !app.global.preview.enabled || app.engine.transition_active() {
-                    return;
+        let area_leave = editor_overlay.clone();
+        let drag_leave = ui.drag_state.clone();
+        let app_rc_motion = app_rc.clone();
+        motion.connect_motion(move |motion, px, py| {
+            let state = motion.current_event_state();
+            let blocked = {
+                let app = app_rc_motion.borrow();
+                !app.global.preview.enabled || app.engine.transition_active()
+            };
+            if blocked {
+                let had_hover = {
+                    let mut d = drag.borrow_mut();
+                    let had = d.hover_handle.is_some();
+                    d.hover_handle = None;
+                    had
+                };
+                set_editor_cursor(&area, &drag, None);
+                if had_hover {
+                    area.queue_draw();
                 }
+                return;
             }
             let (active, dragging, start_widget) = {
                 let d = drag.borrow();
                 (d.active, d.dragging, d.start_widget)
             };
             if !active {
+                let hover = {
+                    let app = app_rc_motion.borrow();
+                    let cw = app.profile.canvas.width as f64;
+                    let ch = app.profile.canvas.height as f64;
+                    if let Some((scale, off_x, off_y)) =
+                        preview_snap::view_transform(preview_rect_motion.get(), cw, ch)
+                    {
+                        let cx = (px - off_x) / scale;
+                        let cy = (py - off_y) / scale;
+                        if let Some((_, _, handle)) =
+                            selected_handle_at(&app, scale, off_x, off_y, px, py)
+                        {
+                            Some(Some(handle))
+                        } else if placement_hit_at(&app, cx, cy).is_some() {
+                            Some(None)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let (new_hover, cursor) = match hover {
+                    Some(Some(handle)) => (Some(handle), Some(handle_cursor_name(handle))),
+                    Some(None) => (None, Some("move")),
+                    None => (None, None),
+                };
+                let hover_changed = {
+                    let mut d = drag.borrow_mut();
+                    if d.hover_handle != new_hover {
+                        d.hover_handle = new_hover;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                set_editor_cursor(&area, &drag, cursor);
+                if hover_changed {
+                    area.queue_draw();
+                }
                 return;
             }
             if !dragging {
@@ -1794,7 +1898,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 drag.borrow_mut().dragging = true;
             }
             let (cw, ch) = {
-                let app = app_rc.borrow();
+                let app = app_rc_motion.borrow();
                 (
                     app.profile.canvas.width as f64,
                     app.profile.canvas.height as f64,
@@ -1807,8 +1911,33 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             };
             let cx = ((px - off_x) / scale) as f32;
             let cy = ((py - off_y) / scale) as f32;
-            apply_drag_at(&app_rc, &drag, &area, cx, cy, ctrl_held());
+            apply_drag_at(
+                &app_rc_motion,
+                &drag,
+                &area,
+                cx,
+                cy,
+                DragModifiers {
+                    ctrl: state.contains(gtk4::gdk::ModifierType::CONTROL_MASK),
+                    shift: state.contains(gtk4::gdk::ModifierType::SHIFT_MASK),
+                    finalize: false,
+                },
+            );
             area.queue_draw();
+        });
+        motion.connect_leave(move |_| {
+            let (active, had_hover) = {
+                let mut d = drag_leave.borrow_mut();
+                let active = d.active;
+                let had = d.hover_handle.take().is_some();
+                (active, had)
+            };
+            if !active {
+                set_editor_cursor(&area_leave, &drag_leave, None);
+                if had_hover {
+                    area_leave.queue_draw();
+                }
+            }
         });
         editor_overlay.add_controller(motion);
     }
@@ -1819,21 +1948,69 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(1);
         gesture.connect_released(move |_, _, _, _| {
-            let (was_active, was_dragging, mode) = {
+            let (was_active, was_dragging, mode, orig) = {
+                let d = drag.borrow();
+                (d.active, d.dragging, d.mode, d.orig)
+            };
+            if was_active && was_dragging {
+                let (cx, cy, ctrl, shift) = {
+                    let d = drag.borrow();
+                    (d.last_canvas.0, d.last_canvas.1, d.last_ctrl, d.last_shift)
+                };
+                apply_drag_at(
+                    &app_rc,
+                    &drag,
+                    &area,
+                    cx,
+                    cy,
+                    DragModifiers {
+                        ctrl,
+                        shift,
+                        finalize: true,
+                    },
+                );
+            }
+            let final_hover = if was_active {
+                match mode {
+                    DragMode::Resize(handle) => {
+                        let app = app_rc.borrow();
+                        let scene_id = app.editor_scene_id();
+                        app.selected_source_id.as_ref().and_then(|id| {
+                            let placement = app
+                                .profile
+                                .scene(&scene_id)?
+                                .placements
+                                .iter()
+                                .find(|p| &p.source_id == id)?;
+                            Some(effective_resize_handle(
+                                bounds::Rect {
+                                    x: orig.0,
+                                    y: orig.1,
+                                    w: orig.2,
+                                    h: orig.3,
+                                },
+                                bounds::placement_box(placement),
+                                handle,
+                            ))
+                        })
+                    }
+                    DragMode::Move | DragMode::None => None,
+                }
+            } else {
+                None
+            };
+            {
                 let mut d = drag.borrow_mut();
-                let active = d.active;
-                let dragging = d.dragging;
-                let mode = d.mode;
                 d.active = false;
                 d.dragging = false;
                 d.mode = DragMode::None;
                 d.source_id = None;
                 d.guides = camerino_model::snapping::SnapGuides::default();
-                (active, dragging, mode)
-            };
+                d.hover_handle = final_hover;
+            }
             if was_active && was_dragging {
                 let label = match mode {
-                    DragMode::Resize => "Resize Source",
+                    DragMode::Resize(_) => "Resize Source",
                     DragMode::Move | DragMode::None => "Move Source",
                 };
                 app_rc.borrow_mut().commit_profile(label);
@@ -1852,16 +2029,28 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         keys.connect_modifiers(move |_, state| {
             let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
             let refresh = {
                 let d = drag.borrow();
-                d.active && d.dragging && d.last_ctrl != ctrl
+                d.active && d.dragging && (d.last_ctrl != ctrl || d.last_shift != shift)
             };
             if refresh {
                 let (cx, cy) = {
                     let d = drag.borrow();
                     d.last_canvas
                 };
-                apply_drag_at(&app_rc, &drag, &area, cx, cy, ctrl);
+                apply_drag_at(
+                    &app_rc,
+                    &drag,
+                    &area,
+                    cx,
+                    cy,
+                    DragModifiers {
+                        ctrl,
+                        shift,
+                        finalize: false,
+                    },
+                );
                 area.queue_draw();
             }
             glib::Propagation::Proceed
@@ -2189,5 +2378,76 @@ mod tests {
         assert_eq!(max_configurable_preview_fps(143_981), 144);
         assert_eq!(max_configurable_preview_fps(0), 60);
         assert_eq!(max_configurable_preview_fps(500), 1);
+    }
+
+    #[test]
+    fn transform_handles_hit_test_the_nearest_handle() {
+        let rect = bounds::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        assert_eq!(
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 1.0, 1.0),
+            Some(ResizeHandle::TopLeft)
+        );
+        assert_eq!(
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 100.0, 0.0),
+            Some(ResizeHandle::Top)
+        );
+        assert_eq!(
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 199.0, 49.0),
+            Some(ResizeHandle::Right)
+        );
+        assert_eq!(
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 200.0, 99.0),
+            Some(ResizeHandle::BottomRight)
+        );
+        assert_eq!(hit_test_handle(rect, 1.0, 0.0, 0.0, 100.0, 50.0), None);
+    }
+
+    #[test]
+    fn active_resize_handle_follows_the_pointer_after_flipping() {
+        let orig = bounds::Rect {
+            x: 100.0,
+            y: 100.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        let flipped = bounds::Rect {
+            x: 50.0,
+            y: 100.0,
+            w: 50.0,
+            h: 100.0,
+        };
+        assert_eq!(
+            effective_resize_handle(orig, flipped, ResizeHandle::Right),
+            ResizeHandle::Left
+        );
+        let flipped_left = bounds::Rect {
+            x: 300.0,
+            y: 100.0,
+            w: 50.0,
+            h: 100.0,
+        };
+        assert_eq!(
+            effective_resize_handle(orig, flipped_left, ResizeHandle::Left),
+            ResizeHandle::Right
+        );
+        let flipped_corner = bounds::Rect {
+            x: 50.0,
+            y: 50.0,
+            w: 50.0,
+            h: 50.0,
+        };
+        assert_eq!(
+            effective_resize_handle(orig, flipped_corner, ResizeHandle::BottomRight),
+            ResizeHandle::TopLeft
+        );
+        assert_eq!(
+            effective_resize_handle(orig, orig, ResizeHandle::BottomLeft),
+            ResizeHandle::BottomLeft
+        );
     }
 }
