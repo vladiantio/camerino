@@ -2,6 +2,14 @@ use super::*;
 
 impl Engine {
     pub fn new(profile: Profile, preview: PreviewConfig) -> Result<Self, String> {
+        Self::new_with_clock(profile, preview, system_clock())
+    }
+
+    pub fn new_with_clock(
+        profile: Profile,
+        preview: PreviewConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
         let render_node = std::env::var("CAMERINO_RENDER_NODE").unwrap_or_else(|_| {
             if std::path::Path::new("/dev/dri/renderD129").exists() {
                 "/dev/dri/renderD129".to_string()
@@ -59,7 +67,8 @@ impl Engine {
             portal_tx,
             portal_rx,
             events: Vec::new(),
-            last_tick: Instant::now(),
+            last_tick: clock.now(),
+            clock,
             preview_dirty: true,
             program_target_fresh: false,
             browser_seen: HashMap::new(),
@@ -156,7 +165,7 @@ impl Engine {
         // Audio channels first so media sources get their rings.
         self.audio.sync_channels(profile);
         self.sync_sources(profile);
-        self.update_audio_scene_mix(Instant::now());
+        self.update_audio_scene_mix(self.clock.now());
         self.apply_camera_controls(profile);
     }
 

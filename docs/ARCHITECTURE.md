@@ -15,7 +15,8 @@ crates/
                                bounds, snapping, undo/redo history, SecretStore port,
                                shared color/YUV conversion spec
   camerino-contracts/          shared types crossing crate boundaries: pooled
-                               VideoFrame/FramePool and GlAccess handoff
+                               VideoFrame/FramePool, GlAccess handoff and
+                               Clock/SystemClock/ManualClock
   camerino-render/             OpenGL/EGL compositor (gl + gl_compositor.c),
                                image/text rendering helpers (render_util)
   camerino-capture/            portal ScreenCast, PipeWire and V4L2 camera (C shims)

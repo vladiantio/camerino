@@ -81,7 +81,7 @@ impl Engine {
         let ch = profile.canvas.height.max(2);
         let preview_w = self.preview_target.width;
         let preview_scale = preview_w as f32 / cw as f32;
-        let now = Instant::now();
+        let now = self.clock.now();
         let transition_info = self.transition_render_info(now);
         if transition_info.is_some() {
             self.update_audio_scene_mix(now);

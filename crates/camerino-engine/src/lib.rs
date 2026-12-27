@@ -16,6 +16,7 @@ use camerino_audio::mixer::{AudioEngine, AudioRing, SceneAudioMix};
 use camerino_capture::portal::{self, PortalEvent, PortalSource, PortalStarted};
 use camerino_capture::pw::PwCapture;
 use camerino_capture::v4l2 as camera_v4l2;
+use camerino_contracts::clock::{system_clock, Clock};
 use camerino_contracts::frame::VideoFrame;
 use camerino_model::bounds;
 use camerino_model::config::YuvConversionSpec;
@@ -221,6 +222,7 @@ impl SourceRuntime {
 pub struct RecordingHandle {
     pub kind: OutputKind,
     mode: RecordingMode,
+    clock: Arc<dyn Clock>,
 }
 
 enum RecordingMode {
@@ -249,7 +251,7 @@ impl RecordingHandle {
             RecordingMode::Own(handle) => handle.elapsed(),
             RecordingMode::Shared(state) => {
                 if state.segment.is_some() {
-                    Instant::now().saturating_duration_since(state.started_at)
+                    self.clock.now().saturating_duration_since(state.started_at)
                 } else {
                     state.frozen_elapsed
                 }
@@ -294,6 +296,7 @@ enum AdaptiveDecision {
 
 pub struct StreamHandle {
     key: String,
+    clock: Arc<dyn Clock>,
     started_at: Instant,
     phase: StreamPhase,
     sink: Option<StreamSinkHandle>,
@@ -309,7 +312,7 @@ pub struct StreamHandle {
 
 impl StreamHandle {
     pub fn elapsed(&self) -> Duration {
-        Instant::now().saturating_duration_since(self.started_at)
+        self.clock.now().saturating_duration_since(self.started_at)
     }
 
     pub fn is_reconnecting(&self) -> bool {
@@ -561,6 +564,7 @@ pub struct Engine {
     portal_rx: Receiver<PortalEvent>,
     pub events: Vec<EngineEvent>,
     pub last_tick: Instant,
+    clock: Arc<dyn Clock>,
     preview_dirty: bool,
     program_target_fresh: bool,
     browser_seen: HashMap<String, u64>,

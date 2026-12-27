@@ -44,7 +44,8 @@ impl Engine {
         self.audio.add_output_sink(sink_id, mixed, Vec::new());
         self.stream = Some(StreamHandle {
             key: stream_key.trim().to_string(),
-            started_at: Instant::now(),
+            clock: self.clock.clone(),
+            started_at: self.clock.now(),
             phase: StreamPhase::Live,
             sink: Some(handle),
             sink_id: Some(sink_id),
@@ -80,7 +81,7 @@ impl Engine {
         let mut sink = handle.sink;
         let healthy = sink
             .as_mut()
-            .map(|s| s.check_health(Instant::now(), stall_timeout).is_ok())
+            .map(|s| s.check_health(self.clock.now(), stall_timeout).is_ok())
             .unwrap_or(true);
         if self.recording_uses_shared_output() {
             if let Some(encoder) = self.shared_encoder.as_ref() {
@@ -198,7 +199,7 @@ impl Engine {
                     if let Some(rec) = self.recording.as_mut() {
                         if let RecordingMode::Shared(state) = &mut rec.mode {
                             state.segment = Some(sink);
-                            state.started_at = Instant::now();
+                            state.started_at = self.clock.now();
                             state.frozen_elapsed = Duration::ZERO;
                             rec.kind = OutputKind::Recording { path };
                         }

@@ -155,7 +155,7 @@ impl History {
         self.record_at(profile, label, coalesce_key, Instant::now())
     }
 
-    fn record_at(
+    pub fn record_at(
         &mut self,
         profile: &Profile,
         label: &str,

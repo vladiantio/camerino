@@ -974,6 +974,7 @@ fn reconnect_backoff_grows_and_caps() {
 fn stream_handle_reports_reconnecting_phase() {
     let mut handle = StreamHandle {
         key: String::new(),
+        clock: system_clock(),
         started_at: Instant::now(),
         phase: StreamPhase::Live,
         sink: None,
@@ -998,6 +999,7 @@ fn stream_handle_reports_reconnecting_phase() {
 fn adaptive_test_handle(now: Instant) -> StreamHandle {
     StreamHandle {
         key: String::new(),
+        clock: system_clock(),
         started_at: now,
         phase: StreamPhase::Live,
         sink: None,

@@ -11,6 +11,7 @@ use crate::secrets;
 use crate::tray::{TrayAction, TrayManager, TrayState};
 use camerino_audio::devices::{self, AudioDevice};
 use camerino_audio::mixer::{BROWSER_MONITOR_SOURCE, BROWSER_SINK};
+use camerino_contracts::clock::{system_clock, Clock};
 use camerino_engine::media::probe_video_size;
 use camerino_engine::{Engine, EngineEvent};
 use std::cell::RefCell;
@@ -18,6 +19,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
 use std::time::Duration;
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -137,6 +139,7 @@ impl PendingStreamAction {
 }
 
 pub struct App {
+    pub clock: Arc<dyn Clock>,
     pub global: GlobalConfig,
     pub profile_name: String,
     pub profile: Profile,
@@ -158,6 +161,13 @@ pub struct App {
 
 impl App {
     pub fn new(started_headless: bool) -> Result<Rc<RefCell<App>>, String> {
+        Self::new_with_clock(started_headless, system_clock())
+    }
+
+    pub fn new_with_clock(
+        started_headless: bool,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Rc<RefCell<App>>, String> {
         let (global, mut profile) = config::init_config()?;
         for error in config::migrate_all_profile_settings() {
             eprintln!("camerino: {error}");
@@ -172,10 +182,12 @@ impl App {
         let server = ControlServer::start()?;
         let browser_sink_module = devices::load_null_sink(BROWSER_SINK);
         std::env::set_var("PULSE_SINK", BROWSER_SINK);
-        let engine = Engine::new(profile.clone(), global.preview.clone())?;
+        let engine =
+            Engine::new_with_clock(profile.clone(), global.preview.clone(), clock.clone())?;
         let history = History::new(&profile);
         let profile_name = global.active_profile.clone();
         let app = App {
+            clock,
             global,
             profile_name,
             profile,
@@ -208,7 +220,8 @@ impl App {
     /// Commits an undoable Profile edit: records a history step, applies it to the
     /// engine, saves the Profile and forces a UI rebuild.
     pub fn commit_profile(&mut self, label: &str) {
-        self.history.record(&self.profile, label, None);
+        self.history
+            .record_at(&self.profile, label, None, self.clock.now());
         self.commit_profile_raw();
     }
 
@@ -232,7 +245,8 @@ impl App {
     /// Applies undoable Profile changes to the engine and saves without forcing a full UI
     /// rebuild. `coalesce_key` groups consecutive edits of the same field into one step.
     pub fn apply_live(&mut self, label: &str, coalesce_key: Option<&str>) {
-        self.history.record(&self.profile, label, coalesce_key);
+        self.history
+            .record_at(&self.profile, label, coalesce_key, self.clock.now());
         self.engine.apply_profile(&self.profile);
         self.save_profile_quiet();
     }

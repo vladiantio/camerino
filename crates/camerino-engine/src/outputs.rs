@@ -166,7 +166,7 @@ impl Engine {
                 return None;
             };
             let segment = state.segment.take()?;
-            state.frozen_elapsed = Instant::now().saturating_duration_since(state.started_at);
+            state.frozen_elapsed = self.clock.now().saturating_duration_since(state.started_at);
             let path = segment.path.clone();
             rec.kind = OutputKind::Recording { path: path.clone() };
             Some((segment, path))
@@ -221,17 +221,19 @@ impl Engine {
             self.recording_sink_id = Some(sink_id);
             self.recording = Some(RecordingHandle {
                 kind: OutputKind::Recording { path: path.clone() },
+                clock: self.clock.clone(),
                 mode: RecordingMode::Shared(SharedRecordingState {
                     rec: rec_cfg,
                     track_channels: tracks,
                     segment: Some(sink),
-                    started_at: Instant::now(),
+                    started_at: self.clock.now(),
                     frozen_elapsed: Duration::ZERO,
                 }),
             });
             return Ok(path);
         }
-        let handle = output::start_recording(&self.profile, tracks.clone())?;
+        let handle =
+            output::start_recording_with_clock(&self.profile, tracks.clone(), self.clock.clone())?;
         let Some(mixed) = handle.audio_txs.first().cloned() else {
             return Err("Recording audio pipeline missing".to_string());
         };
@@ -244,6 +246,7 @@ impl Engine {
         let path = path.clone();
         self.recording = Some(RecordingHandle {
             kind: OutputKind::Recording { path: path.clone() },
+            clock: self.clock.clone(),
             mode: RecordingMode::Own(handle),
         });
         Ok(path)
@@ -368,7 +371,7 @@ impl Engine {
                 unreachable!();
             };
             if let Some(segment) = state.segment.take() {
-                state.frozen_elapsed = Instant::now().saturating_duration_since(state.started_at);
+                state.frozen_elapsed = self.clock.now().saturating_duration_since(state.started_at);
                 let path = segment.path.clone();
                 Some((segment, path))
             } else {
@@ -435,7 +438,7 @@ impl Engine {
             unreachable!();
         };
         state.segment = Some(sink);
-        state.started_at = Instant::now();
+        state.started_at = self.clock.now();
         state.frozen_elapsed = Duration::ZERO;
         Ok(Some(path))
     }

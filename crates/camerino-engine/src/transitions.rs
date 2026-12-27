@@ -179,7 +179,7 @@ impl Engine {
         self.cancel_transition();
         self.program_scene_id = scene_id.to_string();
         self.preview_scene_id = scene_id.to_string();
-        self.update_audio_scene_mix(Instant::now());
+        self.update_audio_scene_mix(self.clock.now());
     }
 
     pub fn cut_to_preview(&mut self) {
@@ -207,7 +207,7 @@ impl Engine {
             self.stinger_tex_h = 0;
             self.stinger_uploaded_generation = 0;
         }
-        self.update_audio_scene_mix(Instant::now());
+        self.update_audio_scene_mix(self.clock.now());
     }
 
     pub fn take_transition(&mut self) -> Result<(), String> {
@@ -247,7 +247,7 @@ impl Engine {
                         from_scene: from,
                         to_scene: to,
                         kind: ActiveTransitionKind::Fade { duration_ms },
-                        started: Instant::now(),
+                        started: self.clock.now(),
                     });
                 }
             }
@@ -260,7 +260,7 @@ impl Engine {
                         from_scene: from,
                         to_scene: to,
                         kind: ActiveTransitionKind::Slide { dir, duration_ms },
-                        started: Instant::now(),
+                        started: self.clock.now(),
                     });
                 }
             }
@@ -295,7 +295,7 @@ impl Engine {
                                 point_ms,
                                 duration_ms,
                             },
-                            started: Instant::now(),
+                            started: self.clock.now(),
                         });
                     }
                     Err(e) => {
@@ -327,6 +327,6 @@ impl Engine {
             self.stinger_tex_h = 0;
             self.stinger_uploaded_generation = 0;
         }
-        self.update_audio_scene_mix(Instant::now());
+        self.update_audio_scene_mix(self.clock.now());
     }
 }

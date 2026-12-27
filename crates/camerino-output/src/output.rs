@@ -2,6 +2,7 @@ use crate::aac::AacEncoder;
 use crate::mp4::{AudioTrackConfig, FragmentedMp4Writer};
 use crate::rtmp::{self, RtmpMediaSink, RtmpShared, RtmpTarget, StreamMetadata};
 use crate::video_encoder::{EncoderParams, VideoEncoder};
+use camerino_contracts::clock::{system_clock, Clock};
 use camerino_contracts::frame::VideoFrame;
 use camerino_model::config::{
     recording_directory, ColorRange, ColorSpace, EncoderCodec, EncoderConfig, EncoderOutput,
@@ -30,6 +31,7 @@ pub struct OutputHandle {
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     pub paused_flag: Arc<AtomicBool>,
     pub conversion: YuvConversionSpec,
+    clock: Arc<dyn Clock>,
     encoder: Option<SharedVideoEncoder>,
     sink: Option<RecordingSink>,
 }
@@ -40,7 +42,7 @@ impl OutputHandle {
     }
 
     pub fn elapsed(&self) -> Duration {
-        let now = Instant::now();
+        let now = self.clock.now();
         let running = now.saturating_duration_since(self.started_at);
         let mut paused = self.paused_total;
         if let Some(since) = self.paused_since {
@@ -52,7 +54,7 @@ impl OutputHandle {
     pub fn pause(&mut self) {
         if !self.paused {
             self.paused = true;
-            self.paused_since = Some(Instant::now());
+            self.paused_since = Some(self.clock.now());
             self.paused_flag.store(true, Ordering::SeqCst);
         }
     }
@@ -60,7 +62,7 @@ impl OutputHandle {
     pub fn resume(&mut self) {
         if self.paused {
             if let Some(since) = self.paused_since.take() {
-                self.paused_total += Instant::now().saturating_duration_since(since);
+                self.paused_total += self.clock.now().saturating_duration_since(since);
             }
             self.paused = false;
             self.paused_flag.store(false, Ordering::SeqCst);
@@ -1009,6 +1011,14 @@ pub fn start_recording(
     profile: &Profile,
     track_channels: Vec<(String, String)>, // (id, name) for optional separate tracks
 ) -> Result<OutputHandle, String> {
+    start_recording_with_clock(profile, track_channels, system_clock())
+}
+
+pub fn start_recording_with_clock(
+    profile: &Profile,
+    track_channels: Vec<(String, String)>,
+    clock: Arc<dyn Clock>,
+) -> Result<OutputHandle, String> {
     let spec = VideoSpec::for_recording(profile);
     let conversion = spec.conversion();
     let encoder = SharedVideoEncoder::new(spec)?;
@@ -1032,12 +1042,13 @@ pub fn start_recording(
     Ok(OutputHandle {
         kind: OutputKind::Recording { path },
         paused: false,
-        started_at: Instant::now(),
+        started_at: clock.now(),
         paused_total: Duration::ZERO,
         paused_since: None,
         audio_txs,
         paused_flag,
         conversion,
+        clock,
         encoder: Some(encoder),
         sink: Some(sink),
     })
