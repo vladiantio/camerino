@@ -60,7 +60,6 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
-    #[cfg(test)]
     pub fn new(data: Vec<u8>) -> Arc<Self> {
         Arc::new(Self { data, pool: None })
     }

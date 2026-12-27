@@ -11,6 +11,7 @@ name = "camerino"
 path = "src/main.rs"
 
 [dependencies]
+camerino-contracts = { path = "../camerino-contracts" }
 camerino-model = { path = "../camerino-model" }
 gtk4 = { version = "0.11", features = ["v4_24"] }
 libadwaita = { version = "0.9", features = ["v1_10"] }

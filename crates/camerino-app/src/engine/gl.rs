@@ -1,5 +1,5 @@
 use crate::config::{ColorRange, ColorSpace, ScaleFilter};
-use crate::engine::frame::{FramePool, VideoFrame};
+use camerino_contracts::frame::{FramePool, VideoFrame};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;

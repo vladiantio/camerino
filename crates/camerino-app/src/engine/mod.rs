@@ -1,5 +1,4 @@
 pub mod aac;
-pub mod frame;
 pub mod gl;
 pub mod media;
 pub mod mp4;
@@ -19,7 +18,6 @@ use crate::config::{
     AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
     ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
 };
-use crate::engine::frame::VideoFrame;
 use crate::engine::gl::{
     GlEngine, GlTarget, YuvConversionSpec, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE,
     FLAG_PREMULT, FLAG_SWIZZLE, TARGET_RGB8,
@@ -31,6 +29,7 @@ use crate::engine::output::{
 use crate::engine::render_util::{color_to_rgb, load_image, render_text};
 use crate::engine::stinger::StingerRuntime;
 use crate::web::{WebEngine, WebView};
+use camerino_contracts::frame::VideoFrame;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_int, c_void};

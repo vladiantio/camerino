@@ -3,11 +3,11 @@ use crate::config::{
     Profile, RecordingConfig,
 };
 use crate::engine::aac::AacEncoder;
-use crate::engine::frame::VideoFrame;
 use crate::engine::gl::YuvConversionSpec;
 use crate::engine::mp4::{AudioTrackConfig, FragmentedMp4Writer};
 use crate::engine::rtmp::{self, RtmpMediaSink, RtmpShared, RtmpTarget, StreamMetadata};
 use crate::engine::video_encoder::{EncoderParams, VideoEncoder};
+use camerino_contracts::frame::VideoFrame;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
