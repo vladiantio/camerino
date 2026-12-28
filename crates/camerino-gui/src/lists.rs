@@ -186,6 +186,26 @@ pub(crate) fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         .set_text(&format!("Program — {program_name}"));
 }
 
+fn set_mixer_mute_state(button: &gtk4::ToggleButton, muted: bool) {
+    button.set_active(muted);
+    button.set_icon_name(if muted {
+        "audio-volume-muted-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    });
+    button.set_tooltip_text(Some(if muted { "Unmute" } else { "Mute" }));
+}
+
+fn set_mixer_monitor_state(button: &gtk4::ToggleButton, monitoring: bool) {
+    button.set_active(monitoring);
+    button.set_icon_name("audio-headphones-symbolic");
+    button.set_tooltip_text(Some(if monitoring {
+        "Disable monitoring"
+    } else {
+        "Enable monitoring"
+    }));
+}
+
 pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     clear_box(&ui.mixer_box);
     clear_box(&ui.mixer_master_box);
@@ -285,19 +305,21 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         volume.set_valign(gtk4::Align::Center);
         strip.append(&volume);
 
-        let mute = gtk4::ToggleButton::with_label("Mute");
+        let mute = gtk4::ToggleButton::new();
         mute.add_css_class("mixer-row-button");
         mute.set_valign(gtk4::Align::Center);
-        mute.set_active(ch.muted);
-        mute.set_tooltip_text(Some("Mute channel"));
-        let monitor = gtk4::ToggleButton::with_label("Mon");
+        mute.update_property(&[gtk4::accessible::Property::Label("Mute channel")]);
+        set_mixer_mute_state(&mute, ch.muted);
+        let monitor = gtk4::ToggleButton::new();
         monitor.add_css_class("mixer-row-button");
         monitor.set_valign(gtk4::Align::Center);
-        monitor.set_active(ch.monitor);
-        monitor.set_tooltip_text(Some("Monitor this channel"));
-        let filters = gtk4::Button::with_label("Filters");
+        monitor.update_property(&[gtk4::accessible::Property::Label("Monitor channel")]);
+        set_mixer_monitor_state(&monitor, ch.monitor);
+        let filters = gtk4::Button::from_icon_name("emblem-system-symbolic");
         filters.add_css_class("mixer-row-button");
         filters.set_valign(gtk4::Align::Center);
+        filters.set_tooltip_text(Some("Open audio filters"));
+        filters.update_property(&[gtk4::accessible::Property::Label("Audio filters")]);
         strip.append(&mute);
         strip.append(&monitor);
         strip.append(&filters);
@@ -322,6 +344,7 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             let app_rc = app_rc.clone();
             let id = id.clone();
             mute.connect_toggled(move |b| {
+                set_mixer_mute_state(b, b.is_active());
                 let mut app = app_rc.borrow_mut();
                 if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == id) {
                     ch.muted = b.is_active();
@@ -333,6 +356,7 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             let app_rc = app_rc.clone();
             let id = id.clone();
             monitor.connect_toggled(move |b| {
+                set_mixer_monitor_state(b, b.is_active());
                 let mut app = app_rc.borrow_mut();
                 if let Some(ch) = app.profile.audio_channels.iter_mut().find(|c| c.id == id) {
                     ch.monitor = b.is_active();
@@ -376,10 +400,11 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     volume.set_hexpand(true);
     volume.set_valign(gtk4::Align::Center);
     strip.append(&volume);
-    let mute = gtk4::ToggleButton::with_label("Mute");
+    let mute = gtk4::ToggleButton::new();
     mute.add_css_class("mixer-row-button");
     mute.set_valign(gtk4::Align::Center);
-    mute.set_active(master_muted);
+    mute.update_property(&[gtk4::accessible::Property::Label("Mute master")]);
+    set_mixer_mute_state(&mute, master_muted);
     strip.append(&mute);
     break_coalesce_on_focus_leave(&volume, app_rc);
     {
@@ -396,6 +421,7 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     {
         let app_rc = app_rc.clone();
         mute.connect_toggled(move |b| {
+            set_mixer_mute_state(b, b.is_active());
             let mut app = app_rc.borrow_mut();
             app.profile.master_muted = b.is_active();
             app.apply_live("Toggle Master Mute", None);

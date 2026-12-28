@@ -21,8 +21,8 @@ the status bar and its height is user-resizable with a vertical `GtkPaned` handl
 ~240 px, minimum 140 px); each dock column scrolls vertically on its own; the Audio Mixer
 shows one horizontal row per channel with the Master row pinned at the bottom; and the status
 bar uses fixed-width slots that do not shift when values change. Bracketed labels such as
-`[lock]`, `[eye]`, `[spk]`, `[+]`, `[Dup]`, `[Ren]`, `[x]`, `[Del]`, `[^]`, `[v]` stand for
-icon-only buttons.
+`[lock]`, `[eye]`, `[spk]`, `[mute]`, `[mon]`, `[filters]`, `[+]`, `[Dup]`, `[Ren]`, `[x]`,
+`[Del]`, `[^]`, `[v]` stand for icon-only buttons.
 
 ## Components
 
@@ -72,12 +72,12 @@ icon-only buttons.
 │ Transition [Fade v] Duration (ms) [ 300 ]                        │                                                             │
 ├──────────────────────────────┬───────────────────────────────┬───────────────────────────────────────────────────────────────┤
 │Scenes [+][Dup][Ren][x][^][v] │Sources[+][Del][^][v]          │ Audio Mixer                                                   │
-│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [Mute][Mon][Filters]│
-│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ System    VU [####.........] [===o-------] [Mute][Mon][Filters]│
-│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ Browser   VU [.............] [==o--------] [Mute][Mon][Filters]│
+│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [mute][mon][filters]│
+│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ System    VU [####.........] [===o-------] [mute][mon][filters]│
+│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ Browser   VU [.............] [==o--------] [mute][mon][filters]│
 │ │ BRB               │        │ │ Mic: USB     [spk]        │ │                                                               │
 │ └───────────────────┘        │ │ Text   [lock][eye]        │ ├───────────────────────────────────────────────────────────────┤
-│                              │ │ BG     [lock][eye]        │ │ Master    VU [######......] [=====o-----] [Mute]              │
+│                              │ │ BG     [lock][eye]        │ │ Master    VU [######......] [=====o-----] [mute]              │
 ├──────────────────────────────┴───────────────────────────────┴───────────────────────────────────────────────────────────────┤
 │ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -107,12 +107,12 @@ dock columns scroll vertically on their own when their content exceeds the dock 
 │ Transition [Fade v] Duration (ms) [300]            [Cut] [Transition]│ ... (Inspector scrolls)                                  │
 ├──────────────────────────────┬───────────────────────────────┬───────────────────────────────────────────────────────────────┤
 │Scenes [+][Dup][Ren][x][^][v] │Sources[+][Del][^][v]          │ Audio Mixer                                                   │
-│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [Mute][Mon][Filters]│
-│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ System    VU [####.........] [===o-------] [Mute][Mon][Filters]│
-│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ Browser   VU [.............] [==o--------] [Mute][Mon][Filters]│
+│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [mute][mon][filters]│
+│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ System    VU [####.........] [===o-------] [mute][mon][filters]│
+│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ Browser   VU [.............] [==o--------] [mute][mon][filters]│
 │ │ BRB               │        │ │ Mic: USB     [spk]        │ │                                                               │
 │ └───────────────────┘        │ │ Text   [lock][eye]        │ ├───────────────────────────────────────────────────────────────┤
-│                              │ │ BG     [lock][eye]        │ │ Master    VU [######......] [=====o-----] [Mute]              │
+│                              │ │ BG     [lock][eye]        │ │ Master    VU [######......] [=====o-----] [mute]              │
 ├──────────────────────────────┴───────────────────────────────┴───────────────────────────────────────────────────────────────┤
 │ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -254,10 +254,15 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - Each channel is one horizontal row: fixed-width name area (with optional dimmed `Not in
   Program` caption for audio-only channels absent from the Program Scene — meters silent,
   controls still editable — and optional `Device unavailable` error), VU meter, volume slider,
-  and `Mute`, `Mon`, `Filters` buttons.
+  and icon-only `Mute`, `Mon` and `Filters` buttons. `Mute` (`audio-volume-high-symbolic` /
+  `audio-volume-muted-symbolic`, tooltips `Mute` / `Unmute`) and `Mon`
+  (`audio-headphones-symbolic`, tooltips `Enable monitoring` / `Disable monitoring`) are toggle
+  buttons with the standard GTK checked highlight; `Filters` (`emblem-system-symbolic`, tooltip
+  `Open audio filters`) opens the Audio Filters dialog.
 - The Master row is pinned below a horizontal separator at the bottom of the mixer column and
-  stays visible while channels scroll; it has a name, VU meter, volume slider and `Mute`. VU
-  meters refresh at about 10 fps.
+  stays visible while channels scroll; it has a name, VU meter, volume slider and icon-only
+  `Mute` (`audio-volume-high-symbolic` / `audio-volume-muted-symbolic`, tooltips `Mute` /
+  `Unmute`). VU meters refresh at about 10 fps.
 
 ### (9) Status bar
 
@@ -354,7 +359,9 @@ State read by the main window:
 
 ## Accessibility Notes
 
-- Every icon-only button has a tooltip; Undo/Redo tooltips name the step they would undo/redo.
+- Every icon-only button has a tooltip; the mixer's icon-only buttons also set explicit
+  accessible labels (`Mute channel`, `Monitor channel`, `Audio filters`, `Mute master`).
+  Undo/Redo tooltips name the step they would undo/redo.
 - Status icons are always paired with text (`Not streaming`, `Recording …`, `Streaming …`,
   `Reconnecting …`), and fixed reserved widths/positions prevent neighboring indicators from
   shifting when values or activation state change.

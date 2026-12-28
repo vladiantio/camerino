@@ -714,7 +714,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
              .status-icon.reconnecting { color: #e5a50a; }\n\
              .field-error { color: #e01b24; }\n\
              .source-row-button { min-height: 0; min-width: 0; padding: 4px; }\n\
-             .mixer-row-button { min-height: 0; padding: 4px 8px; }",
+             .mixer-row-button { min-height: 0; min-width: 0; padding: 4px; }",
         );
         if let Some(display) = gtk4::gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
