@@ -787,11 +787,17 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     rename_scene_btn.set_tooltip_text(Some("Rename selected scene"));
     let remove_scene_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
     remove_scene_btn.set_tooltip_text(Some("Remove selected scene"));
+    let up_scene_btn = gtk4::Button::from_icon_name("go-up-symbolic");
+    up_scene_btn.set_tooltip_text(Some("Move scene up"));
+    let down_scene_btn = gtk4::Button::from_icon_name("go-down-symbolic");
+    down_scene_btn.set_tooltip_text(Some("Move scene down"));
     scenes_header.append(&scenes_title);
     scenes_header.append(&add_scene_btn);
     scenes_header.append(&duplicate_scene_btn);
     scenes_header.append(&rename_scene_btn);
     scenes_header.append(&remove_scene_btn);
+    scenes_header.append(&up_scene_btn);
+    scenes_header.append(&down_scene_btn);
     left.append(&scenes_header);
 
     let scenes_list = gtk4::ListBox::new();
@@ -1475,6 +1481,22 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             if let Err(e) = res {
                 toast(&overlay, &e);
             }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        up_scene_btn.connect_clicked(move |_| {
+            let mut app = app_rc.borrow_mut();
+            let id = app.editor_scene_id();
+            app.move_scene(&id, true);
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        down_scene_btn.connect_clicked(move |_| {
+            let mut app = app_rc.borrow_mut();
+            let id = app.editor_scene_id();
+            app.move_scene(&id, false);
         });
     }
 

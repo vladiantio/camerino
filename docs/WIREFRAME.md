@@ -26,8 +26,8 @@ icon-only buttons.
 - **(1) Header bar** (`AdwHeaderBar`): Record/Stop, Pause/Resume (visible only while recording),
   Stream/Stop Stream on the left; centered `Profile: <name>` title; Undo, Redo, Studio Mode
   toggle, Canvas preview eye toggle, Preferences and Quit on the right.
-- **(2) Scenes panel**: `Scenes` heading with add, duplicate, rename and remove buttons, then the
-  scene list.
+- **(2) Scenes panel**: `Scenes` heading with add, duplicate, rename, remove, move up and move
+  down buttons, then the scene list.
 - **(3) Sources panel**: `Sources` heading with add-source menu, remove, move up and move down
   buttons, then the current scene's Source Placements (topmost layer first) with per-row lock
   and eye buttons, or a Speaker (mute in this scene) button for audio-only Sources.
@@ -45,52 +45,52 @@ icon-only buttons.
 ## Base Layout — 1280×800, no Studio Mode, idle
 
 ```text
-┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [Record] [Stream]                                   Profile: Podcast    [Undo] [Redo] [Studio Mode] [Eye] [Prefs] [Quit] │
-├────────────────────────┬──────────────────────────────────────────────────────────────────────┬──────────────────────────┤
-│Scenes [+][Dup][Ren][x] │ (4) Canvas - Interview                                               │ (7) Logo                 │
-│ ┌───────────────────┐  │ ┌──────────────────────────────────────────────────────────────────┐ │ Used in 2 scenes         │
-│ │ Intro             │  │ │                                                                  │ │ [ Logo              ]    │
-│ │>Interview         │  │ │            o───────────────────o───────────────────o             │ │ Visible            [on]  │
-│ │ BRB               │  │ │            │ [Logo]                                │             │ │ Locked           [off]   │
-│ └───────────────────┘  │ │            │                                       │             │ │ Opacity                  │
-│                        │ │            │          (Live camera image)          │             │ │ [======o-------------]   │
-│ Sources[+][Del][^][v]  │ │            o                                       o             │ │ Transform                │
-│ ┌───────────────────┐  │ │            │                                       │             │ │ X        [    40 ]       │
-│ │>Logo   [lock][eye]│  │ │            │                                       │             │ │ Y        [    24 ]       │
-│ │ Webcam [lock][eye]│  │ │            o───────────────────o───────────────────o             │ │ Width    [   320 ]       │
-│ │ Mic: USB     [spk]│  │ │                                                                  │ │ Height   [   180 ]       │
-│ │ Text   [lock][eye]│  │ │                     "Hello, world!"  (Text)                      │ │ Bounds                   │
-│ │ BG     [lock][eye]│  │ │                                                                  │ │ Mode     [Auto   v]      │
-│ └───────────────────┘  │ │  [BG] (Solid Color)                                              │ │ Alignment                │
-│                        │ │                                                                  │ │   [ ][ ][ ]              │
-│                        │ └──────────────────────────────────────────────────────────────────┘ │   [ ][o][ ]              │
-│                        │                                                                      │   [ ][ ][ ]              │
-│                        │                                                                      │ Width    [   320 ]       │
-│                        │                                                                      │ Height   [   180 ]       │
-│                        │                                                                      │ [ ] Crop to bounds       │
-│                        │                                                                      │ Crop (px)                │
-│                        │                                                                      │ Left     [     0 ]       │
-│                        │                                                                      │ Top      [     0 ]       │
-│                        │                                                                      │ Right    [     0 ]       │
-│                        │                                                                      │ Bottom   [     0 ]       │
-│                        │                                                                      │ Scaling filter [Bilinear]│
-│                        │                                                                      │ Fill                     │
-│                        │ Transition [Fade v] Duration (ms) [ 300 ] [Stinger…]                 │ Enabled          [off]   │
-│                        │                                                                      │ Color [#000000] [pick]   │
-├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Audio Mixer                                                                                               [Add Channel]  │
-│                                                                                                                          │
-│ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐                  │
-│ │ Mic: USB              │ │ System Audio          │ │ Browser               │ │ Master                │                  │
-│ │ VU [#######.........] │ │ VU [####............] │ │ VU [................] │ │ VU [######..........] │                  │
-│ │ [=======o---------]   │ │ [=====o-----------]   │ │ [====o------------]   │ │ [======o----------]   │                  │
-│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute]                │                  │
-│ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘                  │
-│                                                                                                                          │
-├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Not streaming                                                                 FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ [Record] [Stream]                                         Profile: Podcast    [Undo] [Redo] [Studio Mode] [Eye] [Prefs] [Quit] │
+├──────────────────────────────┬──────────────────────────────────────────────────────────────────────┬──────────────────────────┤
+│Scenes [+][Dup][Ren][x][^][v] │ (4) Canvas - Interview                                               │ (7) Logo                 │
+│ ┌───────────────────┐        │ ┌──────────────────────────────────────────────────────────────────┐ │ Used in 2 scenes         │
+│ │ Intro             │        │ │                                                                  │ │ [ Logo              ]    │
+│ │>Interview         │        │ │            o───────────────────o───────────────────o             │ │ Visible            [on]  │
+│ │ BRB               │        │ │            │ [Logo]                                │             │ │ Locked           [off]   │
+│ └───────────────────┘        │ │            │                                       │             │ │ Opacity                  │
+│                              │ │            │          (Live camera image)          │             │ │ [======o-------------]   │
+│ Sources[+][Del][^][v]        │ │            o                                       o             │ │ Transform                │
+│ ┌───────────────────┐        │ │            │                                       │             │ │ X        [    40 ]       │
+│ │>Logo   [lock][eye]│        │ │            │                                       │             │ │ Y        [    24 ]       │
+│ │ Webcam [lock][eye]│        │ │            o───────────────────o───────────────────o             │ │ Width    [   320 ]       │
+│ │ Mic: USB     [spk]│        │ │                                                                  │ │ Height   [   180 ]       │
+│ │ Text   [lock][eye]│        │ │                     "Hello, world!"  (Text)                      │ │ Bounds                   │
+│ │ BG     [lock][eye]│        │ │                                                                  │ │ Mode     [Auto   v]      │
+│ └───────────────────┘        │ │  [BG] (Solid Color)                                              │ │ Alignment                │
+│                              │ │                                                                  │ │   [ ][ ][ ]              │
+│                              │ └──────────────────────────────────────────────────────────────────┘ │   [ ][o][ ]              │
+│                              │                                                                      │   [ ][ ][ ]              │
+│                              │                                                                      │ Width    [   320 ]       │
+│                              │                                                                      │ Height   [   180 ]       │
+│                              │                                                                      │ [ ] Crop to bounds       │
+│                              │                                                                      │ Crop (px)                │
+│                              │                                                                      │ Left     [     0 ]       │
+│                              │                                                                      │ Top      [     0 ]       │
+│                              │                                                                      │ Right    [     0 ]       │
+│                              │                                                                      │ Bottom   [     0 ]       │
+│                              │                                                                      │ Scaling filter [Bilinear]│
+│                              │                                                                      │ Fill                     │
+│                              │ Transition [Fade v] Duration (ms) [ 300 ] [Stinger…]                 │ Enabled          [off]   │
+│                              │                                                                      │ Color [#000000] [pick]   │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Audio Mixer                                                                                                     [Add Channel]  │
+│                                                                                                                                │
+│ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐                        │
+│ │ Mic: USB              │ │ System Audio          │ │ Browser               │ │ Master                │                        │
+│ │ VU [#######.........] │ │ VU [####............] │ │ VU [................] │ │ VU [######..........] │                        │
+│ │ [=======o---------]   │ │ [=====o-----------]   │ │ [====o------------]   │ │ [======o----------]   │                        │
+│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute]                │                        │
+│ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘                        │
+│                                                                                                                                │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 The Inspector is taller than the drawing: the visible portion ends at `Fill → Color`; `Stroke`,
@@ -100,52 +100,52 @@ The Inspector is taller than the drawing: the visible portion ends at `Fill → 
 ## Studio Mode Layout — 1280×800, idle
 
 ```text
-┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [Record] [Stream]                                   Profile: Podcast   [Undo] [Redo] [Studio Mode*] [Eye] [Prefs] [Quit] │
-├────────────────────────┬──────────────────────────────────────────────────────────────────────┬──────────────────────────┤
-│Scenes [+][Dup][Ren][x] │  Preview - Interview                Program - Intro                  │ (7) Logo                 │
-│ ┌───────────────────┐  │ ┌───────────────────────────────┐  ┌───────────────────────────────┐ │ Used in 2 scenes         │
-│ │ Intro             │  │ │                               │  │                               │ │ [ Logo              ]    │
-│ │>Interview         │  │ │  o────────────o────────────o  │  │         (Live output)         │ │ Visible            [on]  │
-│ │ BRB               │  │ │  │ [Logo]                  │  │  │                               │ │ Locked           [off]   │
-│ └───────────────────┘  │ │  │                         │  │  │        "Hello, world!"        │ │ Opacity                  │
-│                        │ │  o                         o  │  │                               │ │ [======o-------------]   │
-│ Sources[+][Del][^][v]  │ │  │     (camera image)      │  │  │             [BG]              │ │ Transform                │
-│ ┌───────────────────┐  │ │  │                         │  │  │                               │ │ X        [    40 ]       │
-│ │>Logo   [lock][eye]│  │ │  │                         │  │  │                               │ │ Y        [    24 ]       │
-│ │ Webcam [lock][eye]│  │ │  o────────────o────────────o  │  │                               │ │ Width    [   320 ]       │
-│ │ Mic: USB     [spk]│  │ │                               │  │                               │ │ Height   [   180 ]       │
-│ │ Text   [lock][eye]│  │ │        "Hello, world!"        │  │                               │ │ Bounds                   │
-│ │ BG     [lock][eye]│  │ │                               │  │                               │ │ Mode     [Auto   v]      │
-│ └───────────────────┘  │ │                               │  │                               │ │ Alignment                │
-│                        │ └───────────────────────────────┘  │                               │ │   [ ][ ][ ]              │
-│                        │                                    └───────────────────────────────┘ │   [ ][o][ ]              │
-│                        │                                                                      │   [ ][ ][ ]              │
-│                        │                                                                      │ Width    [   320 ]       │
-│                        │                                                                      │ Height   [   180 ]       │
-│                        │                                                                      │ [ ] Crop to bounds       │
-│                        │                                                                      │ Crop (px)                │
-│                        │                                                                      │ Left     [     0 ]       │
-│                        │                                                                      │ Top      [     0 ]       │
-│                        │                                                                      │ Right    [     0 ]       │
-│                        │                                                                      │ Bottom   [     0 ]       │
-│                        │                                                                      │ Scaling filter [Bilinear]│
-│                        │                                                                      │ Fill                     │
-│                        │ Transition [Fade v] Duration (ms) [300] [Stinger…] [Cut] [Transition]│ Enabled          [off]   │
-│                        │                                                                      │ Color [#000000] [pick]   │
-├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Audio Mixer                                                                                               [Add Channel]  │
-│                                                                                                                          │
-│ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐                  │
-│ │ Mic: USB              │ │ System Audio          │ │ Browser               │ │ Master                │                  │
-│ │ VU [#######.........] │ │ VU [####............] │ │ VU [................] │ │ VU [######..........] │                  │
-│ │ [=======o---------]   │ │ [=====o-----------]   │ │ [====o------------]   │ │ [======o----------]   │                  │
-│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute]                │                  │
-│ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘                  │
-│                                                                                                                          │
-├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Not streaming                                                                 FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ [Record] [Stream]                                         Profile: Podcast   [Undo] [Redo] [Studio Mode*] [Eye] [Prefs] [Quit] │
+├──────────────────────────────┬──────────────────────────────────────────────────────────────────────┬──────────────────────────┤
+│Scenes [+][Dup][Ren][x][^][v] │  Preview - Interview                Program - Intro                  │ (7) Logo                 │
+│ ┌───────────────────┐        │ ┌───────────────────────────────┐  ┌───────────────────────────────┐ │ Used in 2 scenes         │
+│ │ Intro             │        │ │                               │  │                               │ │ [ Logo              ]    │
+│ │>Interview         │        │ │  o────────────o────────────o  │  │         (Live output)         │ │ Visible            [on]  │
+│ │ BRB               │        │ │  │ [Logo]                  │  │  │                               │ │ Locked           [off]   │
+│ └───────────────────┘        │ │  │                         │  │  │        "Hello, world!"        │ │ Opacity                  │
+│                              │ │  o                         o  │  │                               │ │ [======o-------------]   │
+│ Sources[+][Del][^][v]        │ │  │     (camera image)      │  │  │             [BG]              │ │ Transform                │
+│ ┌───────────────────┐        │ │  │                         │  │  │                               │ │ X        [    40 ]       │
+│ │>Logo   [lock][eye]│        │ │  │                         │  │  │                               │ │ Y        [    24 ]       │
+│ │ Webcam [lock][eye]│        │ │  o────────────o────────────o  │  │                               │ │ Width    [   320 ]       │
+│ │ Mic: USB     [spk]│        │ │                               │  │                               │ │ Height   [   180 ]       │
+│ │ Text   [lock][eye]│        │ │        "Hello, world!"        │  │                               │ │ Bounds                   │
+│ │ BG     [lock][eye]│        │ │                               │  │                               │ │ Mode     [Auto   v]      │
+│ └───────────────────┘        │ │                               │  │                               │ │ Alignment                │
+│                              │ └───────────────────────────────┘  │                               │ │   [ ][ ][ ]              │
+│                              │                                    └───────────────────────────────┘ │   [ ][o][ ]              │
+│                              │                                                                      │   [ ][ ][ ]              │
+│                              │                                                                      │ Width    [   320 ]       │
+│                              │                                                                      │ Height   [   180 ]       │
+│                              │                                                                      │ [ ] Crop to bounds       │
+│                              │                                                                      │ Crop (px)                │
+│                              │                                                                      │ Left     [     0 ]       │
+│                              │                                                                      │ Top      [     0 ]       │
+│                              │                                                                      │ Right    [     0 ]       │
+│                              │                                                                      │ Bottom   [     0 ]       │
+│                              │                                                                      │ Scaling filter [Bilinear]│
+│                              │                                                                      │ Fill                     │
+│                              │ Transition [Fade v] Duration (ms) [300] [Stinger…] [Cut] [Transition]│ Enabled          [off]   │
+│                              │                                                                      │ Color [#000000] [pick]   │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Audio Mixer                                                                                                     [Add Channel]  │
+│                                                                                                                                │
+│ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐                        │
+│ │ Mic: USB              │ │ System Audio          │ │ Browser               │ │ Master                │                        │
+│ │ VU [#######.........] │ │ VU [####............] │ │ VU [................] │ │ VU [######..........] │                        │
+│ │ [=======o---------]   │ │ [=====o-----------]   │ │ [====o------------]   │ │ [======o----------]   │                        │
+│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute]                │                        │
+│ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘                        │
+│                                                                                                                                │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 `*` marks the Studio Mode toggle as active. The two panes are equal-width (homogeneous row):
@@ -195,6 +195,9 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   copies placements while sharing Sources, and inserts the copy after the original; **Rename**
   is prefilled with the current name. Names are trimmed, non-empty and unique; validation errors
   stay in the dialog and Cancel makes no change.
+- Move up and down swap the selected scene with its neighbor in Profile order (the same order
+  used by `scene next`/`prev`); they are no-ops at the ends, are each their own Undo Step, keep
+  the moved scene selected and do not change Preview/Program.
 - Selecting a scene outside Studio Mode applies the selected Transition live to the single
   Canvas and any active Output (with Transition `Cut`, it cuts instantly; selecting the active
   scene does nothing). In Studio Mode, selection drives the Preview pane; requesting the

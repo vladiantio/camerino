@@ -100,6 +100,24 @@ pub fn validate_scene_name(
     Ok(trimmed.to_string())
 }
 
+fn move_scene_in(profile: &mut Profile, id: &str, up: bool) -> bool {
+    let Some(pos) = profile.scenes.iter().position(|scene| scene.id == id) else {
+        return false;
+    };
+    let target = if up {
+        pos.checked_sub(1)
+    } else if pos + 1 < profile.scenes.len() {
+        Some(pos + 1)
+    } else {
+        None
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    profile.scenes.swap(pos, target);
+    true
+}
+
 fn insert_duplicate_scene(
     profile: &mut Profile,
     source_id: &str,
@@ -502,6 +520,18 @@ impl App {
         let id = insert_duplicate_scene(&mut self.profile, source_id, name)?;
         self.commit_profile("Duplicate Scene");
         Ok(id)
+    }
+
+    pub fn move_scene(&mut self, id: &str, up: bool) -> bool {
+        if !move_scene_in(&mut self.profile, id, up) {
+            return false;
+        }
+        self.commit_profile(if up {
+            "Move Scene Up"
+        } else {
+            "Move Scene Down"
+        });
+        true
     }
 
     pub fn rename_scene(&mut self, id: &str, name: &str) -> Result<(), String> {
@@ -1404,6 +1434,34 @@ mod tests {
 
         assert!(insert_duplicate_scene(&mut profile, "scene-1", "Scene 1").is_err());
         assert_eq!(profile.scenes.len(), 3);
+    }
+
+    #[test]
+    fn move_scene_swaps_neighbors_and_ignores_edges() {
+        let mut profile = Profile {
+            scenes: vec![
+                SceneConfig::new("scene-1", "Scene 1"),
+                SceneConfig::new("scene-2", "Scene 2"),
+                SceneConfig::new("scene-3", "Scene 3"),
+            ],
+            ..Profile::default()
+        };
+        let ids = |profile: &Profile| -> Vec<String> {
+            profile.scenes.iter().map(|s| s.id.clone()).collect()
+        };
+
+        assert!(move_scene_in(&mut profile, "scene-3", true));
+        assert_eq!(ids(&profile), vec!["scene-1", "scene-3", "scene-2"]);
+        assert!(move_scene_in(&mut profile, "scene-3", true));
+        assert_eq!(ids(&profile), vec!["scene-3", "scene-1", "scene-2"]);
+        assert!(!move_scene_in(&mut profile, "scene-3", true));
+        assert_eq!(ids(&profile), vec!["scene-3", "scene-1", "scene-2"]);
+
+        assert!(!move_scene_in(&mut profile, "scene-2", false));
+        assert_eq!(ids(&profile), vec!["scene-3", "scene-1", "scene-2"]);
+        assert!(move_scene_in(&mut profile, "scene-3", false));
+        assert_eq!(ids(&profile), vec!["scene-1", "scene-3", "scene-2"]);
+        assert!(!move_scene_in(&mut profile, "missing", true));
     }
 
     #[test]
