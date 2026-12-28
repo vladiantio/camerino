@@ -187,9 +187,14 @@ pub(crate) fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
 
 pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     clear_box(&ui.mixer_box);
-    let (channels, master_volume, master_muted, channel_states) = {
+    let (channels, master_volume, master_muted, channel_states, has_browser_source) = {
         let app = app_rc.borrow();
         let channels = app.profile.audio_channels.clone();
+        let has_browser_source = app
+            .profile
+            .sources
+            .iter()
+            .any(|source| matches!(source.kind, SourceKind::Browser { .. }));
         let states: HashMap<String, (bool, String)> = channels
             .iter()
             .map(|ch| {
@@ -213,11 +218,15 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             app.profile.master_volume,
             app.profile.master_muted,
             states,
+            has_browser_source,
         )
     };
     let mut vus: HashMap<String, Rc<Cell<f32>>> = HashMap::new();
 
     for ch in &channels {
+        if ch.kind == AudioChannelKind::Browser && !has_browser_source {
+            continue;
+        }
         let id = ch.id.clone();
         let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         strip.set_size_request(150, -1);
@@ -273,16 +282,6 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         btn_row.append(&mute);
         btn_row.append(&monitor);
         btn_row.append(&filters);
-        if !is_device_source {
-            let remove = gtk4::Button::from_icon_name("user-trash-symbolic");
-            remove.set_tooltip_text(Some("Remove channel"));
-            btn_row.append(&remove);
-            let app_rc = app_rc.clone();
-            let id = id.clone();
-            remove.connect_clicked(move |_| {
-                app_rc.borrow_mut().remove_audio_channel(&id);
-            });
-        }
         strip.append(&btn_row);
 
         break_coalesce_on_focus_leave(&volume, app_rc);

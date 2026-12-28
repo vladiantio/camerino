@@ -2015,8 +2015,9 @@ impl Profile {
     }
 
     /// Enforces uniqueness invariants on a loaded profile: unique source ids,
-    /// at most one placement per Source and Scene, no orphan Sources, and no
-    /// audio channels referencing missing Sources.
+    /// at most one placement per Source and Scene, no orphan Sources, no
+    /// audio channels referencing missing Sources, and at most one Browser
+    /// audio channel that exists whenever a Browser Source is present.
     pub fn normalize(&mut self) {
         self.canvas = self.canvas.normalized();
         self.migrate_legacy_audio_channels();
@@ -2054,22 +2055,47 @@ impl Profile {
         }
         self.ensure_audio_source_channels();
         self.prune_orphan_sources();
+        self.ensure_browser_channel();
     }
 
+    /// Enforces the shared Browser channel invariant: at most one Browser
+    /// channel exists (the first is kept and duplicates are dropped), and a
+    /// default channel is created when any Browser Source is present and none
+    /// exists. Existing Browser channels are kept when no Browser Source is
+    /// present so their mixer settings survive.
     pub fn ensure_browser_channel(&mut self) {
-        if !self
-            .audio_channels
+        let mut kept = false;
+        self.audio_channels.retain(|channel| {
+            if channel.kind != AudioChannelKind::Browser {
+                return true;
+            }
+            if kept {
+                false
+            } else {
+                kept = true;
+                true
+            }
+        });
+        let has_browser_source = self
+            .sources
             .iter()
-            .any(|c| c.kind == AudioChannelKind::Browser)
-        {
-            self.audio_channels.push(AudioChannelConfig::new(
-                "browser".to_string(),
-                "Browser".to_string(),
-                AudioChannelKind::Browser,
-                Some("camerino_browser.monitor".to_string()),
-                None,
-            ));
+            .any(|source| matches!(source.kind, SourceKind::Browser { .. }));
+        if !has_browser_source || kept {
+            return;
         }
+        let mut id = "browser".to_string();
+        let mut suffix = 2usize;
+        while self.audio_channels.iter().any(|c| c.id == id) {
+            id = format!("browser-{suffix}");
+            suffix += 1;
+        }
+        self.audio_channels.push(AudioChannelConfig::new(
+            id,
+            "Browser".to_string(),
+            AudioChannelKind::Browser,
+            Some("camerino_browser.monitor".to_string()),
+            None,
+        ));
     }
 }
 
@@ -3182,6 +3208,7 @@ mod tests {
         profile.audio_channels[0]
             .filters
             .push(FilterConfig::new_compressor());
+        profile.ensure_browser_channel();
         let text = toml::to_string_pretty(&profile).unwrap();
         assert!(text.contains("[[sources]]"));
         assert!(text.contains("[[scenes.placements]]"));
@@ -3607,6 +3634,110 @@ volume = 1.25
         assert_eq!(channel.source_id.as_deref(), Some("src-mic"));
         assert_eq!(channel.name, "Mic");
         assert_eq!(channel.device, None);
+    }
+
+    #[test]
+    fn browser_source_creates_browser_channel_on_normalize() {
+        let mut profile = Profile::default();
+        let kind = SourceKind::Browser {
+            url: "https://example.com".into(),
+            css: String::new(),
+            js: String::new(),
+            transparent: false,
+            muted: false,
+            base_width: 1280,
+            base_height: 720,
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-browser", "Web", kind.clone()));
+        profile.scenes[0]
+            .placements
+            .push(SourcePlacement::new("src-browser", &kind, 1920, 1080));
+        profile.normalize();
+        assert_eq!(profile.audio_channels.len(), 1);
+        let channel = &profile.audio_channels[0];
+        assert_eq!(channel.id, "browser");
+        assert_eq!(channel.kind, AudioChannelKind::Browser);
+        assert_eq!(channel.name, "Browser");
+        assert_eq!(channel.device.as_deref(), Some("camerino_browser.monitor"));
+        assert_eq!(channel.source_id, None);
+    }
+
+    #[test]
+    fn normalize_keeps_first_browser_channel_and_drops_duplicates() {
+        let mut profile = Profile::default();
+        let mut first = AudioChannelConfig::new(
+            "browser-custom".into(),
+            "Browser".to_string(),
+            AudioChannelKind::Browser,
+            Some("camerino_browser.monitor".to_string()),
+            None,
+        );
+        first.volume = 0.4;
+        let duplicate = AudioChannelConfig::new(
+            "audio-dup".into(),
+            "Browser 2".to_string(),
+            AudioChannelKind::Browser,
+            Some("camerino_browser.monitor".to_string()),
+            None,
+        );
+        profile.audio_channels.push(first);
+        profile.audio_channels.push(duplicate);
+        profile.normalize();
+        assert_eq!(profile.audio_channels.len(), 1);
+        assert_eq!(profile.audio_channels[0].id, "browser-custom");
+        assert_eq!(profile.audio_channels[0].volume, 0.4);
+    }
+
+    #[test]
+    fn normalize_keeps_browser_channel_without_browser_sources() {
+        let mut profile = Profile::default();
+        profile.audio_channels.push(AudioChannelConfig::new(
+            "browser".into(),
+            "Browser".to_string(),
+            AudioChannelKind::Browser,
+            Some("camerino_browser.monitor".to_string()),
+            None,
+        ));
+        profile.normalize();
+        assert_eq!(profile.audio_channels.len(), 1);
+        assert_eq!(profile.audio_channels[0].kind, AudioChannelKind::Browser);
+    }
+
+    #[test]
+    fn browser_channel_id_avoids_existing_channel_collision() {
+        let mut profile = Profile::default();
+        let kind = SourceKind::Browser {
+            url: "https://example.com".into(),
+            css: String::new(),
+            js: String::new(),
+            transparent: false,
+            muted: false,
+            base_width: 1280,
+            base_height: 720,
+        };
+        profile
+            .sources
+            .push(SourceConfig::new("src-browser", "Web", kind.clone()));
+        profile.scenes[0]
+            .placements
+            .push(SourcePlacement::new("src-browser", &kind, 1920, 1080));
+        profile.audio_channels.push(AudioChannelConfig::new(
+            "browser".into(),
+            "Other".to_string(),
+            AudioChannelKind::Media,
+            None,
+            None,
+        ));
+        profile.normalize();
+        assert_eq!(profile.audio_channels.len(), 2);
+        let browser = profile
+            .audio_channels
+            .iter()
+            .find(|c| c.kind == AudioChannelKind::Browser)
+            .unwrap();
+        assert_eq!(browser.id, "browser-2");
     }
 
     #[test]

@@ -37,7 +37,7 @@ icon-only buttons.
 - **(6) Transition bar**: Transition selector, `Duration (ms)` spin button and `Stinger…`
   button always visible; `Cut` and `Transition` buttons only in Studio Mode.
 - **(7) Inspector**: scrolling property sheet for the selected Source Placement (or Source).
-- **(8) Audio Mixer**: heading with `Add Channel` menu, horizontal strip list of audio channels
+- **(8) Audio Mixer**: heading, horizontal strip list of audio channels
   and the Master strip.
 - **(9) Status bar**: Output status widgets on the left, process/render metrics on the right.
 - **(10) Canvas selection overlay**: eight resize handles on the selected unlocked placement.
@@ -79,7 +79,7 @@ icon-only buttons.
 │                              │ Transition [Fade v] Duration (ms) [ 300 ] [Stinger…]                 │ Enabled          [off]   │
 │                              │                                                                      │ Color [#000000] [pick]   │
 ├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Audio Mixer                                                                                                     [Add Channel]  │
+│ Audio Mixer                                                                                                                     │
 │                                                                                                                                │
 │ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐                        │
 │ │ Mic: USB              │ │ System Audio          │ │ Browser               │ │ Master                │                        │
@@ -134,7 +134,7 @@ The Inspector is taller than the drawing: the visible portion ends at `Fill → 
 │                              │ Transition [Fade v] Duration (ms) [300] [Stinger…] [Cut] [Transition]│ Enabled          [off]   │
 │                              │                                                                      │ Color [#000000] [pick]   │
 ├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Audio Mixer                                                                                                     [Add Channel]  │
+│ Audio Mixer                                                                                                                     │
 │                                                                                                                                │
 │ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐                        │
 │ │ Mic: USB              │ │ System Audio          │ │ Browser               │ │ Master                │                        │
@@ -269,13 +269,14 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 
 ### (8) Audio Mixer
 
-- `Add Channel` lists `Browser audio`; Media, Microphone / Aux and System Audio channels are
-  created and removed with their Source.
+- There is no `Add Channel` menu or `Remove channel` button; every channel belongs to its Source.
+  Media, Microphone / Aux and System Audio channels are created and removed with their Source.
+  The shared Browser channel is created with the first Browser Source and its strip is shown
+  only while at least one Browser Source exists; otherwise it stays stored in the Profile,
+  hidden, keeping its settings.
 - Each strip (150 px wide): channel name, optional dimmed `Not in Program` caption for audio-only
   channels absent from the Program Scene (meters silent, controls still editable), optional
   `Device unavailable` error, VU meter, volume slider, and `Mute`, `Mon`, `Filters` buttons.
-  Removable channels (Browser, Media, legacy) also have a trash button; audio-only device-source
-  channels do not (omitted in the drawing's strips).
 - The Master strip (rightmost) has a VU meter, volume slider and `Mute`. The strip row scrolls
   horizontally; VU meters refresh at about 10 fps.
 
@@ -332,7 +333,6 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - **Add source popover** (`Sources → +`): Monitor, Window, Camera, Image, Text, Solid Color,
   Media, Browser, Microphone / Aux, System Audio, plus **Existing sources** to place a profile
   Source in the current Scene; entries in more than one Scene show `Used in N scenes`.
-- **Add Channel popover**: Browser audio.
 - **Scene name dialogs**: add (`Scene N`), duplicate (`<name> N`), rename; validation errors
   stay inline.
 - **Preferences**: preview box/FPS, snapping, encoders, shared output color, Recording,

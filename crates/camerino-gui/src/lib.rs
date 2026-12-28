@@ -988,39 +988,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     mixer_title.add_css_class("heading");
     mixer_title.set_xalign(0.0);
     mixer_title.set_hexpand(true);
-    let add_channel_btn = gtk4::MenuButton::new();
-    add_channel_btn.set_label("Add Channel");
-    let channel_popover = gtk4::Popover::new();
-    let channel_pop_scroll = gtk4::ScrolledWindow::new();
-    channel_pop_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-    channel_pop_scroll.set_max_content_height(320);
-    channel_pop_scroll.set_propagate_natural_height(true);
-    let channel_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    channel_pop_box.set_margin_top(6);
-    channel_pop_box.set_margin_bottom(6);
-    channel_pop_box.set_margin_start(6);
-    channel_pop_box.set_margin_end(6);
-    {
-        let add_browser = gtk4::Button::with_label("Browser audio");
-        add_browser.add_css_class("flat");
-        let app_rc = app_rc.clone();
-        let overlay = toast_overlay.clone();
-        add_browser.connect_clicked(move |_| {
-            let res = {
-                let mut app = app_rc.borrow_mut();
-                app.add_audio_channel(AudioChannelKind::Browser, "Browser".to_string(), None)
-            };
-            if res.is_none() {
-                toast(&overlay, "Could not add browser audio channel");
-            }
-        });
-        channel_pop_box.append(&add_browser);
-    }
-    channel_pop_scroll.set_child(Some(&channel_pop_box));
-    channel_popover.set_child(Some(&channel_pop_scroll));
-    add_channel_btn.set_popover(Some(&channel_popover));
     mixer_header.append(&mixer_title);
-    mixer_header.append(&add_channel_btn);
     mixer_panel.append(&mixer_header);
     let mixer_scroll = gtk4::ScrolledWindow::new();
     mixer_scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);

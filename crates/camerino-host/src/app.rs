@@ -10,7 +10,7 @@ use crate::profiles;
 use crate::secrets;
 use crate::tray::{TrayAction, TrayManager, TrayState};
 use camerino_audio::devices::{self, AudioDevice};
-use camerino_audio::mixer::{BROWSER_MONITOR_SOURCE, BROWSER_SINK};
+use camerino_audio::mixer::BROWSER_SINK;
 use camerino_contracts::clock::{system_clock, Clock};
 use camerino_engine::media::probe_video_size;
 use camerino_engine::{Engine, EngineEvent};
@@ -671,59 +671,6 @@ impl App {
             self.selected_source_id = None;
         }
         self.commit_profile("Remove Source");
-    }
-
-    pub fn add_audio_channel(
-        &mut self,
-        kind: AudioChannelKind,
-        name: String,
-        device: Option<String>,
-    ) -> Option<String> {
-        if kind == AudioChannelKind::Browser
-            && self
-                .profile
-                .audio_channels
-                .iter()
-                .any(|c| c.kind == AudioChannelKind::Browser)
-        {
-            return self
-                .profile
-                .audio_channels
-                .iter()
-                .find(|c| c.kind == AudioChannelKind::Browser)
-                .map(|c| c.id.clone());
-        }
-        let id = next_id("audio");
-        let mut dev = device;
-        if kind == AudioChannelKind::System && dev.is_none() {
-            dev = self
-                .engine
-                .audio
-                .real_default_sink
-                .as_ref()
-                .map(|s| format!("{s}.monitor"));
-        }
-        if kind == AudioChannelKind::Browser && dev.is_none() {
-            dev = Some(BROWSER_MONITOR_SOURCE.to_string());
-        }
-        self.profile.audio_channels.push(AudioChannelConfig::new(
-            id.clone(),
-            name,
-            kind,
-            dev,
-            None,
-        ));
-        self.selected_audio_channel = Some(id.clone());
-        self.commit_profile("Add Audio Channel");
-        Some(id)
-    }
-
-    pub fn remove_audio_channel(&mut self, id: &str) {
-        self.profile.audio_channels.retain(|c| c.id != id);
-        if self.selected_audio_channel.as_deref() == Some(id) {
-            self.selected_audio_channel = None;
-        }
-        self.commit_profile("Remove Audio Channel");
     }
 
     pub fn add_filter_to_channel(&mut self, channel_id: &str, filter: FilterConfig) {

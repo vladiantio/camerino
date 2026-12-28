@@ -114,7 +114,7 @@ A Transition that picks at random among the enabled transitions, without repeati
 Transition played as a video animation with a configurable transition point at which Program switches scenes; its audio is optional.
 
 **Audio Channel**:
-An input of the Audio Mixer coming from a Microphone / Aux Source, a System Audio Source, a Media source or Browser audio. Audio-only Sources own one channel each with shared device, volume, mute, monitoring and filters; Media and Browser channels remain global.
+An input of the Audio Mixer coming from a Microphone / Aux Source, a System Audio Source, a Media source or Browser audio. Audio-only Sources own one channel each with shared device, volume, mute, monitoring and filters; Media owns its channel and Browser Sources share one global channel that exists while any Browser Source exists.
 _Avoid_: Audio source, track (for a mixer input)
 
 **Audio Mixer**:
