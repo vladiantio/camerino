@@ -12,6 +12,7 @@ Read only what the task needs:
 - `docs/CLI.md` — CLI commands, exit codes and keybinds.
 - `docs/CONFIGURATION.md` — config/profile keys, defaults and validation.
 - `docs/GUI.md` — GUI behavior, tray and browser audio.
+- `docs/WIREFRAME.md` — ASCII wireframes of the main window (base and Studio Mode layouts).
 - `docs/TROUBLESHOOTING.md` — portal, keyring, NVIDIA, renderer and log diagnostics.
 
 | Task | Start here |
@@ -53,4 +54,5 @@ System dependencies: Rust/Cargo, GTK4 + libadwaita, PipeWire, EGL/OpenGL ES, WPE
 - New or changed domain term: update `GLOSSARY.md`.
 - New architectural decision: add an ADR in `docs/adr/`.
 - New CLI command or keybind: update `docs/CLI.md`. New config key: update `docs/CONFIGURATION.md`.
+- Main window layout or region changes: update `docs/WIREFRAME.md`.
 - New or renamed crate or entry module: update the navigation map in `AGENTS.md`.

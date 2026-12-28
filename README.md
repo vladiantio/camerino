@@ -92,7 +92,7 @@ See [docs/CLI.md](docs/CLI.md) for confirmation rules, exit codes, JSON status f
 
 ## GUI
 
-GTK4/libadwaita interface with Studio Mode Preview/Program panes, Inspector, Audio Mixer, Transitions and Undo/Redo, plus a StatusNotifierItem tray icon and shared Browser audio routing. See [docs/GUI.md](docs/GUI.md).
+GTK4/libadwaita interface with Studio Mode Preview/Program panes, Inspector, Audio Mixer, Transitions and Undo/Redo, plus a StatusNotifierItem tray icon and shared Browser audio routing. See [docs/GUI.md](docs/GUI.md) and the [main window wireframe](docs/WIREFRAME.md).
 
 ## Troubleshooting
 
@@ -107,6 +107,7 @@ Camerino is a Cargo workspace. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 
 - [Configuration](docs/CONFIGURATION.md)
 - [CLI](docs/CLI.md)
 - [GUI](docs/GUI.md)
+- [Main window wireframe](docs/WIREFRAME.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Glossary](GLOSSARY.md)
