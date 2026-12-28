@@ -747,6 +747,12 @@ void camerino_web_load_uri(CamerinoWeb *web, const char *uri)
         webkit_web_view_load_uri(web->view, uri);
 }
 
+void camerino_web_load_html(CamerinoWeb *web, const char *content, const char *base_uri)
+{
+    if (web && web->view && content)
+        webkit_web_view_load_html(web->view, content, base_uri);
+}
+
 void camerino_web_go_back(CamerinoWeb *web)
 {
     if (web && web->view && webkit_web_view_can_go_back(web->view))

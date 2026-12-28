@@ -981,7 +981,7 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         clear_browser_btn.connect_clicked(move |_| {
             let dialog = adw::AlertDialog::builder()
                 .heading("Clear browser data?")
-                .body("Cookies, storage and cache for all Browser Sources will be deleted, and every Browser Source will reload its configured URL. This cannot be undone.")
+                .body("Cookies, storage and cache for all Browser Sources will be deleted, and every Browser Source will reload its configured input. This cannot be undone.")
                 .build();
             dialog.add_response("cancel", "Cancel");
             dialog.add_response("clear", "Clear");

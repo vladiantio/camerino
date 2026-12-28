@@ -119,6 +119,11 @@ extern "C" {
     fn camerino_web_set_muted(web: *mut CamerinoWeb, muted: c_int);
     fn camerino_web_reload(web: *mut CamerinoWeb);
     fn camerino_web_load_uri(web: *mut CamerinoWeb, uri: *const c_char);
+    fn camerino_web_load_html(
+        web: *mut CamerinoWeb,
+        content: *const c_char,
+        base_uri: *const c_char,
+    );
     fn camerino_web_go_back(web: *mut CamerinoWeb);
     fn camerino_web_go_forward(web: *mut CamerinoWeb);
     fn camerino_web_set_focus(web: *mut CamerinoWeb, focused: c_int);
@@ -299,6 +304,14 @@ impl WebView {
         if !self.ptr.is_null() {
             if let Ok(c_uri) = CString::new(uri) {
                 unsafe { camerino_web_load_uri(self.ptr, c_uri.as_ptr()) };
+            }
+        }
+    }
+
+    pub fn load_html(&self, html: &str) {
+        if !self.ptr.is_null() {
+            if let Ok(c_html) = CString::new(html) {
+                unsafe { camerino_web_load_html(self.ptr, c_html.as_ptr(), std::ptr::null()) };
             }
         }
     }

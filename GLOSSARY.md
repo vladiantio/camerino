@@ -75,11 +75,11 @@ A source that plays a prerecorded video file, with play, pause, restart and loop
 _Avoid_: Video source, clip
 
 **Browser**:
-A source that renders a web page with optional custom CSS and JavaScript. Its audio feeds the shared Browser Audio Channel. All Browser Sources share one persistent web session (cookies, storage and cache) and can be controlled through an interaction window opened from the Inspector.
+A source that renders a web page from a URL, a local HTML file or inline HTML code, with optional custom CSS and JavaScript. Its audio feeds the shared Browser Audio Channel. All Browser Sources share one persistent web session (cookies, storage and cache) and can be controlled through an interaction window opened from the Inspector.
 _Avoid_: Web source, webview
 
 **Browser Interaction Window**:
-The non-modal window opened by the Inspector's **Interact** button for a Browser Source. It mirrors the live page and forwards mouse, wheel and keyboard input (including IME text) to the same WPE WebView that renders the Source, so navigation and form input appear immediately in Canvas, Program and Outputs without changing the Profile's configured URL.
+The non-modal window opened by the Inspector's **Interact** button for a Browser Source. It mirrors the live page and forwards mouse, wheel and keyboard input (including IME text) to the same WPE WebView that renders the Source, so navigation and form input appear immediately in Canvas, Program and Outputs without changing the Profile's configured input (URL, HTML file or HTML code).
 _Avoid_: Interact dialog, browser preview
 
 **Microphone / Aux**:

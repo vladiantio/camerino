@@ -257,6 +257,15 @@ pub struct CameraFormat {
     pub fps: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserMode {
+    #[default]
+    Url,
+    File,
+    Html,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SourceKind {
@@ -288,7 +297,13 @@ pub enum SourceKind {
     },
     Browser {
         #[serde(default)]
+        mode: BrowserMode,
+        #[serde(default)]
         url: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        html: String,
         #[serde(default)]
         css: String,
         #[serde(default)]
@@ -3182,7 +3197,10 @@ mod tests {
             .placements
             .push(SourcePlacement::new("src-1", &color_kind, 1920, 1080));
         let browser_kind = SourceKind::Browser {
+            mode: BrowserMode::Url,
             url: "https://example.com".into(),
+            path: String::new(),
+            html: String::new(),
             css: "body { background: transparent; }".into(),
             js: "console.log('hi')".into(),
             transparent: true,
@@ -3653,7 +3671,10 @@ volume = 1.25
     fn browser_source_creates_browser_channel_on_normalize() {
         let mut profile = Profile::default();
         let kind = SourceKind::Browser {
+            mode: BrowserMode::Url,
             url: "https://example.com".into(),
+            path: String::new(),
+            html: String::new(),
             css: String::new(),
             js: String::new(),
             transparent: false,
@@ -3719,10 +3740,59 @@ volume = 1.25
     }
 
     #[test]
+    fn legacy_browser_source_without_mode_defaults_to_url() {
+        let kind: SourceKind = toml::from_str(
+            r#"
+type = "browser"
+url = "https://example.com"
+"#,
+        )
+        .unwrap();
+        match kind {
+            SourceKind::Browser {
+                mode,
+                url,
+                path,
+                html,
+                ..
+            } => {
+                assert_eq!(mode, BrowserMode::Url);
+                assert_eq!(url, "https://example.com");
+                assert!(path.is_empty());
+                assert!(html.is_empty());
+            }
+            _ => panic!("expected browser source"),
+        }
+    }
+
+    #[test]
+    fn browser_modes_roundtrip_with_inactive_fields_preserved() {
+        let kind = SourceKind::Browser {
+            mode: BrowserMode::Html,
+            url: "https://example.com".into(),
+            path: "/tmp/page.html".into(),
+            html: "<h1>Hello</h1>".into(),
+            css: "body {}".into(),
+            js: "console.log(1)".into(),
+            transparent: true,
+            muted: true,
+            base_width: 640,
+            base_height: 360,
+        };
+        let text = toml::to_string(&kind).unwrap();
+        let parsed: SourceKind = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, kind);
+        assert!(text.contains("mode = \"html\""));
+    }
+
+    #[test]
     fn browser_channel_id_avoids_existing_channel_collision() {
         let mut profile = Profile::default();
         let kind = SourceKind::Browser {
+            mode: BrowserMode::Url,
             url: "https://example.com".into(),
+            path: String::new(),
+            html: String::new(),
             css: String::new(),
             js: String::new(),
             transparent: false,

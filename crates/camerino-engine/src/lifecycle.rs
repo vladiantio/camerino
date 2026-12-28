@@ -1,5 +1,36 @@
 use super::*;
 
+fn file_path_uri(expanded: &std::path::Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let raw = expanded.to_string_lossy();
+    let mut uri = String::from("file://");
+    for byte in raw.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(*byte as char);
+            }
+            other => {
+                uri.push('%');
+                uri.push(HEX[(other >> 4) as usize] as char);
+                uri.push(HEX[(other & 0x0f) as usize] as char);
+            }
+        }
+    }
+    uri
+}
+
+fn browser_file_uri(path: &str) -> Result<String, String> {
+    let expanded = camerino_model::config::expand_tilde(path);
+    if !expanded.is_absolute() {
+        return Err(format!("HTML file path must be absolute: {path}"));
+    }
+    if !expanded.is_file() {
+        return Err(format!("HTML file not found: {path}"));
+    }
+    std::fs::File::open(&expanded).map_err(|e| format!("Failed to open HTML file {path}: {e}"))?;
+    Ok(file_path_uri(&expanded))
+}
+
 impl Engine {
     pub fn new(profile: Profile, preview: PreviewConfig) -> Result<Self, String> {
         Self::new_with_clock(profile, preview, system_clock())
@@ -328,24 +359,38 @@ impl Engine {
                 ..
             } => format!("camera:{node_id}:{node_name}:{format:?}"),
             // Muting a browser source is handled live without recreating its web view.
+            // Only the active input mode's content participates in the fingerprint.
             SourceKind::Browser {
+                mode,
                 url,
+                path,
+                html,
                 css,
                 js,
                 transparent,
                 base_width,
                 base_height,
                 ..
-            } => serde_json::to_string(&SourceKind::Browser {
-                url: url.clone(),
-                css: css.clone(),
-                js: js.clone(),
-                transparent: *transparent,
-                muted: false,
-                base_width: *base_width,
-                base_height: *base_height,
-            })
-            .unwrap_or_default(),
+            } => {
+                let (url, path, html) = match mode {
+                    BrowserMode::Url => (url.clone(), String::new(), String::new()),
+                    BrowserMode::File => (String::new(), path.clone(), String::new()),
+                    BrowserMode::Html => (String::new(), String::new(), html.clone()),
+                };
+                serde_json::to_string(&SourceKind::Browser {
+                    mode: *mode,
+                    url,
+                    path,
+                    html,
+                    css: css.clone(),
+                    js: js.clone(),
+                    transparent: *transparent,
+                    muted: false,
+                    base_width: *base_width,
+                    base_height: *base_height,
+                })
+                .unwrap_or_default()
+            }
             _ => serde_json::to_string(kind).unwrap_or_default(),
         }
     }
@@ -549,7 +594,10 @@ impl Engine {
                 }
             }
             SourceKind::Browser {
+                mode,
                 url,
+                path,
+                html,
                 css,
                 js,
                 transparent,
@@ -558,6 +606,35 @@ impl Engine {
                 base_height,
             } => {
                 if self.ensure_web_engine().is_ok() {
+                    let mut initial_url = String::new();
+                    let mut inline_html: Option<&str> = None;
+                    match mode {
+                        BrowserMode::Url => initial_url.push_str(url),
+                        BrowserMode::File => {
+                            let trimmed = path.trim();
+                            if !trimmed.is_empty() {
+                                match browser_file_uri(trimmed) {
+                                    Ok(uri) => initial_url = uri,
+                                    Err(e) => {
+                                        self.emit(EngineEvent::Error(format!(
+                                            "Browser source '{}': {e}",
+                                            src.name
+                                        )));
+                                        let expanded =
+                                            camerino_model::config::expand_tilde(trimmed);
+                                        if expanded.is_absolute() && !expanded.is_dir() {
+                                            initial_url = file_path_uri(&expanded);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        BrowserMode::Html => {
+                            if !html.is_empty() {
+                                inline_html = Some(html.as_str());
+                            }
+                        }
+                    }
                     self.gl.make_current();
                     let w = (*base_width).max(16);
                     let h = (*base_height).max(16);
@@ -585,9 +662,12 @@ impl Engine {
                         user: shared_ptr,
                     };
                     match unsafe {
-                        WebView::new(url, w, h, *transparent, css, js, *muted, callbacks)
+                        WebView::new(&initial_url, w, h, *transparent, css, js, *muted, callbacks)
                     } {
                         Some(view) => {
+                            if let Some(content) = inline_html {
+                                view.load_html(content);
+                            }
                             rt.browser = Some(BrowserRuntime {
                                 view,
                                 shared,
@@ -669,5 +749,30 @@ impl Engine {
             SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } => {}
         }
         rt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_file_uri_encodes_path_and_rejects_missing_or_relative() {
+        let dir = std::env::temp_dir().join(format!("camerino-web-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("my page.html");
+        std::fs::write(&file, "<h1>hi</h1>").unwrap();
+        let uri = browser_file_uri(file.to_str().unwrap()).unwrap();
+        assert!(uri.starts_with("file:///"));
+        assert!(uri.ends_with("/my%20page.html"));
+
+        assert!(browser_file_uri("relative.html")
+            .unwrap_err()
+            .contains("absolute"));
+        let missing = dir.join("missing.html");
+        assert!(browser_file_uri(missing.to_str().unwrap())
+            .unwrap_err()
+            .contains("not found"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1257,7 +1257,10 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             ui.inspector_box.append(&ctrl_row);
         }
         SourceKind::Browser {
+            mode,
             url,
+            path,
+            html,
             css,
             js,
             transparent,
@@ -1266,16 +1269,83 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             base_height,
         } => {
             let grid = helper_grid();
+            let mode_dropdown = gtk4::DropDown::from_strings(&["URL", "HTML file", "HTML code"]);
+            let mode_name = match mode {
+                BrowserMode::Url => "url",
+                BrowserMode::File => "file",
+                BrowserMode::Html => "html",
+            };
+            mode_dropdown.set_selected(match mode {
+                BrowserMode::Url => 0,
+                BrowserMode::File => 1,
+                BrowserMode::Html => 2,
+            });
+            attach_row(&grid, 0, "Input", &mode_dropdown);
+
             let url_entry = gtk4::Entry::new();
             url_entry.set_text(url);
             url_entry.set_placeholder_text(Some("https://example.com"));
-            attach_row(&grid, 0, "URL", &url_entry);
+            let url_page = helper_grid();
+            attach_row(&url_page, 0, "URL", &url_entry);
+
+            let path_entry = gtk4::Entry::new();
+            path_entry.set_text(path);
+            path_entry.set_placeholder_text(Some("/path/to/page.html"));
+            path_entry.set_hexpand(true);
+            let choose_html_btn = gtk4::Button::with_label("Choose HTML file…");
+            let file_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            file_row.set_hexpand(true);
+            file_row.append(&path_entry);
+            file_row.append(&choose_html_btn);
+            let file_page = helper_grid();
+            attach_row(&file_page, 0, "HTML file", &file_row);
+
+            let html_view = gtk4::TextView::new();
+            html_view.buffer().set_text(html);
+            let html_scroll = gtk4::ScrolledWindow::new();
+            html_scroll.set_min_content_height(120);
+            html_scroll.set_hexpand(true);
+            html_scroll.set_child(Some(&html_view));
+            let html_page = helper_grid();
+            attach_row(&html_page, 0, "HTML code", &html_scroll);
+
+            let input_stack = gtk4::Stack::new();
+            input_stack.set_hhomogeneous(false);
+            input_stack.set_vhomogeneous(false);
+            input_stack.set_hexpand(true);
+            input_stack.add_named(&url_page, Some("url"));
+            input_stack.add_named(&file_page, Some("file"));
+            input_stack.add_named(&html_page, Some("html"));
+            input_stack.set_visible_child_name(mode_name);
+            grid.attach(&input_stack, 0, 1, 2, 1);
+            {
+                let stack = input_stack.clone();
+                mode_dropdown.connect_selected_notify(move |dropdown| {
+                    let name = match dropdown.selected() {
+                        0 => "url",
+                        1 => "file",
+                        _ => "html",
+                    };
+                    stack.set_visible_child_name(name);
+                });
+            }
+            {
+                let app_rc = app_rc.clone();
+                let path_entry = path_entry.clone();
+                choose_html_btn.connect_clicked(move |_| {
+                    let entry = path_entry.clone();
+                    choose_html_file(&app_rc, "Choose HTML file", move |path| {
+                        entry.set_text(&path.to_string_lossy());
+                    });
+                });
+            }
+
             let bw = spin_new(16.0, 7680.0, 16.0, 0);
             bw.set_value(*base_width as f64);
-            attach_row(&grid, 1, "Page width", &bw);
+            attach_row(&grid, 2, "Page width", &bw);
             let bh = spin_new(16.0, 4320.0, 16.0, 0);
             bh.set_value(*base_height as f64);
-            attach_row(&grid, 2, "Page height", &bh);
+            attach_row(&grid, 3, "Page height", &bh);
             let css_label = gtk4::Label::new(Some("Custom CSS"));
             css_label.set_xalign(0.0);
             css_label.add_css_class("dim-label");
@@ -1323,7 +1393,21 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 let app_rc = app_rc.clone();
                 let id = id.clone();
                 apply_btn.connect_clicked(move |_| {
-                    let url = url_entry.text().to_string();
+                    let mode = match mode_dropdown.selected() {
+                        0 => BrowserMode::Url,
+                        1 => BrowserMode::File,
+                        _ => BrowserMode::Html,
+                    };
+                    let url_text = url_entry.text().to_string();
+                    let path_text = path_entry.text().to_string();
+                    let html_text = html_view
+                        .buffer()
+                        .text(
+                            &html_view.buffer().start_iter(),
+                            &html_view.buffer().end_iter(),
+                            false,
+                        )
+                        .to_string();
                     let css = css_view
                         .buffer()
                         .text(
@@ -1346,8 +1430,22 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                     let muted = mute_switch.is_active();
                     let mut app = app_rc.borrow_mut();
                     if let Some(src) = app.profile.source_mut(&id) {
+                        let (mut saved_url, mut saved_path, mut saved_html) = match &src.kind {
+                            SourceKind::Browser {
+                                url, path, html, ..
+                            } => (url.clone(), path.clone(), html.clone()),
+                            _ => (String::new(), String::new(), String::new()),
+                        };
+                        match mode {
+                            BrowserMode::Url => saved_url = url_text,
+                            BrowserMode::File => saved_path = path_text,
+                            BrowserMode::Html => saved_html = html_text,
+                        }
                         src.kind = SourceKind::Browser {
-                            url: url.clone(),
+                            mode,
+                            url: saved_url,
+                            path: saved_path,
+                            html: saved_html,
                             css: css.clone(),
                             js: js.clone(),
                             transparent,

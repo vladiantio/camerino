@@ -32,8 +32,8 @@ use camerino_contracts::output::{OutputBackend, OutputKind};
 use camerino_model::bounds;
 use camerino_model::config::YuvConversionSpec;
 use camerino_model::config::{
-    AudioChannelKind, CanvasConfig, PreviewConfig, Profile, RecordingConfig, SceneConfig,
-    ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
+    AudioChannelKind, BrowserMode, CanvasConfig, PreviewConfig, Profile, RecordingConfig,
+    SceneConfig, ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
 };
 use camerino_output::backend::RealOutputBackend;
 use camerino_render::gl::{

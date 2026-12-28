@@ -1,0 +1,7 @@
+# Browser source input modes
+
+Browser Sources gain a `mode` field (`url`, `file` or `html`, default `url`) stored in the Profile alongside `url`, `path` and `html`, so the same Source can load a remote or local URL, a local HTML file or inline HTML code. Profiles without `mode` load in URL mode with their existing `url` unchanged, and the Inspector's **Input** selector shows only the field for the active mode while **Apply** preserves the values of inactive modes.
+
+`url` loads the configured URI with `webkit_web_view_load_uri`, `path` expands `~`, rejects relative paths and missing or unreadable files with a visible error, and loads an absolute path as a percent-encoded `file://` URI so relative assets resolve next to the file and Reload re-reads it from disk, and `html` uses `webkit_web_view_load_html` with no base URI. Empty input loads `about:blank`. Custom CSS/JS, transparent background, page size, mute, Reload, Interact and **Clear browser data…** behave the same in all modes; the runtime fingerprint depends only on the active mode's content plus the common settings.
+
+Considered alternatives were sniffing the content of a single URL field (ambiguous between HTML code, file paths and URLs), adding a base URI field for inline HTML (extra state that file mode already covers), storing the HTML file contents in the Profile (stale copy on disk) and reading the file in Rust before `load_html` (duplicates WebKit's loading and error handling). `docs/GUI.md`, `docs/WIREFRAME.md` and `docs/CONFIGURATION.md` describe the resulting behavior.

@@ -31,11 +31,11 @@ use camerino_host::ipc::Response;
 use camerino_host::secrets;
 use camerino_model::bounds;
 use camerino_model::config::{
-    self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, CameraFormat, ColorRange,
-    ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput,
-    EncoderPreset, EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign,
-    ScaleFilter, ShadowConfig, ShadowKind, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign,
-    WindowClose, MAX_X264_THREADS,
+    self, lookahead_bounds, max_b_frames, AudioChannelKind, BoundsMode, BrowserMode, CameraFormat,
+    ColorRange, ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass,
+    EncoderOutput, EncoderPreset, EncoderProfile, EncoderTune, FilterConfig, GlobalConfig,
+    HorizontalAlign, ScaleFilter, ShadowConfig, ShadowKind, SourceKind, SourcePlacement,
+    StrokeAlign, VerticalAlign, WindowClose, MAX_X264_THREADS,
 };
 use camerino_model::snapping::ResizeHandle;
 use gtk4::prelude::*;
@@ -571,6 +571,30 @@ fn choose_file<F: Fn(PathBuf) + 'static>(app_rc: &Rc<RefCell<App>>, title: &str,
         return;
     };
     let dialog = gtk4::FileDialog::builder().title(title).modal(true).build();
+    dialog.open(Some(&parent), None::<&gio::Cancellable>, move |res| {
+        if let Ok(file) = res {
+            if let Some(path) = file.path() {
+                cb(path);
+            }
+        }
+    });
+}
+
+fn choose_html_file<F: Fn(PathBuf) + 'static>(app_rc: &Rc<RefCell<App>>, title: &str, cb: F) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let filter = gtk4::FileFilter::new();
+    filter.set_name(Some("HTML files"));
+    filter.add_suffix("html");
+    filter.add_suffix("htm");
+    let filters = gio::ListStore::new::<gtk4::FileFilter>();
+    filters.append(&filter);
+    let dialog = gtk4::FileDialog::builder()
+        .title(title)
+        .modal(true)
+        .filters(&filters)
+        .build();
     dialog.open(Some(&parent), None::<&gio::Cancellable>, move |res| {
         if let Ok(file) = res {
             if let Some(path) = file.path() {
@@ -2201,7 +2225,10 @@ fn add_source_by_index(app_rc: &Rc<RefCell<App>>, idx: usize) -> Result<(), Stri
         ),
         7 => (
             SourceKind::Browser {
+                mode: BrowserMode::Url,
                 url: String::new(),
+                path: String::new(),
+                html: String::new(),
                 css: String::new(),
                 js: String::new(),
                 transparent: false,
