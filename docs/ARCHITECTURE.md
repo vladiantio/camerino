@@ -34,10 +34,10 @@ crates/
   camerino-host/               application core (no GTK): App state, profile/secret/
                                IPC, tray, metrics, notifications, GuiBridge trait
   camerino-gui/                GTK4/libadwaita window, editor, inspector, mixer,
-                               dialogs, preview presentation (preview_snap) and
-                               GTK Application/MainLoop/confirmation dialogs;
-                               lib.rs facade + lists/editing/inspector/camera/
-                               dialogs/preview modules
+                               dialogs, preview presentation (preview_snap), Browser
+                               interaction windows and GTK Application/MainLoop/
+                               confirmation dialogs; lib.rs facade + lists/editing/
+                               inspector/camera/dialogs/preview/browser modules
   camerino-app/                binary crate `camerino`: main.rs CLI parsing and
                                composition root wiring.rs (GTK runtime, GuiBridge
                                install and main-loop driving)
@@ -58,7 +58,7 @@ The binary name stays `camerino`; only the package location changes (`cargo inst
 | `camerino-capture` | Portal ScreenCast sessions, PipeWire and V4L2 capture producing frames | Scene composition, audio mixing, encoding |
 | `camerino-audio` | Audio capture/monitoring, mixer thread, gate/compressor/RNNoise filters | Video, scenes, profile storage |
 | `camerino-output` | Video/audio encoders, FLV/MP4 muxing, RTMP transport, recording/stream sinks | UI, scenes, capture, profile storage |
-| `camerino-web` | WPE WebKit platform shim and browser source frame delivery | Engine orchestration, outputs |
+| `camerino-web` | WPE WebKit platform shim: Browser frame delivery, input/IME events, WPEClipboard bridge, native page-dialog signals and persistent shared WebKit network session | Engine orchestration, outputs, GTK widgets |
 | `camerino-engine` | Scene graph runtime, transitions, media/stinger playback, tick scheduling, output session orchestration | GTK widgets, host state, IPC/CLI, profile persistence policy |
 | `camerino-host` | `App` state and profile actions, IPC server, tray, metrics/status formatting, secrets adapter, notifications, `GuiBridge` trait | GTK/GLib/libadwaita types, concrete GUI widgets; it talks to the GUI only through `GuiBridge` |
 | `camerino-gui` | GTK4/libadwaita window, canvas editor, inspector, mixer, dialogs, preview presentation, GTK `Application`/`MainLoop` runtime and confirmation dialogs; owns concrete `Ui` state | Composition wiring, backend construction, file persistence details |

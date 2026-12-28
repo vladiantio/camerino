@@ -2102,6 +2102,35 @@ pub fn global_config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+/// Persistent user data directory for the shared Browser session (cookies,
+/// localStorage, IndexedDB, service workers, cache).
+pub fn browser_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("camerino").join("browser");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("camerino")
+        .join("browser")
+}
+
+pub fn browser_cache_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_CACHE_HOME") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("camerino").join("browser");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home)
+        .join(".cache")
+        .join("camerino")
+        .join("browser")
+}
+
 pub fn profiles_dir() -> PathBuf {
     config_dir().join("profiles")
 }

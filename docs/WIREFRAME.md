@@ -249,8 +249,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   Bottom), `Scaling filter`, `Fill` (Enabled, Color), `Stroke` (Enabled, Color, Width,
   Alignment), `Corners` (Radius), `Shadows` (list plus `Add shadow`), and type-specific settings
   (Image/video path and picker buttons, Media transport and Loop, Browser URL/page size/CSS/JS/
-  transparent background/Mute audio/Apply/Reload, Monitor/Window pickers, Camera selector,
-  summary and `Camera Settings…`).
+  transparent background/Mute audio/Apply/Reload/Interact, Monitor/Window pickers, Camera
+  selector, summary and `Camera Settings…`).
 - Controls for disabled effects are insensitive while keeping their values; confirming a color
   in the picker is one Undo Step, valid hex applies live, invalid hex shows an error without
   changing the value.
@@ -354,10 +354,19 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - **Scene name dialogs**: add (`Scene N`), duplicate (`<name> N`), rename; validation errors
   stay inline.
 - **Preferences**: preview box/FPS, snapping, encoders, shared output color, Recording,
-  Streaming, tray, and other profile/global options.
+  Streaming, tray, **Browser** (shared persistent session directory and **Clear browser
+  data…** with destructive confirmation), and other profile/global options.
+- **Browser interaction window** (`Interact` in the Browser Inspector): independent resizable
+  window titled `Interact — <source name>`, no toolbar, live page fitted with neutral
+  letterbox bands over a checkerboard backdrop for transparent pages; one window per Browser
+  Source, reopened by pressing `Interact` again and closed on Source removal or Profile
+  switch.
+- **Browser page dialogs**: native modal GTK dialogs for `alert`/`confirm`/`prompt`,
+  before-unload confirmation, HTTP authentication (username/password) and `<input
+  type="file">` selection.
 - **Stinger…**, **Camera Settings…**, **Audio Filters** (per-channel filter list), preview
   disabled controls, and confirmation dialogs (Quit with active Outputs, Stream start/stop
-  confirmation).
+  confirmation, Clear browser data).
 - **Tray icon** (StatusNotifierItem): Open, Start/Stop Recording, Start/Stop Streaming, Quit —
   outside the main window.
 

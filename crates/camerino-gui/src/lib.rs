@@ -1,3 +1,4 @@
+mod browser;
 mod camera;
 mod dialogs;
 mod editing;
@@ -6,6 +7,8 @@ mod lists;
 mod preview;
 mod preview_snap;
 
+pub use browser::tick_browser;
+use browser::*;
 use camera::*;
 use dialogs::*;
 use editing::*;
@@ -577,6 +580,39 @@ fn choose_file<F: Fn(PathBuf) + 'static>(app_rc: &Rc<RefCell<App>>, title: &str,
     });
 }
 
+fn choose_folder<F: Fn(PathBuf) + 'static>(
+    app_rc: &Rc<RefCell<App>>,
+    title: &str,
+    initial: Option<PathBuf>,
+    cb: F,
+) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let dialog = gtk4::FileDialog::builder().title(title).modal(true).build();
+    if let Some(folder) = initial {
+        dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+    }
+    dialog.select_folder(Some(&parent), None::<&gio::Cancellable>, move |res| {
+        if let Ok(folder) = res {
+            if let Some(path) = folder.path() {
+                cb(path);
+            }
+        }
+    });
+}
+
+fn nearest_existing_dir(mut path: PathBuf) -> Option<PathBuf> {
+    loop {
+        if path.is_dir() {
+            return Some(path);
+        }
+        if !path.pop() {
+            return None;
+        }
+    }
+}
+
 fn prompt_text<F: Fn(String) + 'static>(
     app_rc: &Rc<RefCell<App>>,
     title: &str,
@@ -713,6 +749,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
              .status-icon.streaming { color: #9141ac; }\n\
              .status-icon.reconnecting { color: #e5a50a; }\n\
              .field-error { color: #e01b24; }\n\
+             .browser-interact-picture { background-color: #202020; }\n\
              .source-row-button { min-height: 0; min-width: 0; padding: 4px; }\n\
              .mixer-row-button { min-height: 0; min-width: 0; padding: 4px; }",
         );

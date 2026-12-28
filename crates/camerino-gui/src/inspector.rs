@@ -1312,8 +1312,12 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             let apply_btn = gtk4::Button::with_label("Apply");
             apply_btn.add_css_class("suggested-action");
             let reload_btn = gtk4::Button::with_label("Reload");
+            let interact_btn = gtk4::Button::with_label("Interact");
+            interact_btn
+                .set_tooltip_text(Some("Open an interactive window for this Browser Source"));
             btn_row.append(&apply_btn);
             btn_row.append(&reload_btn);
+            btn_row.append(&interact_btn);
 
             {
                 let app_rc = app_rc.clone();
@@ -1361,6 +1365,13 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 let id = id.clone();
                 reload_btn.connect_clicked(move |_| {
                     app_rc.borrow_mut().engine.browser_reload(&id);
+                });
+            }
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                interact_btn.connect_clicked(move |_| {
+                    open_browser_interaction(&app_rc, &id);
                 });
             }
             ui.inspector_box.append(&grid);

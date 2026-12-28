@@ -63,6 +63,7 @@ pub fn run_server(show_gui: bool, started_headless: bool) -> i32 {
             next_preview.set(next);
             camerino_gui::tick_preview(&app_rc_timer);
         }
+        camerino_gui::tick_browser(&app_rc_timer);
         if now >= next_tick.get() {
             let fps = { app_rc_timer.borrow().profile.canvas.fps.max(1) };
             let period = Duration::from_secs_f64(1.0 / fps as f64);

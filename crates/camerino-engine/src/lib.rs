@@ -1,3 +1,4 @@
+mod browser;
 mod fps;
 mod lifecycle;
 pub mod media;
@@ -8,6 +9,14 @@ mod sources;
 pub mod stinger;
 pub mod streaming;
 pub mod transitions;
+
+pub use browser::{
+    BrowserScriptDialogKind, BrowserUiEvent, BROWSER_MODIFIER_ALT, BROWSER_MODIFIER_CAPS_LOCK,
+    BROWSER_MODIFIER_CONTROL, BROWSER_MODIFIER_META, BROWSER_MODIFIER_POINTER_BUTTON1,
+    BROWSER_MODIFIER_POINTER_BUTTON2, BROWSER_MODIFIER_POINTER_BUTTON3,
+    BROWSER_MODIFIER_POINTER_BUTTON4, BROWSER_MODIFIER_POINTER_BUTTON5, BROWSER_MODIFIER_SHIFT,
+    BROWSER_POINTER_ENTER, BROWSER_POINTER_LEAVE, BROWSER_POINTER_MOVE,
+};
 
 use crate::media::MediaRuntime;
 use crate::stinger::StingerRuntime;
@@ -121,6 +130,28 @@ impl ActiveTransition {
     }
 }
 
+enum BrowserWebEvent {
+    Cursor(Option<String>),
+    ScriptDialog {
+        id: i32,
+        kind: BrowserScriptDialogKind,
+        message: String,
+        default_text: String,
+    },
+    Auth {
+        id: i32,
+        host: String,
+        port: u16,
+        realm: String,
+        is_proxy: bool,
+        retry: bool,
+    },
+    FileChooser {
+        id: i32,
+        multiple: bool,
+    },
+}
+
 struct BrowserShared {
     target: GlTarget,
     gl: Rc<GlEngine>,
@@ -130,6 +161,7 @@ struct BrowserShared {
     width: u32,
     height: u32,
     seq: u64,
+    events: Vec<BrowserWebEvent>,
 }
 
 impl Drop for BrowserShared {
@@ -691,6 +723,10 @@ pub struct Engine {
     preview_dirty: bool,
     program_target_fresh: bool,
     browser_seen: HashMap<String, u64>,
+    browser_interactions: HashMap<String, crate::browser::BrowserInteraction>,
+    browser_clipboard_text: Option<String>,
+    browser_clear_in_progress: bool,
+    browser_data_cleared_notice: bool,
     output_fps: crate::fps::OutputFps,
     yuv_converters: HashMap<YuvConversionSpec, YuvFrameConverter>,
     gl: Rc<GlEngine>,
@@ -961,7 +997,7 @@ impl Engine {
         }
     }
 
-    pub fn browser_reload(&mut self, source_id: &str) {
+    pub fn browser_reload(&self, source_id: &str) {
         if let Some(b) = self
             .sources
             .get(source_id)
@@ -973,6 +1009,7 @@ impl Engine {
 
     pub fn tick(&mut self, now: Instant) {
         self.last_tick = now;
+        self.poll_browser_clear_data();
         self.poll_recording_error();
         self.poll_portal();
         self.poll_stream(now);

@@ -544,10 +544,37 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_title.set_xalign(0.0);
     content.append(&rec_title);
     let rec_grid = helper_grid();
+    let default_dir = config::recording_directory(&profile.recording);
+    let dir_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let dir_entry = gtk4::Entry::new();
     dir_entry.set_text(&profile.recording.directory);
     dir_entry.set_placeholder_text(Some("~/Videos/camerino"));
-    attach_row(&rec_grid, 0, "Directory", &dir_entry);
+    dir_entry.set_hexpand(true);
+    let dir_btn = gtk4::Button::with_label("Browse…");
+    {
+        let app_rc = app_rc.clone();
+        let dir_entry = dir_entry.clone();
+        dir_btn.connect_clicked(move |_| {
+            let text = dir_entry.text().to_string();
+            let trimmed = text.trim();
+            let entry_path = if trimmed.is_empty() {
+                None
+            } else {
+                let path = config::expand_tilde(trimmed);
+                path.is_dir().then_some(path)
+            };
+            let initial = entry_path
+                .or_else(|| default_dir.is_dir().then(|| default_dir.clone()))
+                .or_else(|| nearest_existing_dir(default_dir.clone()));
+            let target = dir_entry.clone();
+            choose_folder(&app_rc, "Choose recording folder", initial, move |path| {
+                target.set_text(&path.to_string_lossy());
+            });
+        });
+    }
+    dir_row.append(&dir_entry);
+    dir_row.append(&dir_btn);
+    attach_row(&rec_grid, 0, "Directory", &dir_row);
     let pattern_entry = gtk4::Entry::new();
     pattern_entry.set_text(&profile.recording.filename_pattern);
     attach_row(&rec_grid, 1, "Filename pattern", &pattern_entry);
@@ -921,6 +948,67 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     confirm_stop_row.append(&cstop_switch);
     glob_grid.attach(&confirm_stop_row, 0, 4, 2, 1);
     content.append(&glob_grid);
+
+    // Browser (global shared session)
+    let browser_title = gtk4::Label::new(Some("Browser"));
+    browser_title.add_css_class("heading");
+    browser_title.set_xalign(0.0);
+    content.append(&browser_title);
+    let browser_grid = helper_grid();
+    let browser_note = gtk4::Label::new(Some(&format!(
+        "Persistent session shared by all Browser Sources and profiles (cookies, storage and cache in {}).",
+        config::browser_data_dir().display()
+    )));
+    browser_note.set_xalign(0.0);
+    browser_note.set_hexpand(true);
+    browser_note.set_wrap(true);
+    browser_note.add_css_class("dim-label");
+    browser_grid.attach(&browser_note, 0, 0, 2, 1);
+    let clear_browser_btn = gtk4::Button::with_label("Clear browser data…");
+    clear_browser_btn.add_css_class("destructive-action");
+    clear_browser_btn.set_halign(gtk4::Align::Start);
+    browser_grid.attach(&clear_browser_btn, 0, 1, 2, 1);
+    let browser_msg = gtk4::Label::new(None);
+    browser_msg.set_xalign(0.0);
+    browser_msg.set_hexpand(true);
+    browser_msg.set_wrap(true);
+    browser_msg.add_css_class("dim-label");
+    browser_grid.attach(&browser_msg, 0, 2, 2, 1);
+    {
+        let app_rc = app_rc.clone();
+        let window = window.clone();
+        let browser_msg = browser_msg.clone();
+        clear_browser_btn.connect_clicked(move |_| {
+            let dialog = adw::AlertDialog::builder()
+                .heading("Clear browser data?")
+                .body("Cookies, storage and cache for all Browser Sources will be deleted, and every Browser Source will reload its configured URL. This cannot be undone.")
+                .build();
+            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("clear", "Clear");
+            dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            let app_rc = app_rc.clone();
+            let browser_msg = browser_msg.clone();
+            dialog.choose(
+                Some(&window),
+                None::<&gio::Cancellable>,
+                move |choice| {
+                    if choice.as_str() != "clear" {
+                        return;
+                    }
+                    let res = app_rc.borrow_mut().engine.start_clear_browser_data();
+                    match res {
+                        Ok(()) => browser_msg.set_text("Clearing browser data…"),
+                        Err(e) => {
+                            browser_msg.set_text(&format!("Failed to clear browser data: {e}"));
+                        }
+                    }
+                },
+            );
+        });
+    }
+    content.append(&browser_grid);
 
     scroller.set_child(Some(&content));
     root_box.append(&scroller);

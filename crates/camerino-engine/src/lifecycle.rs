@@ -89,6 +89,10 @@ impl Engine {
             preview_dirty: true,
             program_target_fresh: false,
             browser_seen: HashMap::new(),
+            browser_interactions: HashMap::new(),
+            browser_clipboard_text: None,
+            browser_clear_in_progress: false,
+            browser_data_cleared_notice: false,
             output_fps: crate::fps::OutputFps::default(),
             yuv_converters: HashMap::new(),
             gl,
@@ -125,8 +129,15 @@ impl Engine {
 
     pub fn ensure_web_engine(&mut self) -> Result<(), String> {
         if self.web_engine.is_none() {
-            match WebEngine::init(self.gl.gl_access()) {
-                Ok(engine) => self.web_engine = Some(engine),
+            let data_dir = camerino_model::config::browser_data_dir();
+            let cache_dir = camerino_model::config::browser_cache_dir();
+            match WebEngine::init(self.gl.gl_access(), &data_dir, &cache_dir) {
+                Ok(engine) => {
+                    if let Some(text) = self.browser_clipboard_text.as_deref() {
+                        engine.set_clipboard_text(text);
+                    }
+                    self.web_engine = Some(engine);
+                }
                 Err(e) => {
                     self.emit(EngineEvent::Error(e.clone()));
                     return Err(e);
@@ -341,6 +352,8 @@ impl Engine {
 
     pub fn reset_for_profile(&mut self, profile: &Profile) {
         self.cancel_transition();
+        self.browser_interactions.clear();
+        self.browser_seen.clear();
         let ids: Vec<String> = self.sources.keys().cloned().collect();
         for id in ids {
             if let Some(rt) = self.sources.remove(&id) {
@@ -377,6 +390,8 @@ impl Engine {
             if let Some(rt) = self.sources.remove(&id) {
                 self.drop_runtime(rt);
             }
+            self.browser_interactions.remove(&id);
+            self.browser_seen.remove(&id);
         }
 
         for src in all_sources {
@@ -388,6 +403,10 @@ impl Engine {
             if needs_create {
                 if let Some(old) = self.sources.remove(&src.id) {
                     self.drop_runtime(old);
+                }
+                if matches!(src.kind, SourceKind::Browser { .. }) {
+                    self.browser_interactions.remove(&src.id);
+                    self.browser_seen.remove(&src.id);
                 }
                 let rt = self.create_runtime(src, profile, fp);
                 self.sources.insert(src.id.clone(), rt);
@@ -543,6 +562,8 @@ impl Engine {
                     let w = (*base_width).max(16);
                     let h = (*base_height).max(16);
                     let target = self.gl.target_new(w, h);
+                    self.gl.bind_target(Some(&target));
+                    self.gl.clear(0.0, 0.0, 0.0, 0.0);
                     let shared = Rc::new(RefCell::new(BrowserShared {
                         target,
                         gl: self.gl.clone(),
@@ -552,20 +573,19 @@ impl Engine {
                         width: w,
                         height: h,
                         seq: 0,
+                        events: Vec::new(),
                     }));
                     let shared_ptr = Rc::as_ptr(&shared) as *mut c_void;
+                    let callbacks = camerino_web::WebCallbacks {
+                        frame: Some(browser_frame_callback),
+                        cursor: Some(crate::browser::browser_cursor_callback),
+                        script_dialog: Some(crate::browser::browser_script_dialog_callback),
+                        auth: Some(crate::browser::browser_auth_callback),
+                        file_chooser: Some(crate::browser::browser_file_chooser_callback),
+                        user: shared_ptr,
+                    };
                     match unsafe {
-                        WebView::new(
-                            url,
-                            w,
-                            h,
-                            *transparent,
-                            css,
-                            js,
-                            *muted,
-                            browser_frame_callback,
-                            shared_ptr,
-                        )
+                        WebView::new(url, w, h, *transparent, css, js, *muted, callbacks)
                     } {
                         Some(view) => {
                             rt.browser = Some(BrowserRuntime {
