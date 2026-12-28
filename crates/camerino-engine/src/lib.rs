@@ -34,6 +34,7 @@ use camerino_model::config::YuvConversionSpec;
 use camerino_model::config::{
     AudioChannelKind, BrowserMode, CanvasConfig, PreviewConfig, Profile, RecordingConfig,
     SceneConfig, ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
+    VideoFilterConfig,
 };
 use camerino_output::backend::RealOutputBackend;
 use camerino_render::gl::{
@@ -688,6 +689,30 @@ impl PreviewDmabufRing {
     }
 }
 
+#[derive(Default)]
+struct FilterScratch {
+    a: Option<GlTarget>,
+    b: Option<GlTarget>,
+}
+
+impl FilterScratch {
+    fn ensure(&mut self, gl: &GlEngine, w: u32, h: u32) -> Option<(&GlTarget, &GlTarget)> {
+        let w = w.max(1);
+        let h = h.max(1);
+        if self.a.is_none() {
+            self.a = Some(gl.target_new(w, h));
+        }
+        if self.b.is_none() {
+            self.b = Some(gl.target_new(w, h));
+        }
+        let a = self.a.as_mut()?;
+        a.resize(w, h);
+        let b = self.b.as_mut()?;
+        b.resize(w, h);
+        Some((self.a.as_ref()?, self.b.as_ref()?))
+    }
+}
+
 pub struct Engine {
     pub profile: Profile,
     preview_config: PreviewConfig,
@@ -729,6 +754,7 @@ pub struct Engine {
     browser_data_cleared_notice: bool,
     output_fps: crate::fps::OutputFps,
     yuv_converters: HashMap<YuvConversionSpec, YuvFrameConverter>,
+    filter_scratch: RefCell<FilterScratch>,
     gl: Rc<GlEngine>,
 }
 

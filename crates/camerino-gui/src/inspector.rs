@@ -977,6 +977,17 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     }
     ui.inspector_box.append(&add_shadow);
 
+    let filters_btn = gtk4::Button::with_label("Filters…");
+    filters_btn.set_halign(gtk4::Align::Start);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        filters_btn.connect_clicked(move |_| {
+            open_video_filters_dialog(&app_rc, &id);
+        });
+    }
+    ui.inspector_box.append(&filters_btn);
+
     let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
     ui.inspector_box.append(&sep);
 

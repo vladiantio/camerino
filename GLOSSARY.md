@@ -18,7 +18,7 @@ A reusable element defined in a Profile, shared by every Source Placement that r
 _Avoid_: Input, audio source (for visual elements)
 
 **Source Placement**:
-The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility, lock, bounds, scaling filter, fill, stroke, corner radius and layer order.
+The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility, lock, bounds, scaling filter, fill, stroke, corner radius, shadows, video filters and layer order.
 _Avoid_: Scene item, source instance, clone
 
 **Scaling Filter**:
@@ -48,6 +48,10 @@ _Avoid_: border radius, rounding
 **Shadow**:
 An optional effect of a Source Placement that paints an analytic rounded-rectangle shadow outside or inside its silhouette (the Placement Frame when Stroke is enabled or Fill applies and is enabled, otherwise the visible content rectangle), following Corner Radius and multiplied by the Placement's Opacity. Each Shadow has a type (Outer, painted behind Fill and content; Inner, painted over Fill and content but below Stroke), color, offset, blur, spread and enabled state. A Source Placement can stack any number of Shadows in list order, with Outer Shadows and Inner Shadows each painted from bottom to top in that order; disabling one keeps its values. Shadows render in Preview, Program, Transitions and Outputs without affecting Lock, hit-testing, the selection overlay, snapping or geometry.
 _Avoid_: shadow filter, glow
+
+**Video Filter**:
+A processing stage inside a Source Placement that transforms the Source's content before crop, Bounds, scaling, opacity, Fill, Stroke, Corners and Shadows, at the Source's native texture resolution. Types: Color Correction, Chroma Key and Blur; each filter can be enabled, disabled and reordered in the Placement's ordered chain. Filters are stored per Placement, so duplicating a Scene copies them while adding an existing Source to another Scene starts a new empty chain.
+_Avoid_: Effect, source filter, Shadow
 
 **Snapping**:
 The canvas editing aid that aligns a dragged or resized Source Placement to the edges and center of the Canvas and to the edges and centers of other visible Source Placements, within a configurable screen-pixel threshold. Controlled by the global `[snapping]` settings and inverted temporarily by holding `Ctrl` during a drag; it does not affect inspector fields.

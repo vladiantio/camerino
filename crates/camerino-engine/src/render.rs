@@ -652,6 +652,83 @@ impl Engine {
         }
     }
 
+    fn with_filtered_source<R>(
+        &self,
+        texture: u32,
+        flags: c_int,
+        width: u32,
+        height: u32,
+        filters: &[VideoFilterConfig],
+        draw: impl FnOnce(&GlTarget) -> R,
+    ) -> Option<R> {
+        if !filters.iter().any(|filter| filter.is_enabled()) {
+            return None;
+        }
+        let mut scratch = self.filter_scratch.borrow_mut();
+        let (a, b) = scratch.ensure(&self.gl, width, height)?;
+        self.gl.filter_normalize(a, texture, flags);
+        let mut current_is_a = true;
+        for filter in filters {
+            if !filter.is_enabled() {
+                continue;
+            }
+            let (src, dst) = if current_is_a { (a, b) } else { (b, a) };
+            match filter {
+                VideoFilterConfig::ColorCorrection {
+                    brightness,
+                    contrast,
+                    saturation,
+                    hue,
+                    gamma,
+                    ..
+                } => {
+                    self.gl.filter_color_correction(
+                        dst,
+                        src,
+                        *brightness,
+                        *contrast,
+                        *saturation,
+                        *hue,
+                        *gamma,
+                    );
+                    current_is_a = !current_is_a;
+                }
+                VideoFilterConfig::ChromaKey {
+                    color,
+                    similarity,
+                    smoothness,
+                    spill,
+                    ..
+                } => {
+                    let [r, g, b, _] = color_to_rgb(color);
+                    self.gl.filter_chroma_key(
+                        dst,
+                        src,
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        *similarity,
+                        *smoothness,
+                        *spill,
+                    );
+                    current_is_a = !current_is_a;
+                }
+                VideoFilterConfig::Blur { radius, .. } => {
+                    if !radius.is_finite() || *radius <= 0.0 {
+                        continue;
+                    }
+                    self.gl.filter_blur(dst, src, *radius, false);
+                    current_is_a = !current_is_a;
+                    let (src2, dst2) = if current_is_a { (a, b) } else { (b, a) };
+                    self.gl.filter_blur(dst2, src2, *radius, true);
+                    current_is_a = !current_is_a;
+                }
+            }
+        }
+        let result = if current_is_a { a } else { b };
+        Some(draw(result))
+    }
+
     pub(crate) fn render_scene(&self, scene: &SceneConfig, target: &GlTarget, scale: f32) {
         self.gl.bind_target(Some(target));
         self.gl.clear(0.0, 0.0, 0.0, 1.0);
@@ -726,49 +803,91 @@ impl Engine {
                                 let visible = geometry.visible;
                                 let radius =
                                     bounds::clamped_corner_radius(placement.corner_radius, visible);
-                                if solid && placement.bounds_mode.is_active() {
-                                    // Solid Color is a uniform 1x1 texture; bounds geometry uses
-                                    // the stored Auto size as its reference aspect, while the draw
-                                    // samples the full 1x1 texture into the computed rectangle.
-                                    self.gl.draw_texture_filtered(
-                                        target,
-                                        *texture,
-                                        1.0,
-                                        1.0,
-                                        visible.x,
-                                        visible.y,
-                                        visible.w,
-                                        visible.h,
-                                        radius,
-                                        0.0,
-                                        0.0,
-                                        0.0,
-                                        0.0,
-                                        opacity,
-                                        *flags,
-                                        scale,
-                                        placement.scale_filter,
-                                    );
+                                // Solid Color is a uniform 1x1 texture; bounds geometry uses
+                                // the stored Auto size as its reference aspect, while the draw
+                                // samples the full 1x1 texture into the computed rectangle.
+                                let zero_crops = solid && placement.bounds_mode.is_active();
+                                let (crop_l, crop_t, crop_r, crop_b) = if zero_crops {
+                                    (0.0, 0.0, 0.0, 0.0)
                                 } else {
-                                    self.gl.draw_texture_filtered(
-                                        target,
-                                        *texture,
-                                        *width as f32,
-                                        *height as f32,
-                                        visible.x,
-                                        visible.y,
-                                        visible.w,
-                                        visible.h,
-                                        radius,
+                                    (
                                         geometry.crop_left,
                                         geometry.crop_top,
                                         geometry.crop_right,
                                         geometry.crop_bottom,
-                                        opacity,
+                                    )
+                                };
+                                if self
+                                    .with_filtered_source(
+                                        *texture,
                                         *flags,
-                                        scale,
-                                        placement.scale_filter,
-                                    );
+                                        *width,
+                                        *height,
+                                        &placement.filters,
+                                        |filtered| {
+                                            self.gl.bind_target(Some(target));
+                                            self.gl.draw_target_ex_filtered(
+                                                target,
+                                                filtered,
+                                                visible.x,
+                                                visible.y,
+                                                visible.w,
+                                                visible.h,
+                                                radius,
+                                                crop_l,
+                                                crop_t,
+                                                crop_r,
+                                                crop_b,
+                                                opacity,
+                                                FLAG_FLIP | FLAG_PREMULT,
+                                                scale,
+                                                placement.scale_filter,
+                                            );
+                                        },
+                                    )
+                                    .is_none()
+                                {
+                                    if zero_crops {
+                                        self.gl.draw_texture_filtered(
+                                            target,
+                                            *texture,
+                                            1.0,
+                                            1.0,
+                                            visible.x,
+                                            visible.y,
+                                            visible.w,
+                                            visible.h,
+                                            radius,
+                                            0.0,
+                                            0.0,
+                                            0.0,
+                                            0.0,
+                                            opacity,
+                                            *flags,
+                                            scale,
+                                            placement.scale_filter,
+                                        );
+                                    } else {
+                                        self.gl.draw_texture_filtered(
+                                            target,
+                                            *texture,
+                                            *width as f32,
+                                            *height as f32,
+                                            visible.x,
+                                            visible.y,
+                                            visible.w,
+                                            visible.h,
+                                            radius,
+                                            crop_l,
+                                            crop_t,
+                                            crop_r,
+                                            crop_b,
+                                            opacity,
+                                            *flags,
+                                            scale,
+                                            placement.scale_filter,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -789,23 +908,54 @@ impl Engine {
                                         placement.corner_radius,
                                         visible,
                                     );
-                                    self.gl.draw_target_ex_filtered(
-                                        target,
-                                        &gpu.target,
-                                        visible.x,
-                                        visible.y,
-                                        visible.w,
-                                        visible.h,
-                                        radius,
-                                        geometry.crop_left,
-                                        geometry.crop_top,
-                                        geometry.crop_right,
-                                        geometry.crop_bottom,
-                                        opacity,
-                                        FLAG_FLIP | FLAG_PREMULT,
-                                        scale,
-                                        placement.scale_filter,
-                                    );
+                                    if self
+                                        .with_filtered_source(
+                                            gpu.target.texture_id(),
+                                            FLAG_FLIP | FLAG_PREMULT,
+                                            gpu.target.width,
+                                            gpu.target.height,
+                                            &placement.filters,
+                                            |filtered| {
+                                                self.gl.bind_target(Some(target));
+                                                self.gl.draw_target_ex_filtered(
+                                                    target,
+                                                    filtered,
+                                                    visible.x,
+                                                    visible.y,
+                                                    visible.w,
+                                                    visible.h,
+                                                    radius,
+                                                    geometry.crop_left,
+                                                    geometry.crop_top,
+                                                    geometry.crop_right,
+                                                    geometry.crop_bottom,
+                                                    opacity,
+                                                    FLAG_FLIP | FLAG_PREMULT,
+                                                    scale,
+                                                    placement.scale_filter,
+                                                );
+                                            },
+                                        )
+                                        .is_none()
+                                    {
+                                        self.gl.draw_target_ex_filtered(
+                                            target,
+                                            &gpu.target,
+                                            visible.x,
+                                            visible.y,
+                                            visible.w,
+                                            visible.h,
+                                            radius,
+                                            geometry.crop_left,
+                                            geometry.crop_top,
+                                            geometry.crop_right,
+                                            geometry.crop_bottom,
+                                            opacity,
+                                            FLAG_FLIP | FLAG_PREMULT,
+                                            scale,
+                                            placement.scale_filter,
+                                        );
+                                    }
                                 }
                             }
                         }

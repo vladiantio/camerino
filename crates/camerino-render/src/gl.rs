@@ -183,6 +183,41 @@ extern "C" {
         scale: f32,
         scale_filter: c_int,
     );
+    fn camerino_gl_filter_normalize(
+        gl: *mut CamerinoGL,
+        dst: *mut CamerinoTarget,
+        texture: u32,
+        flags: c_int,
+    );
+    fn camerino_gl_filter_color_correction(
+        gl: *mut CamerinoGL,
+        dst: *mut CamerinoTarget,
+        src: *mut CamerinoTarget,
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+        hue: f32,
+        gamma: f32,
+    );
+    fn camerino_gl_filter_chroma_key(
+        gl: *mut CamerinoGL,
+        dst: *mut CamerinoTarget,
+        src: *mut CamerinoTarget,
+        key_r: f32,
+        key_g: f32,
+        key_b: f32,
+        similarity: f32,
+        smoothness: f32,
+        spill: f32,
+    );
+    fn camerino_gl_filter_blur(
+        gl: *mut CamerinoGL,
+        dst: *mut CamerinoTarget,
+        src: *mut CamerinoTarget,
+        radius: f32,
+        vertical: c_int,
+    );
+    fn camerino_gl_target_texture(target: *mut CamerinoTarget) -> u32;
     fn camerino_gl_texture_create(
         gl: *mut CamerinoGL,
         w: c_int,
@@ -757,6 +792,55 @@ impl GlEngine {
         }
     }
 
+    pub fn filter_normalize(&self, dst: &GlTarget, texture: u32, flags: c_int) {
+        unsafe {
+            camerino_gl_filter_normalize(self.ptr, dst.ptr, texture, flags);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn filter_color_correction(
+        &self,
+        dst: &GlTarget,
+        src: &GlTarget,
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+        hue: f32,
+        gamma: f32,
+    ) {
+        unsafe {
+            camerino_gl_filter_color_correction(
+                self.ptr, dst.ptr, src.ptr, brightness, contrast, saturation, hue, gamma,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn filter_chroma_key(
+        &self,
+        dst: &GlTarget,
+        src: &GlTarget,
+        key_r: f32,
+        key_g: f32,
+        key_b: f32,
+        similarity: f32,
+        smoothness: f32,
+        spill: f32,
+    ) {
+        unsafe {
+            camerino_gl_filter_chroma_key(
+                self.ptr, dst.ptr, src.ptr, key_r, key_g, key_b, similarity, smoothness, spill,
+            );
+        }
+    }
+
+    pub fn filter_blur(&self, dst: &GlTarget, src: &GlTarget, radius: f32, vertical: bool) {
+        unsafe {
+            camerino_gl_filter_blur(self.ptr, dst.ptr, src.ptr, radius, vertical as c_int);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_target_ex(
         &self,
@@ -978,6 +1062,10 @@ pub struct GlTarget {
 }
 
 impl GlTarget {
+    pub fn texture_id(&self) -> u32 {
+        unsafe { camerino_gl_target_texture(self.ptr) }
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) {
         let w = w.max(1);
         let h = h.max(1);

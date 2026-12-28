@@ -588,6 +588,8 @@ pub struct SourcePlacement {
     pub corner_radius: f32,
     #[serde(default)]
     pub shadows: Vec<ShadowConfig>,
+    #[serde(default)]
+    pub filters: Vec<VideoFilterConfig>,
 }
 
 impl SourcePlacement {
@@ -649,6 +651,172 @@ impl SourcePlacement {
             stroke_align: StrokeAlign::Inside,
             corner_radius: 0.0,
             shadows: Vec::new(),
+            filters: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VideoFilterConfig {
+    ColorCorrection {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default)]
+        brightness: f32,
+        #[serde(default)]
+        contrast: f32,
+        #[serde(default = "default_video_saturation")]
+        saturation: f32,
+        #[serde(default)]
+        hue: f32,
+        #[serde(default = "default_video_gamma")]
+        gamma: f32,
+    },
+    ChromaKey {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_chroma_key_color")]
+        color: String,
+        #[serde(default = "default_chroma_similarity")]
+        similarity: f32,
+        #[serde(default = "default_chroma_smoothness")]
+        smoothness: f32,
+        #[serde(default)]
+        spill: f32,
+    },
+    Blur {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_video_blur_radius")]
+        radius: f32,
+    },
+}
+
+fn default_video_saturation() -> f32 {
+    100.0
+}
+fn default_video_gamma() -> f32 {
+    1.0
+}
+fn default_chroma_key_color() -> String {
+    "#00ff00".to_string()
+}
+fn default_chroma_similarity() -> f32 {
+    40.0
+}
+fn default_chroma_smoothness() -> f32 {
+    10.0
+}
+fn default_video_blur_radius() -> f32 {
+    10.0
+}
+
+fn clamp_filter_value(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+fn normalize_rgb_hex(value: &str, fallback: &str) -> String {
+    let trimmed = value.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("#{}", digits.to_ascii_lowercase())
+    } else {
+        fallback.to_string()
+    }
+}
+
+impl VideoFilterConfig {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            VideoFilterConfig::ColorCorrection { .. } => "Color Correction",
+            VideoFilterConfig::ChromaKey { .. } => "Chroma Key",
+            VideoFilterConfig::Blur { .. } => "Blur",
+        }
+    }
+
+    pub fn new_color_correction() -> Self {
+        Self::ColorCorrection {
+            enabled: true,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: default_video_saturation(),
+            hue: 0.0,
+            gamma: default_video_gamma(),
+        }
+    }
+
+    pub fn new_chroma_key() -> Self {
+        Self::ChromaKey {
+            enabled: true,
+            color: default_chroma_key_color(),
+            similarity: default_chroma_similarity(),
+            smoothness: default_chroma_smoothness(),
+            spill: 0.0,
+        }
+    }
+
+    pub fn new_blur() -> Self {
+        Self::Blur {
+            enabled: true,
+            radius: default_video_blur_radius(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            VideoFilterConfig::ColorCorrection { enabled, .. }
+            | VideoFilterConfig::ChromaKey { enabled, .. }
+            | VideoFilterConfig::Blur { enabled, .. } => *enabled,
+        }
+    }
+
+    pub fn set_enabled(&mut self, active: bool) {
+        match self {
+            VideoFilterConfig::ColorCorrection { enabled, .. }
+            | VideoFilterConfig::ChromaKey { enabled, .. }
+            | VideoFilterConfig::Blur { enabled, .. } => *enabled = active,
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        match self {
+            VideoFilterConfig::ColorCorrection {
+                enabled,
+                brightness,
+                contrast,
+                saturation,
+                hue,
+                gamma,
+            } => VideoFilterConfig::ColorCorrection {
+                enabled: *enabled,
+                brightness: clamp_filter_value(*brightness, -100.0, 100.0, 0.0),
+                contrast: clamp_filter_value(*contrast, -100.0, 100.0, 0.0),
+                saturation: clamp_filter_value(*saturation, 0.0, 200.0, 100.0),
+                hue: clamp_filter_value(*hue, -180.0, 180.0, 0.0),
+                gamma: clamp_filter_value(*gamma, 0.1, 3.0, 1.0),
+            },
+            VideoFilterConfig::ChromaKey {
+                enabled,
+                color,
+                similarity,
+                smoothness,
+                spill,
+            } => VideoFilterConfig::ChromaKey {
+                enabled: *enabled,
+                color: normalize_rgb_hex(color, &default_chroma_key_color()),
+                similarity: clamp_filter_value(*similarity, 0.0, 100.0, 40.0),
+                smoothness: clamp_filter_value(*smoothness, 0.0, 100.0, 10.0),
+                spill: clamp_filter_value(*spill, 0.0, 100.0, 0.0),
+            },
+            VideoFilterConfig::Blur { enabled, radius } => VideoFilterConfig::Blur {
+                enabled: *enabled,
+                radius: clamp_filter_value(*radius, 0.0, 200.0, 10.0),
+            },
         }
     }
 }
@@ -1631,7 +1799,7 @@ impl Serialize for PlacementSer<'_> {
         S: Serializer,
     {
         let placement = self.placement;
-        let field_count = if self.include_fill { 27 } else { 25 };
+        let field_count = if self.include_fill { 28 } else { 26 };
         let mut state = serializer.serialize_struct("SourcePlacement", field_count)?;
         state.serialize_field("source_id", &placement.source_id)?;
         state.serialize_field("visible", &placement.visible)?;
@@ -1662,6 +1830,7 @@ impl Serialize for PlacementSer<'_> {
         state.serialize_field("stroke_align", &placement.stroke_align)?;
         state.serialize_field("corner_radius", &placement.corner_radius)?;
         state.serialize_field("shadows", &placement.shadows)?;
+        state.serialize_field("filters", &placement.filters)?;
         state.end()
     }
 }
@@ -1806,6 +1975,7 @@ impl From<ProfileDe> for Profile {
                     stroke_align: StrokeAlign::Inside,
                     corner_radius: 0.0,
                     shadows: Vec::new(),
+                    filters: Vec::new(),
                 });
             }
             scenes.push(SceneConfig {
@@ -2049,6 +2219,9 @@ impl Profile {
                             1.0
                         };
                     }
+                }
+                for filter in &mut placement.filters {
+                    *filter = filter.sanitized();
                 }
             }
         }
@@ -3278,6 +3451,140 @@ mod tests {
         assert_eq!(placement.stroke_align, StrokeAlign::Inside);
         assert_eq!(placement.corner_radius, 0.0);
         assert!(placement.shadows.is_empty());
+        assert!(placement.filters.is_empty());
+    }
+
+    #[test]
+    fn placement_video_filters_serialize_defaults_and_roundtrip() {
+        let legacy = "source_id = \"src-1\"\n";
+        let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
+        assert!(parsed.filters.is_empty());
+
+        let partial = r##"
+source_id = "src-1"
+
+[[filters]]
+type = "chroma_key"
+
+[[filters]]
+type = "color_correction"
+brightness = 10.0
+"##;
+        let parsed: SourcePlacement = toml::from_str(partial).unwrap();
+        assert_eq!(
+            parsed.filters[0],
+            VideoFilterConfig::ChromaKey {
+                enabled: true,
+                color: "#00ff00".into(),
+                similarity: 40.0,
+                smoothness: 10.0,
+                spill: 0.0,
+            }
+        );
+        assert_eq!(
+            parsed.filters[1],
+            VideoFilterConfig::ColorCorrection {
+                enabled: true,
+                brightness: 10.0,
+                contrast: 0.0,
+                saturation: 100.0,
+                hue: 0.0,
+                gamma: 1.0,
+            }
+        );
+
+        let kind = SourceKind::SolidColor {
+            color: "#112233".into(),
+        };
+        let mut placement = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        placement
+            .filters
+            .push(VideoFilterConfig::new_color_correction());
+        placement.filters.push(VideoFilterConfig::new_chroma_key());
+        placement.filters.push(VideoFilterConfig::new_blur());
+        let text = toml::to_string(&placement).unwrap();
+        assert!(text.contains("[[filters]]"));
+        assert!(text.contains("type = \"color_correction\""));
+        assert!(text.contains("type = \"chroma_key\""));
+        assert!(text.contains("type = \"blur\""));
+        let parsed: SourcePlacement = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, placement);
+
+        let defaults = VideoFilterConfig::new_color_correction();
+        assert!(defaults.is_enabled());
+        assert_eq!(defaults.kind_name(), "Color Correction");
+        assert_eq!(
+            VideoFilterConfig::new_chroma_key().kind_name(),
+            "Chroma Key"
+        );
+        assert_eq!(VideoFilterConfig::new_blur().kind_name(), "Blur");
+    }
+
+    #[test]
+    fn video_filters_sanitize_bounds_and_colors_on_normalize() {
+        let text = r##"
+[[sources]]
+id = "src-1"
+name = "Color"
+type = "solid_color"
+color = "#112233"
+
+[[scenes]]
+id = "scene-1"
+name = "Scene 1"
+
+[[scenes.placements]]
+source_id = "src-1"
+
+[[scenes.placements.filters]]
+type = "color_correction"
+brightness = 500.0
+contrast = -500.0
+saturation = -10.0
+hue = 999.0
+gamma = 0.0
+
+[[scenes.placements.filters]]
+type = "chroma_key"
+color = "#00FF00FF"
+similarity = 999.0
+smoothness = -5.0
+spill = 1000.0
+
+[[scenes.placements.filters]]
+type = "blur"
+radius = -4.0
+"##;
+        let profile: Profile = toml::from_str(text).unwrap();
+        let filters = &profile.scenes[0].placements[0].filters;
+        assert_eq!(
+            filters[0],
+            VideoFilterConfig::ColorCorrection {
+                enabled: true,
+                brightness: 100.0,
+                contrast: -100.0,
+                saturation: 0.0,
+                hue: 180.0,
+                gamma: 0.1,
+            }
+        );
+        assert_eq!(
+            filters[1],
+            VideoFilterConfig::ChromaKey {
+                enabled: true,
+                color: "#00ff00".into(),
+                similarity: 100.0,
+                smoothness: 0.0,
+                spill: 100.0,
+            }
+        );
+        assert_eq!(
+            filters[2],
+            VideoFilterConfig::Blur {
+                enabled: true,
+                radius: 0.0,
+            }
+        );
     }
 
     #[test]

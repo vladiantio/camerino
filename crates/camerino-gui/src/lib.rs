@@ -35,7 +35,7 @@ use camerino_model::config::{
     ColorRange, ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass,
     EncoderOutput, EncoderPreset, EncoderProfile, EncoderTune, FilterConfig, GlobalConfig,
     HorizontalAlign, ScaleFilter, ShadowConfig, ShadowKind, SourceKind, SourcePlacement,
-    StrokeAlign, VerticalAlign, WindowClose, MAX_X264_THREADS,
+    StrokeAlign, VerticalAlign, VideoFilterConfig, WindowClose, MAX_X264_THREADS,
 };
 use camerino_model::snapping::ResizeHandle;
 use gtk4::prelude::*;

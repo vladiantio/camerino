@@ -247,7 +247,7 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   caption, Source name entry, `Visible`, `Locked`, `Opacity`, `Transform` (X, Y, Width, Height),
   `Bounds` (Mode, 3×3 Alignment, Width, Height, `Crop to bounds`), `Crop (px)` (Left, Top, Right,
   Bottom), `Scaling filter`, `Fill` (Enabled, Color), `Stroke` (Enabled, Color, Width,
-  Alignment), `Corners` (Radius), `Shadows` (list plus `Add shadow`), and type-specific settings
+  Alignment), `Corners` (Radius), `Shadows` (list plus `Add shadow`), `Filters…`, and type-specific settings
   (Image/video path and picker buttons, Media transport and Loop, Browser `Input` selector
   (URL/HTML file/HTML code) with its field and `Choose HTML file…` picker plus page size/CSS/JS/
   transparent background/Mute audio/Apply/Reload/Interact, Monitor/Window pickers, Camera
@@ -257,7 +257,7 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   changing the value.
 - Audio-only Sources (Microphone / Aux, System Audio) show only the name, a `Device` selector
   and device status (or `Device unavailable`); they have no geometry, bounds, opacity, lock,
-  fill, stroke or corners.
+  fill, stroke, corners or video filters.
 - The Inspector is a vertical ScrolledWindow; the drawn view ends at `Width`, and the remaining
   sections continue by scrolling.
 
@@ -365,7 +365,9 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - **Browser page dialogs**: native modal GTK dialogs for `alert`/`confirm`/`prompt`,
   before-unload confirmation, HTTP authentication (username/password) and `<input
   type="file">` selection.
-- **Stinger…**, **Camera Settings…**, **Audio Filters** (per-channel filter list), preview
+- **Stinger…**, **Camera Settings…**, **Audio Filters** (per-channel filter list), **Video
+  Filters** (`Video Filters — <source name> (<scene name>)`, per-Placement filter list with
+  `Add filter`, Enabled, reorder, remove and inline parameters), preview
   disabled controls, and confirmation dialogs (Quit with active Outputs, Stream start/stop
   confirmation, Clear browser data).
 - **Tray icon** (StatusNotifierItem): Open, Start/Stop Recording, Start/Stop Streaming, Quit —
@@ -381,7 +383,7 @@ State read by the main window:
   bottom-to-top, listed topmost first) with `visible` and `locked`.
 - `sources[]` (`id`, `name`, `kind`) and per-placement properties: `x`, `y`, `w`, `h`,
   `bounds_mode`, bounds alignment and box size, crop edges, `scale_filter`, opacity, fill,
-  stroke, corners, shadows; type-specific fields.
+  stroke, corners, shadows, video filters; type-specific fields.
 - Transition kind, duration and Stinger settings; undo/redo availability and step tooltips.
 - `audio_channels[]` (name, volume, muted, monitor, kind, runtime active-in-Program/device
   status).

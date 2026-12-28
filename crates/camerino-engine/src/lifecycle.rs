@@ -126,6 +126,7 @@ impl Engine {
             browser_data_cleared_notice: false,
             output_fps: crate::fps::OutputFps::default(),
             yuv_converters: HashMap::new(),
+            filter_scratch: RefCell::new(FilterScratch::default()),
             gl,
         };
         engine.audio.refresh_defaults();

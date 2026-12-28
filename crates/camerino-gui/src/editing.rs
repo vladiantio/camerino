@@ -42,6 +42,19 @@ pub(crate) fn parse_hex_color_rgba(text: &str) -> Option<gtk4::gdk::RGBA> {
     Some(rgba_from_rgb([r, g, b, a]))
 }
 
+pub(crate) fn parse_hex_rgb(text: &str) -> Option<gtk4::gdk::RGBA> {
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&digits[range], 16).ok();
+    let r = channel(0..2)?;
+    let g = channel(2..4)?;
+    let b = channel(4..6)?;
+    Some(rgba_from_rgb([r, g, b, 255]))
+}
+
 pub(crate) fn rgba_from_rgb([r, g, b, a]: [u8; 4]) -> gtk4::gdk::RGBA {
     gtk4::gdk::RGBA::new(
         f32::from(r) / 255.0,
@@ -81,11 +94,56 @@ pub(crate) fn color_picker_field<F>(
 where
     F: Fn(&mut App, &str, bool) + 'static,
 {
+    color_picker_field_ex(initial, button_tooltip, sensitive, app_rc, true, apply)
+}
+
+pub(crate) fn color_picker_field_rgb<F>(
+    initial: &str,
+    button_tooltip: &str,
+    sensitive: bool,
+    app_rc: &Rc<RefCell<App>>,
+    apply: F,
+) -> gtk4::Box
+where
+    F: Fn(&mut App, &str, bool) + 'static,
+{
+    color_picker_field_ex(initial, button_tooltip, sensitive, app_rc, false, apply)
+}
+
+fn color_picker_field_ex<F>(
+    initial: &str,
+    button_tooltip: &str,
+    sensitive: bool,
+    app_rc: &Rc<RefCell<App>>,
+    with_alpha: bool,
+    apply: F,
+) -> gtk4::Box
+where
+    F: Fn(&mut App, &str, bool) + 'static,
+{
+    let parse = move |text: &str| {
+        if with_alpha {
+            parse_hex_color_rgba(text)
+        } else {
+            parse_hex_rgb(text)
+        }
+    };
+    let format = move |color: &gtk4::gdk::RGBA| {
+        if with_alpha {
+            format_hex_color(color)
+        } else {
+            let mut s = format_hex_color(color);
+            if s.len() == 10 {
+                s.truncate(7);
+            }
+            s
+        }
+    };
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let dialog = gtk4::ColorDialog::builder()
         .title("Choose Color")
         .modal(true)
-        .with_alpha(true)
+        .with_alpha(with_alpha)
         .build();
     let button = gtk4::ColorDialogButton::new(Some(dialog));
     button.set_tooltip_text(Some(button_tooltip));
@@ -94,13 +152,17 @@ where
     let entry = gtk4::Entry::new();
     entry.set_text(initial);
     entry.set_placeholder_text(Some("#RRGGBB"));
-    entry.set_tooltip_text(Some("Hex color (#RRGGBB or #RRGGBBAA)"));
+    entry.set_tooltip_text(Some(if with_alpha {
+        "Hex color (#RRGGBB or #RRGGBBAA)"
+    } else {
+        "Hex color (#RRGGBB)"
+    }));
     entry.set_hexpand(true);
     entry.set_sensitive(sensitive);
     row.append(&button);
     row.append(&entry);
 
-    let parsed_initial = parse_hex_color_rgba(initial);
+    let parsed_initial = parse(initial);
     let initial_valid = parsed_initial.is_some();
     let initial_rgba = parsed_initial
         .unwrap_or_else(|| rgba_from_rgb(camerino_render::render_util::color_to_rgb(initial)));
@@ -112,7 +174,11 @@ where
     let syncing_entry = Rc::new(Cell::new(false));
     let setting_swatch = Rc::new(Cell::new(false));
     let edited = Rc::new(Cell::new(false));
-    let stored = Rc::new(RefCell::new(initial.to_string()));
+    let stored = Rc::new(RefCell::new(
+        parse(initial)
+            .map(|rgba| format(&rgba))
+            .unwrap_or_else(|| initial.to_string()),
+    ));
 
     let apply_color: ColorApply = {
         let app_rc = app_rc.clone();
@@ -139,13 +205,13 @@ where
             }
             edited.set(true);
             let text = entry.text();
-            match parse_hex_color_rgba(&text) {
+            match parse(&text) {
                 Some(rgba) => {
                     entry.remove_css_class("field-error");
                     setting_swatch.set(true);
                     button.set_rgba(&rgba);
                     setting_swatch.set(false);
-                    let canonical = format_hex_color(&rgba);
+                    let canonical = format(&rgba);
                     apply_color(&canonical, false);
                 }
                 None => {
@@ -165,7 +231,7 @@ where
             if setting_swatch.get() {
                 return;
             }
-            let canonical = format_hex_color(&button.rgba());
+            let canonical = format(&button.rgba());
             syncing_entry.set(true);
             entry.set_text(&canonical);
             entry.remove_css_class("field-error");
@@ -185,9 +251,9 @@ where
                 return;
             }
             let text = entry.text();
-            match parse_hex_color_rgba(&text) {
+            match parse(&text) {
                 Some(rgba) => {
-                    let canonical = format_hex_color(&rgba);
+                    let canonical = format(&rgba);
                     syncing_entry.set(true);
                     entry.set_text(&canonical);
                     syncing_entry.set(false);
@@ -198,7 +264,7 @@ where
                     syncing_entry.set(true);
                     entry.set_text(&restore);
                     syncing_entry.set(false);
-                    if parse_hex_color_rgba(&restore).is_none() {
+                    if parse(&restore).is_none() {
                         entry.add_css_class("field-error");
                     } else {
                         entry.remove_css_class("field-error");

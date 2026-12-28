@@ -3,7 +3,7 @@ use camerino_contracts::clock::ManualClock;
 use camerino_contracts::output::OutputBackend;
 use camerino_model::config::{
     BoundsMode, ColorRange, ColorSpace, ScaleFilter, ShadowConfig, ShadowKind, SourcePlacement,
-    StrokeAlign, TransitionsConfig,
+    StrokeAlign, TransitionsConfig, VideoFilterConfig,
 };
 use camerino_model::history::{History, COALESCE_WINDOW};
 
@@ -1487,5 +1487,176 @@ fn stream_reconnect_and_adaptive_use_manual_clock_and_fake_sink() {
     assert_eq!(
         fake.with_state(|s| (s.stream_starts, s.stream_stops)),
         (1, 1)
+    );
+}
+
+#[test]
+fn render_scene_chroma_key_reveals_lower_placement() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let red_kind = SourceKind::SolidColor {
+        color: "#ff0000".into(),
+    };
+    let green_kind = SourceKind::SolidColor {
+        color: "#00ff00".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-red", "Red", red_kind.clone()));
+    profile
+        .sources
+        .push(SourceConfig::new("src-green", "Green", green_kind.clone()));
+    let mut lower = SourcePlacement::new("src-red", &red_kind, 160, 90);
+    lower.x = 20.0;
+    lower.y = 10.0;
+    lower.w = 80.0;
+    lower.h = 60.0;
+    let mut upper = SourcePlacement::new("src-green", &green_kind, 160, 90);
+    upper.x = 20.0;
+    upper.y = 10.0;
+    upper.w = 80.0;
+    upper.h = 60.0;
+    upper.filters.push(VideoFilterConfig::new_chroma_key());
+    profile.scenes[0].placements.push(lower);
+    profile.scenes[0].placements.push(upper);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let center = pixel(60, 40);
+    assert!(
+        center[0] > 240 && center[1] < 15 && center[2] < 15,
+        "keyed content should reveal lower red placement {center:?}"
+    );
+}
+
+#[test]
+fn render_scene_color_correction_adjusts_solid_color_content() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::SolidColor {
+        color: "#808080".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Gray", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 20.0;
+    placement.y = 10.0;
+    placement.w = 80.0;
+    placement.h = 60.0;
+    placement.filters.push(VideoFilterConfig::ColorCorrection {
+        enabled: true,
+        brightness: 20.0,
+        contrast: 0.0,
+        saturation: 100.0,
+        hue: 0.0,
+        gamma: 1.0,
+    });
+    profile.scenes[0].placements.push(placement);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let i = (40 * 160 + 60) * 4;
+    let center = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
+    assert!(
+        center[0] > 160 && center[0] < 200 && (center[0] as i32 - center[1] as i32).abs() <= 2,
+        "brightness should lift the solid gray {center:?}"
+    );
+}
+
+#[test]
+fn gl_filter_normalize_flips_swizzles_and_premultiplies() {
+    let _gl_guard = gl_test_lock();
+    let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+        "/dev/dri/renderD129"
+    } else {
+        "/dev/dri/renderD128"
+    };
+    let Ok(gl) = GlEngine::new(render_node) else {
+        return;
+    };
+    gl.make_current();
+    let vertical = gl.texture_create(1, 2, &[255, 0, 0, 255, 0, 0, 255, 255]);
+    let dst = gl.target_new(1, 2);
+    gl.filter_normalize(&dst, vertical, 0);
+    let mut buf = vec![0u8; 2 * 4];
+    assert!(gl.read_target(&dst, &mut buf));
+    assert_eq!(&buf[0..4], &[255, 0, 0, 255], "top row should stay on top");
+    assert_eq!(
+        &buf[4..8],
+        &[0, 0, 255, 255],
+        "bottom row should stay on the bottom"
+    );
+
+    let swizzled = gl.texture_create(1, 1, &[10, 20, 200, 255]);
+    let one = gl.target_new(1, 1);
+    gl.filter_normalize(&one, swizzled, FLAG_SWIZZLE);
+    let mut px = vec![0u8; 4];
+    assert!(gl.read_target(&one, &mut px));
+    assert_eq!(px, vec![200, 20, 10, 255]);
+
+    let straight = gl.texture_create(1, 1, &[100, 100, 100, 128]);
+    gl.filter_normalize(&one, straight, 0);
+    assert!(gl.read_target(&one, &mut px));
+    assert_eq!(px[3], 128);
+    assert!((px[0] as i32 - 50).abs() <= 1 && px[0] == px[1] && px[1] == px[2]);
+}
+
+#[test]
+fn gl_blur_filter_softens_hard_edge() {
+    let _gl_guard = gl_test_lock();
+    let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+        "/dev/dri/renderD129"
+    } else {
+        "/dev/dri/renderD128"
+    };
+    let Ok(gl) = GlEngine::new(render_node) else {
+        return;
+    };
+    gl.make_current();
+    let src = gl.target_new(8, 1);
+    let dst = gl.target_new(8, 1);
+    gl.bind_target(Some(&src));
+    gl.clear(0.0, 0.0, 0.0, 1.0);
+    gl.draw_rect(&src, 0.0, 0.0, 4.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+    gl.draw_rect(&src, 4.0, 0.0, 4.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    gl.filter_blur(&dst, &src, 2.0, false);
+    let mut buf = vec![0u8; 8 * 4];
+    assert!(gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize| {
+        let i = x * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let left = pixel(3);
+    let right = pixel(4);
+    assert!(
+        left[0] > 150 && left[2] > 30,
+        "left edge of blur should mix blue into red {left:?}"
+    );
+    assert!(
+        right[2] > 150 && right[0] > 30,
+        "right edge of blur should mix red into blue {right:?}"
     );
 }

@@ -114,6 +114,21 @@ struct CamerinoGL {
     GLint shadow_u_inner;
     GLint shadow_u_aa;
     GLint shadow_u_color;
+    GLuint filter_prog;
+    GLint filter_a_pos;
+    GLint filter_u_tex;
+    GLint filter_u_size;
+    GLint filter_u_mode;
+    GLint filter_u_flip;
+    GLint filter_u_swizzle;
+    GLint filter_u_premult;
+    GLint filter_u_opaque;
+    GLint filter_u_p0;
+    GLint filter_u_p1;
+    GLint filter_u_p2;
+    GLint filter_u_p3;
+    GLint filter_u_p4;
+    GLint filter_u_p5;
     GLuint yuv_prog;
     GLint yuv_a_pos;
     GLint yuv_u_tex;
@@ -535,6 +550,153 @@ static int init_shadow_shader(CamerinoGL *gl)
     return 1;
 }
 
+static int init_filter_shader(CamerinoGL *gl)
+{
+    static const char *vs =
+        "attribute vec2 a_pos;\n"
+        "void main() {\n"
+        "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs =
+        "precision highp float;\n"
+        "uniform sampler2D u_tex;\n"
+        "uniform vec2 u_size;\n"
+        "uniform float u_mode;\n"
+        "uniform float u_flip;\n"
+        "uniform float u_swizzle;\n"
+        "uniform float u_premult;\n"
+        "uniform float u_opaque;\n"
+        "uniform float u_p0;\n"
+        "uniform float u_p1;\n"
+        "uniform float u_p2;\n"
+        "uniform float u_p3;\n"
+        "uniform float u_p4;\n"
+        "uniform float u_p5;\n"
+        "void main() {\n"
+        "  vec2 uv = gl_FragCoord.xy / u_size;\n"
+        "  if (u_flip > 0.5) uv.y = 1.0 - uv.y;\n"
+        "  if (u_mode < 0.5) {\n"
+        "    vec4 c = texture2D(u_tex, uv);\n"
+        "    c.rgb = mix(c.rgb, c.bgr, u_swizzle);\n"
+        "    c.a = mix(c.a, 1.0, u_opaque);\n"
+        "    if (u_premult < 0.5) c.rgb *= c.a;\n"
+        "    gl_FragColor = c;\n"
+        "    return;\n"
+        "  }\n"
+        "  if (u_mode < 1.5) {\n"
+        "    vec4 c = texture2D(u_tex, uv);\n"
+        "    float a = c.a;\n"
+        "    vec3 rgb = a > 0.0001 ? c.rgb / a : vec3(0.0);\n"
+        "    rgb += vec3(u_p0 / 100.0);\n"
+        "    float contrast = 1.0 + u_p1 / 100.0;\n"
+        "    rgb = (rgb - vec3(0.5)) * contrast + vec3(0.5);\n"
+        "    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
+        "    rgb = mix(vec3(luma), rgb, u_p2 / 100.0);\n"
+        "    float ang = radians(u_p3);\n"
+        "    float ca = cos(ang);\n"
+        "    float sa = sin(ang);\n"
+        "    float y = dot(rgb, vec3(0.299, 0.587, 0.114));\n"
+        "    float i = dot(rgb, vec3(0.596, -0.274, -0.322));\n"
+        "    float q = dot(rgb, vec3(0.211, -0.523, 0.312));\n"
+        "    float ri = i * ca - q * sa;\n"
+        "    float rq = i * sa + q * ca;\n"
+        "    rgb = vec3(y + 0.956 * ri + 0.621 * rq,\n"
+        "               y - 0.272 * ri - 0.647 * rq,\n"
+        "               y - 1.106 * ri + 1.703 * rq);\n"
+        "    float gamma = max(u_p4, 0.0001);\n"
+        "    rgb = pow(clamp(rgb, 0.0, 1.0), vec3(1.0 / gamma));\n"
+        "    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * a, a);\n"
+        "    return;\n"
+        "  }\n"
+        "  if (u_mode < 2.5) {\n"
+        "    vec4 c = texture2D(u_tex, uv);\n"
+        "    float a = c.a;\n"
+        "    vec3 rgb = a > 0.0001 ? c.rgb / a : vec3(0.0);\n"
+        "    vec3 key = vec3(u_p0, u_p1, u_p2);\n"
+        "    vec2 key_cc = vec2(-0.168736 * key.r - 0.331264 * key.g + 0.5 * key.b,\n"
+        "                       0.5 * key.r - 0.418688 * key.g - 0.081312 * key.b);\n"
+        "    vec2 cc = vec2(-0.168736 * rgb.r - 0.331264 * rgb.g + 0.5 * rgb.b,\n"
+        "                   0.5 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b);\n"
+        "    float dist = distance(cc, key_cc);\n"
+        "    float threshold = u_p3 / 100.0 * 0.7;\n"
+        "    float ramp = max(u_p4 / 100.0 * 0.5, 0.0001);\n"
+        "    float key_factor = smoothstep(threshold, threshold + ramp, dist);\n"
+        "    float spill = u_p5 / 100.0;\n"
+        "    if (key.g >= key.r && key.g >= key.b) {\n"
+        "      float limit = max(rgb.r, rgb.b);\n"
+        "      rgb.g = mix(rgb.g, min(rgb.g, limit), spill);\n"
+        "    } else if (key.b >= key.r && key.b >= key.g) {\n"
+        "      float limit = max(rgb.r, rgb.g);\n"
+        "      rgb.b = mix(rgb.b, min(rgb.b, limit), spill);\n"
+        "    } else {\n"
+        "      float limit = max(rgb.g, rgb.b);\n"
+        "      rgb.r = mix(rgb.r, min(rgb.r, limit), spill);\n"
+        "    }\n"
+        "    float out_a = a * key_factor;\n"
+        "    gl_FragColor = vec4(rgb * out_a, out_a);\n"
+        "    return;\n"
+        "  }\n"
+        "  vec2 dir = u_mode < 3.5 ? vec2(1.0 / u_size.x, 0.0) : vec2(0.0, 1.0 / u_size.y);\n"
+        "  float sigma = max(u_p0 * 0.5, 0.0);\n"
+        "  if (sigma < 0.25) {\n"
+        "    gl_FragColor = texture2D(u_tex, uv);\n"
+        "    return;\n"
+        "  }\n"
+        "  float step_px = max(1.0, sigma * 3.0 / 16.0);\n"
+        "  vec2 step_uv = dir * step_px;\n"
+        "  float inv = 1.0 / (2.0 * sigma * sigma);\n"
+        "  vec4 sum = texture2D(u_tex, uv);\n"
+        "  float wsum = 1.0;\n"
+        "  for (int i = 1; i <= 16; i++) {\n"
+        "    float d = float(i) * step_px;\n"
+        "    float w = exp(-d * d * inv);\n"
+        "    sum += (texture2D(u_tex, uv + step_uv * float(i)) +\n"
+        "            texture2D(u_tex, uv - step_uv * float(i))) * w;\n"
+        "    wsum += 2.0 * w;\n"
+        "  }\n"
+        "  gl_FragColor = sum / wsum;\n"
+        "}\n";
+    GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
+    if (!v)
+        return 0;
+    GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);
+    if (!f) {
+        glDeleteShader(v);
+        return 0;
+    }
+    gl->filter_prog = glCreateProgram();
+    glAttachShader(gl->filter_prog, v);
+    glAttachShader(gl->filter_prog, f);
+    glLinkProgram(gl->filter_prog);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(gl->filter_prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetProgramInfoLog(gl->filter_prog, sizeof(log), NULL, log);
+        set_error("filter shader link failed: %s", log);
+        glDeleteProgram(gl->filter_prog);
+        gl->filter_prog = 0;
+        return 0;
+    }
+    gl->filter_a_pos = glGetAttribLocation(gl->filter_prog, "a_pos");
+    gl->filter_u_tex = glGetUniformLocation(gl->filter_prog, "u_tex");
+    gl->filter_u_size = glGetUniformLocation(gl->filter_prog, "u_size");
+    gl->filter_u_mode = glGetUniformLocation(gl->filter_prog, "u_mode");
+    gl->filter_u_flip = glGetUniformLocation(gl->filter_prog, "u_flip");
+    gl->filter_u_swizzle = glGetUniformLocation(gl->filter_prog, "u_swizzle");
+    gl->filter_u_premult = glGetUniformLocation(gl->filter_prog, "u_premult");
+    gl->filter_u_opaque = glGetUniformLocation(gl->filter_prog, "u_opaque");
+    gl->filter_u_p0 = glGetUniformLocation(gl->filter_prog, "u_p0");
+    gl->filter_u_p1 = glGetUniformLocation(gl->filter_prog, "u_p1");
+    gl->filter_u_p2 = glGetUniformLocation(gl->filter_prog, "u_p2");
+    gl->filter_u_p3 = glGetUniformLocation(gl->filter_prog, "u_p3");
+    gl->filter_u_p4 = glGetUniformLocation(gl->filter_prog, "u_p4");
+    gl->filter_u_p5 = glGetUniformLocation(gl->filter_prog, "u_p5");
+    return 1;
+}
+
 static int init_yuv_shader(CamerinoGL *gl)
 {
     static const char *vs =
@@ -741,7 +903,7 @@ CamerinoGL *camerino_gl_create(const char *render_node)
     gl->async_readback = gl->map_buffer_range && gl->unmap_buffer && gl->fence_sync &&
                          gl->client_wait_sync && gl->delete_sync;
     if (!init_shader(gl) || !init_yuv_shader(gl) || !init_shape_shader(gl) ||
-        !init_shadow_shader(gl)) {
+        !init_shadow_shader(gl) || !init_filter_shader(gl)) {
         camerino_gl_destroy(gl);
         return NULL;
     }
@@ -1268,6 +1430,90 @@ void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, Camerino
     camerino_gl_draw_target_ex_filtered(gl, target, source, x, y, w, h, 0.0f,
                                         crop_l, crop_t, crop_r, crop_b, opacity, flags, scale,
                                         CAM_SCALE_BILINEAR);
+}
+
+static void filter_pass(CamerinoGL *gl, CamerinoTarget *dst, uint32_t texture,
+                        float mode, float flip, float swizzle, float premult, float opaque,
+                        float p0, float p1, float p2, float p3, float p4, float p5)
+{
+    if (!gl || !gl->filter_prog || !dst || dst->w <= 0 || dst->h <= 0 || texture == 0)
+        return;
+    camerino_gl_bind_target(gl, dst);
+    glDisable(GL_BLEND);
+    glUseProgram(gl->filter_prog);
+    float verts[8] = {
+        -1.0f, -1.0f,
+        1.0f, -1.0f,
+        -1.0f, 1.0f,
+        1.0f, 1.0f,
+    };
+    glBindBuffer(GL_ARRAY_BUFFER, gl->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+    glEnableVertexAttribArray((GLuint)gl->filter_a_pos);
+    glVertexAttribPointer((GLuint)gl->filter_a_pos, 2, GL_FLOAT, GL_FALSE, 0, (void *)0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glUniform1i(gl->filter_u_tex, 0);
+    glUniform2f(gl->filter_u_size, (float)dst->w, (float)dst->h);
+    glUniform1f(gl->filter_u_mode, mode);
+    glUniform1f(gl->filter_u_flip, flip);
+    glUniform1f(gl->filter_u_swizzle, swizzle);
+    glUniform1f(gl->filter_u_premult, premult);
+    glUniform1f(gl->filter_u_opaque, opaque);
+    glUniform1f(gl->filter_u_p0, p0);
+    glUniform1f(gl->filter_u_p1, p1);
+    glUniform1f(gl->filter_u_p2, p2);
+    glUniform1f(gl->filter_u_p3, p3);
+    glUniform1f(gl->filter_u_p4, p4);
+    glUniform1f(gl->filter_u_p5, p5);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray((GLuint)gl->filter_a_pos);
+}
+
+void camerino_gl_filter_normalize(CamerinoGL *gl, CamerinoTarget *dst,
+                                  uint32_t texture, int flags)
+{
+    filter_pass(gl, dst, texture, 0.0f,
+                (flags & CAM_FLAG_FLIP) ? 0.0f : 1.0f,
+                (flags & CAM_FLAG_SWIZZLE) ? 1.0f : 0.0f,
+                (flags & CAM_FLAG_PREMULT) ? 1.0f : 0.0f,
+                (flags & CAM_FLAG_OPAQUE) ? 1.0f : 0.0f,
+                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+void camerino_gl_filter_color_correction(CamerinoGL *gl, CamerinoTarget *dst,
+                                         CamerinoTarget *src,
+                                         float brightness, float contrast, float saturation,
+                                         float hue, float gamma)
+{
+    if (!src)
+        return;
+    filter_pass(gl, dst, src->tex, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                brightness, contrast, saturation, hue, gamma, 0.0f);
+}
+
+void camerino_gl_filter_chroma_key(CamerinoGL *gl, CamerinoTarget *dst,
+                                   CamerinoTarget *src,
+                                   float key_r, float key_g, float key_b,
+                                   float similarity, float smoothness, float spill)
+{
+    if (!src)
+        return;
+    filter_pass(gl, dst, src->tex, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                key_r, key_g, key_b, similarity, smoothness, spill);
+}
+
+void camerino_gl_filter_blur(CamerinoGL *gl, CamerinoTarget *dst,
+                             CamerinoTarget *src, float radius, int vertical)
+{
+    if (!src)
+        return;
+    filter_pass(gl, dst, src->tex, vertical ? 4.0f : 3.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                radius, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pixels)

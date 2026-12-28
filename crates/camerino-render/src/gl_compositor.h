@@ -84,6 +84,16 @@ void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
                                          float crop_l, float crop_t, float crop_r, float crop_b,
                                          float opacity, int flags, float scale, int scale_filter);
 
+void camerino_gl_filter_normalize(CamerinoGL *gl, CamerinoTarget *dst, uint32_t texture, int flags);
+void camerino_gl_filter_color_correction(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
+                                         float brightness, float contrast, float saturation,
+                                         float hue, float gamma);
+void camerino_gl_filter_chroma_key(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
+                                   float key_r, float key_g, float key_b,
+                                   float similarity, float smoothness, float spill);
+void camerino_gl_filter_blur(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
+                             float radius, int vertical);
+
 uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pixels);
 void camerino_gl_texture_update(CamerinoGL *gl, uint32_t texture, int w, int h, const void *pixels);
 void camerino_gl_texture_destroy(CamerinoGL *gl, uint32_t texture);
