@@ -247,6 +247,7 @@ pub struct Ui {
     transition_button: gtk4::Button,
     transition_dropdown: gtk4::DropDown,
     duration_spin: gtk4::SpinButton,
+    stinger_button: gtk4::Button,
     inspector_box: gtk4::Box,
     mixer_box: gtk4::Box,
     mixer_master_box: gtk4::Box,
@@ -683,6 +684,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         initial_canvas_fps,
         initial_canvas_width,
         initial_canvas_height,
+        initial_show_stinger,
     ) = {
         let app = app_rc.borrow();
         (
@@ -692,6 +694,10 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             app.profile.canvas.fps.max(1) as f64,
             app.profile.canvas.width.max(1),
             app.profile.canvas.height.max(1),
+            matches!(
+                app.profile.transitions.selected.as_str(),
+                "stinger" | "random"
+            ),
         )
     };
     let application = APPLICATION
@@ -868,6 +874,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     duration_spin.set_value(300.0);
     transition_box.append(&duration_spin);
     let stinger_button = gtk4::Button::with_label("Stinger…");
+    stinger_button.set_visible(initial_show_stinger);
     transition_box.append(&stinger_button);
     let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
@@ -1136,6 +1143,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         transition_button: transition_button.clone(),
         transition_dropdown: transition_dropdown.clone(),
         duration_spin: duration_spin.clone(),
+        stinger_button: stinger_button.clone(),
         inspector_box: inspector_box.clone(),
         mixer_box: mixer_box.clone(),
         mixer_master_box: mixer_master_box.clone(),

@@ -604,6 +604,8 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         sel_id,
         "fade" | "random" | "slide_left" | "slide_right" | "slide_up" | "slide_down"
     ));
+    ui.stinger_button
+        .set_visible(matches!(sel_id, "stinger" | "random"));
     ui.syncing_transition.set(false);
 
     // Mute status label in inspector

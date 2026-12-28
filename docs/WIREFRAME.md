@@ -38,8 +38,9 @@ icon-only buttons.
 - **(4) Canvas / Preview pane**: editable canvas showing the active scene (title
   `Canvas — <scene>`), or `Preview — <scene>` in Studio Mode.
 - **(5) Program pane**: live output (`Program — <scene>`); present only in Studio Mode.
-- **(6) Transition bar**: Transition selector, `Duration (ms)` spin button and `Stinger…`
-  button always visible; `Cut` and `Transition` buttons only in Studio Mode.
+- **(6) Transition bar**: Transition selector and `Duration (ms)` spin button always visible;
+  `Stinger…` button only when the selected Transition is `Stinger` or `Random`; `Cut` and
+  `Transition` buttons only in Studio Mode.
 - **(7) Inspector**: scrolling property sheet for the selected Source Placement (or Source),
   on the right side of the main area above the dock.
 - **(8) Audio Mixer**: third column of the bottom dock; heading, vertically scrolling list of
@@ -68,7 +69,7 @@ icon-only buttons.
 │ │                     "Hello, world!"  (Text)                  │ │ Y        [    24 ]                                          │
 │ │  [BG] (Solid Color)                                          │ │ Width    [   320 ]                                          │
 │ └──────────────────────────────────────────────────────────────┘ │ ... (Inspector scrolls)                                     │
-│ Transition [Fade v] Duration (ms) [ 300 ] [Stinger…]             │                                                             │
+│ Transition [Fade v] Duration (ms) [ 300 ]                        │                                                             │
 ├──────────────────────────────┬───────────────────────────────┬───────────────────────────────────────────────────────────────┤
 │Scenes [+][Dup][Ren][x][^][v] │Sources[+][Del][^][v]          │ Audio Mixer                                                   │
 │ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [Mute][Mon][Filters]│
@@ -103,7 +104,7 @@ dock columns scroll vertically on their own when their content exceeds the dock 
 │ │                           │  │            [BG]           │     │ Transform                                                   │
 │ │      "Hello, world!"      │  │                           │     │ X        [    40 ]                                          │
 │ └───────────────────────────┘  └───────────────────────────┘     │ Y        [    24 ]                                          │
-│ Transition [Fade v] Duration (ms) [300] [Stinger…] [Cut] [Transition]│ ... (Inspector scrolls)                                  │
+│ Transition [Fade v] Duration (ms) [300]            [Cut] [Transition]│ ... (Inspector scrolls)                                  │
 ├──────────────────────────────┬───────────────────────────────┬───────────────────────────────────────────────────────────────┤
 │Scenes [+][Dup][Ren][x][^][v] │Sources[+][Del][^][v]          │ Audio Mixer                                                   │
 │ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [Mute][Mon][Filters]│
@@ -215,8 +216,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 ### (6) Transition bar
 
 - Always visible below the panes: `Transition` dropdown (`Cut`, `Fade`, `Slide Left`,
-  `Slide Right`, `Slide Up`, `Slide Down`, `Random`, `Stinger`), `Duration (ms)` spin button and
-  `Stinger…` button.
+  `Slide Right`, `Slide Up`, `Slide Down`, `Random`, `Stinger`) and `Duration (ms)` spin button.
+- `Stinger…` button is shown only when the selected Transition is `Stinger` or `Random`.
 - `Cut` and `Transition` buttons are shown only in Studio Mode and move Preview to Program.
 - Setting changes affect only the next Transition. A failed Stinger shows a toast and leaves the
   current Scene unchanged.
