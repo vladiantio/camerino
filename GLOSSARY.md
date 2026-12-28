@@ -118,7 +118,7 @@ An input of the Audio Mixer coming from a Microphone / Aux Source, a System Audi
 _Avoid_: Audio source, track (for a mixer input)
 
 **Audio Mixer**:
-The part of Camerino that combines audio channels, applies volume, mute and a reorderable chain of audio filters, and produces the mix sent to the outputs. Channels belonging to audio-only Sources are gated by the active Program Scene, crossfaded during Fade and Slide Transitions, still listed when inactive (dimmed and silent) and recorded as silent on their separate recording tracks.
+The part of Camerino that combines audio channels, applies volume, mute and a reorderable chain of audio filters, and produces the mix sent to the outputs. Channels belonging to audio-only Sources are gated by the active Program Scene, crossfaded during Fade and Slide Transitions, still listed when inactive (dimmed and silent) and recorded as silent on their separate recording tracks. Its pinned Output block meters the final mix at unity gain.
 
 **Monitoring**:
 Sending a channel's post-filter, post-volume signal to the default audio output for listening.
@@ -140,7 +140,7 @@ The per-Profile, in-memory, linear sequence of Undo Steps available during a Cam
 The system tray entry offered by a running instance, with quick actions and a tooltip reflecting its Output state. By default it stays visible for the whole lifetime of the process, regardless of window visibility or headless mode; when `tray.always` is disabled, hidden GUI instances show it in background mode and headless instances show it when enabled in the global settings.
 
 **Output**:
-A destination for the composed signal: a Recording or a Stream. Every Output uses the Canvas resolution and frame rate.
+A destination for the composed signal: a Recording or a Stream. Every Output uses the Canvas resolution and frame rate. In the Audio Mixer, the pinned **Output** block shows the level of the final mix sent to the Outputs.
 
 **Recording**:
 Output that stores the composed signal in a local fragmented MP4 file.

@@ -630,8 +630,8 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         let vus = ui.mixer_vus.borrow();
         let mut any_changed = false;
         for (id, cell) in vus.iter() {
-            let lv = if id == "__master__" {
-                peaks.master
+            let lv = if id == "__output__" {
+                peaks.output
             } else {
                 peaks.channels.get(id).copied().unwrap_or(0.0)
             };
@@ -655,8 +655,8 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
 }
 
 pub(crate) fn redraw_mixer_vus(ui: &Ui) {
-    // Find DrawingAreas inside channel rows and the pinned Master row.
-    for container in [&ui.mixer_box, &ui.mixer_master_box] {
+    // Find DrawingAreas inside channel blocks and the pinned Output block.
+    for container in [&ui.mixer_box, &ui.mixer_output_box] {
         let mut child = container.first_child();
         while let Some(widget) = child {
             if let Some(strip) = widget.downcast_ref::<gtk4::Box>() {

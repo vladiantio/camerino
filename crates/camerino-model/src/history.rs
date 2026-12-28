@@ -19,8 +19,6 @@ pub struct UndoableProfile {
     pub sources: Vec<SourceConfig>,
     pub scenes: Vec<SceneConfig>,
     pub audio_channels: Vec<AudioChannelConfig>,
-    pub master_volume: f32,
-    pub master_muted: bool,
     pub transitions: TransitionsConfig,
 }
 
@@ -30,8 +28,6 @@ impl UndoableProfile {
             sources: profile.sources.clone(),
             scenes: profile.scenes.clone(),
             audio_channels: profile.audio_channels.clone(),
-            master_volume: profile.master_volume,
-            master_muted: profile.master_muted,
             transitions: profile.transitions.clone(),
         };
         for source in &mut snapshot.sources {
@@ -49,8 +45,6 @@ impl UndoableProfile {
         profile.sources = self.sources.clone();
         profile.scenes = self.scenes.clone();
         profile.audio_channels = self.audio_channels.clone();
-        profile.master_volume = self.master_volume;
-        profile.master_muted = self.master_muted;
         profile.transitions = self.transitions.clone();
         for source in &mut profile.sources {
             match &mut source.kind {
@@ -434,55 +428,55 @@ mod tests {
         assert!(!history.can_undo());
         assert!(!history.can_redo());
 
-        profile.master_volume = 0.5;
-        assert!(history.record(&profile, "Change Master Volume", None));
-        assert_eq!(history.undo_label(), Some("Change Master Volume"));
+        profile.transitions.selected = "cut".into();
+        assert!(history.record(&profile, "Change Transition", None));
+        assert_eq!(history.undo_label(), Some("Change Transition"));
         assert!(!history.can_redo());
 
-        profile.master_muted = true;
-        assert!(history.record(&profile, "Toggle Master Mute", None));
-        assert_eq!(history.undo_label(), Some("Toggle Master Mute"));
+        profile.transitions.fade_duration_ms = 500;
+        assert!(history.record(&profile, "Change Transition Duration", None));
+        assert_eq!(history.undo_label(), Some("Change Transition Duration"));
 
         let step = history.undo(&profile).unwrap();
-        assert_eq!(step.label, "Toggle Master Mute");
+        assert_eq!(step.label, "Change Transition Duration");
         history.apply_step(&mut profile, &step);
-        assert!(!profile.master_muted);
-        assert_eq!(profile.master_volume, 0.5);
-        assert_eq!(history.undo_label(), Some("Change Master Volume"));
-        assert_eq!(history.redo_label(), Some("Toggle Master Mute"));
+        assert_eq!(profile.transitions.fade_duration_ms, 300);
+        assert_eq!(profile.transitions.selected, "cut");
+        assert_eq!(history.undo_label(), Some("Change Transition"));
+        assert_eq!(history.redo_label(), Some("Change Transition Duration"));
 
         let step = history.undo(&profile).unwrap();
-        assert_eq!(step.label, "Change Master Volume");
+        assert_eq!(step.label, "Change Transition");
         history.apply_step(&mut profile, &step);
-        assert_eq!(profile.master_volume, 1.0);
+        assert_eq!(profile.transitions.selected, "fade");
         assert!(!history.can_undo());
-        assert_eq!(history.redo_label(), Some("Change Master Volume"));
+        assert_eq!(history.redo_label(), Some("Change Transition"));
 
         let step = history.redo(&profile).unwrap();
         history.apply_step(&mut profile, &step);
-        assert_eq!(profile.master_volume, 0.5);
-        assert_eq!(history.redo_label(), Some("Toggle Master Mute"));
+        assert_eq!(profile.transitions.selected, "cut");
+        assert_eq!(history.redo_label(), Some("Change Transition Duration"));
         let step = history.redo(&profile).unwrap();
         history.apply_step(&mut profile, &step);
-        assert!(profile.master_muted);
+        assert_eq!(profile.transitions.fade_duration_ms, 500);
         assert!(!history.can_redo());
-        assert_eq!(history.undo_label(), Some("Toggle Master Mute"));
+        assert_eq!(history.undo_label(), Some("Change Transition Duration"));
     }
 
     #[test]
     fn new_edit_after_undo_clears_redo() {
         let mut profile = Profile::default();
         let mut history = History::new(&profile);
-        profile.master_volume = 0.5;
-        history.record(&profile, "Change Master Volume", None);
+        profile.transitions.selected = "cut".into();
+        history.record(&profile, "Change Transition", None);
         let step = history.undo(&profile).unwrap();
         history.apply_step(&mut profile, &step);
         assert!(history.can_redo());
 
-        profile.master_muted = true;
-        history.record(&profile, "Toggle Master Mute", None);
+        profile.transitions.fade_duration_ms = 500;
+        history.record(&profile, "Change Transition Duration", None);
         assert!(!history.can_redo());
-        assert_eq!(history.undo_label(), Some("Toggle Master Mute"));
+        assert_eq!(history.undo_label(), Some("Change Transition Duration"));
     }
 
     #[test]
@@ -490,65 +484,65 @@ mod tests {
         let mut profile = Profile::default();
         let mut history = History::new(&profile);
         let t0 = Instant::now();
-        let key = Some("master-volume");
+        let key = Some("fade-duration");
 
-        profile.master_volume = 0.9;
-        history.record_at(&profile, "Change Master Volume", key, t0);
-        profile.master_volume = 0.7;
+        profile.transitions.fade_duration_ms = 900;
+        history.record_at(&profile, "Change Transition Duration", key, t0);
+        profile.transitions.fade_duration_ms = 700;
         history.record_at(
             &profile,
-            "Change Master Volume",
+            "Change Transition Duration",
             key,
             t0 + Duration::from_millis(200),
         );
-        profile.master_volume = 0.4;
+        profile.transitions.fade_duration_ms = 400;
         history.record_at(
             &profile,
-            "Change Master Volume",
+            "Change Transition Duration",
             key,
             t0 + Duration::from_millis(500),
         );
 
         let step = history.undo(&profile).unwrap();
         history.apply_step(&mut profile, &step);
-        assert_eq!(profile.master_volume, 1.0);
+        assert_eq!(profile.transitions.fade_duration_ms, 300);
         assert!(!history.can_undo());
 
         // A new burst after the window is a separate step.
         let mut profile = Profile::default();
         let mut history = History::new(&profile);
         let t0 = Instant::now();
-        profile.master_volume = 0.8;
-        history.record_at(&profile, "Change Master Volume", key, t0);
-        profile.master_volume = 0.6;
+        profile.transitions.fade_duration_ms = 800;
+        history.record_at(&profile, "Change Transition Duration", key, t0);
+        profile.transitions.fade_duration_ms = 600;
         history.record_at(
             &profile,
-            "Change Master Volume",
+            "Change Transition Duration",
             key,
             t0 + COALESCE_WINDOW + Duration::from_millis(1),
         );
         assert!(history.undo(&profile).is_some());
         let step = history.undo(&profile).unwrap();
         history.apply_step(&mut profile, &step);
-        assert_eq!(profile.master_volume, 1.0);
+        assert_eq!(profile.transitions.fade_duration_ms, 300);
 
         // Explicit break (focus loss, scene/source change, discrete action).
         let mut profile = Profile::default();
         let mut history = History::new(&profile);
         let t0 = Instant::now();
-        profile.master_volume = 0.8;
-        history.record_at(&profile, "Change Master Volume", key, t0);
+        profile.transitions.fade_duration_ms = 800;
+        history.record_at(&profile, "Change Transition Duration", key, t0);
         history.break_coalesce();
-        profile.master_volume = 0.3;
+        profile.transitions.fade_duration_ms = 300;
         history.record_at(
             &profile,
-            "Change Master Volume",
+            "Change Transition Duration",
             key,
             t0 + Duration::from_millis(10),
         );
         let step = history.undo(&profile).unwrap();
         history.apply_step(&mut profile, &step);
-        assert_eq!(profile.master_volume, 0.8);
+        assert_eq!(profile.transitions.fade_duration_ms, 800);
     }
 
     #[test]
@@ -556,13 +550,13 @@ mod tests {
         let mut profile = Profile::default();
         let mut history = History::new(&profile);
         let t0 = Instant::now();
-        let key = Some("master-volume");
-        profile.master_volume = 0.5;
-        history.record_at(&profile, "Change Master Volume", key, t0);
-        profile.master_volume = 1.0;
+        let key = Some("fade-duration");
+        profile.transitions.fade_duration_ms = 500;
+        history.record_at(&profile, "Change Transition Duration", key, t0);
+        profile.transitions.fade_duration_ms = 300;
         history.record_at(
             &profile,
-            "Change Master Volume",
+            "Change Transition Duration",
             key,
             t0 + Duration::from_millis(50),
         );
@@ -575,8 +569,8 @@ mod tests {
         let mut profile = Profile::default();
         let mut history = History::new(&profile);
         for i in 0..(MAX_HISTORY_STEPS + 5) {
-            profile.master_volume = (i as f32 + 1.0) / 200.0;
-            history.record(&profile, "Change Master Volume", None);
+            profile.transitions.fade_duration_ms = i as u32 + 1;
+            history.record(&profile, "Change Transition Duration", None);
         }
         let mut undos = 0;
         while let Some(step) = history.undo(&profile) {
@@ -605,8 +599,8 @@ mod tests {
         ));
         let mut history = History::new(&profile);
 
-        profile.master_volume = 0.5;
-        history.record(&profile, "Change Master Volume", None);
+        profile.transitions.selected = "cut".into();
+        history.record(&profile, "Change Transition", None);
 
         // Excluded fields change outside the history.
         profile.canvas.width = 1280;
@@ -632,7 +626,7 @@ mod tests {
         let step = history.undo(&profile).unwrap();
         history.apply_step(&mut profile, &step);
 
-        assert_eq!(profile.master_volume, 1.0);
+        assert_eq!(profile.transitions.selected, "fade");
         // Excluded fields are untouched by Undo.
         assert_eq!(profile.canvas.width, 1280);
         assert_eq!(profile.canvas.height, 720);
@@ -658,8 +652,8 @@ mod tests {
     fn redo_after_excluded_change_keeps_excluded_fields() {
         let mut profile = Profile::default();
         let mut history = History::new(&profile);
-        profile.master_volume = 0.5;
-        history.record(&profile, "Change Master Volume", None);
+        profile.transitions.selected = "cut".into();
+        history.record(&profile, "Change Transition", None);
         let step = history.undo(&profile).unwrap();
         history.apply_step(&mut profile, &step);
 
@@ -668,7 +662,7 @@ mod tests {
 
         let step = history.redo(&profile).unwrap();
         history.apply_step(&mut profile, &step);
-        assert_eq!(profile.master_volume, 0.5);
+        assert_eq!(profile.transitions.selected, "cut");
         assert_eq!(profile.canvas.width, 1280);
         assert_eq!(profile.recording.directory, "/tmp/elsewhere");
     }
@@ -684,8 +678,8 @@ mod tests {
             },
         ));
         let mut history = History::new(&profile);
-        profile.master_volume = 0.2;
-        history.record(&profile, "Change Master Volume", None);
+        profile.transitions.selected = "cut".into();
+        history.record(&profile, "Change Transition", None);
         history.set_token("mon-1", Some("other".into()));
 
         let other = Profile::default();

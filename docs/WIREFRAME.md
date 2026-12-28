@@ -19,7 +19,8 @@ are added for readability. Several real properties shape the drawing: the Inspec
 vertical ScrolledWindow (only its top is visible at 800 px height); the bottom dock is above
 the status bar and its height is user-resizable with a vertical `GtkPaned` handle (initial
 ~240 px, minimum 140 px); each dock column scrolls vertically on its own; the Audio Mixer
-shows one horizontal row per channel with the Master row pinned at the bottom; and the status
+shows one stacked block per channel (header, full-width VU meter and full-width volume slider)
+separated by horizontal rules, with the Output meter pinned at the bottom; and the status
 bar uses fixed-width slots that do not shift when values change. Bracketed labels such as
 `[lock]`, `[eye]`, `[spk]`, `[mute]`, `[mon]`, `[filters]`, `[+]`, `[Dup]`, `[Ren]`, `[x]`,
 `[Del]`, `[^]`, `[v]` stand for icon-only buttons.
@@ -44,7 +45,8 @@ bar uses fixed-width slots that do not shift when values change. Bracketed label
 - **(7) Inspector**: scrolling property sheet for the selected Source Placement (or Source),
   on the right side of the main area above the dock.
 - **(8) Audio Mixer**: third column of the bottom dock; heading, vertically scrolling list of
-  audio channel rows, and the Master row pinned below a separator.
+  stacked audio channel blocks separated by horizontal rules, and the Output meter pinned
+  below a separator.
 - **(9) Status bar**: Output status widgets on the left, process/render metrics on the right.
 - **(10) Canvas selection overlay**: eight resize handles on the selected unlocked placement.
 - **(11) Bottom dock**: full-width panel above the status bar, separated from the main area by
@@ -72,12 +74,20 @@ bar uses fixed-width slots that do not shift when values change. Bracketed label
 │ Transition [Fade v] Duration (ms) [ 300 ]                        │                                                             │
 ├──────────────────────────────┬───────────────────────────────┬───────────────────────────────────────────────────────────────┤
 │Scenes [+][Dup][Ren][x][^][v] │Sources[+][Del][^][v]          │ Audio Mixer                                                   │
-│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [mute][mon][filters]│
-│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ System    VU [####.........] [===o-------] [mute][mon][filters]│
-│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ Browser   VU [.............] [==o--------] [mute][mon][filters]│
-│ │ BRB               │        │ │ Mic: USB     [spk]        │ │                                                               │
-│ └───────────────────┘        │ │ Text   [lock][eye]        │ ├───────────────────────────────────────────────────────────────┤
-│                              │ │ BG     [lock][eye]        │ │ Master    VU [######......] [=====o-----] [mute]              │
+│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB                                 [mute][mon][filters] │
+│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ [###################........................................] │
+│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ [======================o------------------------------------] │
+│ │ BRB               │        │ │ Mic: USB     [spk]        │ │ ───────────────────────────────────────────────────────────── │
+│ └───────────────────┘        │ │ Text   [lock][eye]        │ │ System                                   [mute][mon][filters] │
+│                              │ │ BG     [lock][eye]        │ │ [#########..................................................] │
+│                              │ │                           │ │ [============o----------------------------------------------] │
+│                              │ │                           │ │ ───────────────────────────────────────────────────────────── │
+│                              │ │                           │ │ Browser                                  [mute][mon][filters] │
+│                              │ │                           │ │ [...........................................................] │
+│                              │ │                           │ │ [=============o---------------------------------------------] │
+│                              │ │                           │ ├───────────────────────────────────────────────────────────────┤
+│                              │ │                           │ │ Output                                                        │
+│                              │ │                           │ │ [############...............................................] │
 ├──────────────────────────────┴───────────────────────────────┴───────────────────────────────────────────────────────────────┤
 │ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -107,12 +117,20 @@ dock columns scroll vertically on their own when their content exceeds the dock 
 │ Transition [Fade v] Duration (ms) [300]            [Cut] [Transition]│ ... (Inspector scrolls)                                  │
 ├──────────────────────────────┬───────────────────────────────┬───────────────────────────────────────────────────────────────┤
 │Scenes [+][Dup][Ren][x][^][v] │Sources[+][Del][^][v]          │ Audio Mixer                                                   │
-│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [mute][mon][filters]│
-│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ System    VU [####.........] [===o-------] [mute][mon][filters]│
-│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ Browser   VU [.............] [==o--------] [mute][mon][filters]│
-│ │ BRB               │        │ │ Mic: USB     [spk]        │ │                                                               │
-│ └───────────────────┘        │ │ Text   [lock][eye]        │ ├───────────────────────────────────────────────────────────────┤
-│                              │ │ BG     [lock][eye]        │ │ Master    VU [######......] [=====o-----] [mute]              │
+│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB                                 [mute][mon][filters] │
+│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ [###################........................................] │
+│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ [======================o------------------------------------] │
+│ │ BRB               │        │ │ Mic: USB     [spk]        │ │ ───────────────────────────────────────────────────────────── │
+│ └───────────────────┘        │ │ Text   [lock][eye]        │ │ System                                   [mute][mon][filters] │
+│                              │ │ BG     [lock][eye]        │ │ [#########..................................................] │
+│                              │ │                           │ │ [============o----------------------------------------------] │
+│                              │ │                           │ │ ───────────────────────────────────────────────────────────── │
+│                              │ │                           │ │ Browser                                  [mute][mon][filters] │
+│                              │ │                           │ │ [...........................................................] │
+│                              │ │                           │ │ [=============o---------------------------------------------] │
+│                              │ │                           │ ├───────────────────────────────────────────────────────────────┤
+│                              │ │                           │ │ Output                                                        │
+│                              │ │                           │ │ [############...............................................] │
 ├──────────────────────────────┴───────────────────────────────┴───────────────────────────────────────────────────────────────┤
 │ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -135,8 +153,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   the main area keeps its minimum and the dock stays usable. Inside the dock, Scenes (220 px)
   and Sources (260 px) keep their widths and each column scrolls vertically; the Audio Mixer
   takes the remaining width.
-- The Audio Mixer channel rows fill the available width and scroll vertically; the Master row
-  stays pinned at the bottom.
+- The Audio Mixer channel blocks fill the available width and scroll vertically; the Output
+  meter stays pinned at the bottom.
 - Status-bar widgets keep their fixed reserved widths, so Recording/Streaming toggling does not
   shift the metrics.
 - In Studio Mode, each pane has a 300×170 minimum request; with the Inspector this fits within
@@ -244,25 +262,29 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 
 ### (8) Audio Mixer
 
-- Third column of the bottom dock, taking the remaining width; channel rows fill that width and
-  scroll vertically above the pinned Master row.
+- Third column of the bottom dock, taking the remaining width; channel blocks fill that width
+  and scroll vertically above the pinned Output block.
 - There is no `Add Channel` menu or `Remove channel` button; every channel belongs to its Source.
   Media, Microphone / Aux and System Audio channels are created and removed with their Source.
-  The shared Browser channel is created with the first Browser Source and its row is shown
+  The shared Browser channel is created with the first Browser Source and its block is shown
   only while at least one Browser Source exists; otherwise it stays stored in the Profile,
   hidden, keeping its settings.
-- Each channel is one horizontal row: fixed-width name area (with optional dimmed `Not in
-  Program` caption for audio-only channels absent from the Program Scene — meters silent,
-  controls still editable — and optional `Device unavailable` error), VU meter, volume slider,
-  and icon-only `Mute`, `Mon` and `Filters` buttons. `Mute` (`audio-volume-high-symbolic` /
-  `audio-volume-muted-symbolic`, tooltips `Mute` / `Unmute`) and `Mon`
-  (`audio-headphones-symbolic`, tooltips `Enable monitoring` / `Disable monitoring`) are toggle
-  buttons with the standard GTK checked highlight; `Filters` (`emblem-system-symbolic`, tooltip
-  `Open audio filters`) opens the Audio Filters dialog.
-- The Master row is pinned below a horizontal separator at the bottom of the mixer column and
-  stays visible while channels scroll; it has a name, VU meter, volume slider and icon-only
-  `Mute` (`audio-volume-high-symbolic` / `audio-volume-muted-symbolic`, tooltips `Mute` /
-  `Unmute`). VU meters refresh at about 10 fps.
+- Each channel is a stacked block of three rows: a header with the channel name (and optional
+  parenthetical status) on the left and icon-only `Mute`, `Mon` and `Filters` buttons on the
+  right; a full-width VU meter row; and a full-width volume slider row. Horizontal separators
+  divide consecutive channel blocks, and blocks keep a 20 px right margin for the overlay
+  scrollbar. `Mute` (`audio-volume-high-symbolic` / `audio-volume-muted-symbolic`, tooltips
+  `Mute` / `Unmute`) and `Mon` (`audio-headphones-symbolic`, tooltips `Enable monitoring` /
+  `Disable monitoring`) are toggle buttons with the standard GTK checked highlight; `Filters`
+  (`emblem-system-symbolic`, tooltip `Open audio filters`) opens the Audio Filters dialog.
+- Audio-only channels absent from the current Program Scene show `(Not in Program)` next to the
+  name and the whole block is dimmed (meters silent, controls still editable); an unavailable
+  device shows `(Device unavailable)`. When both apply, the single parenthetical reads
+  `(Not in Program, Device unavailable)`. A long name ellipsizes while the parenthetical stays
+  visible; both expose full-text tooltips.
+- The Output block is pinned below a horizontal separator at the bottom of the mixer column and
+  stays visible while channels scroll; it has only the `Output` heading and a full-width VU
+  meter (no volume slider or Mute button). VU meters refresh at about 10 fps.
 
 ### (9) Status bar
 
@@ -352,7 +374,7 @@ State read by the main window:
   stroke, corners, shadows; type-specific fields.
 - Transition kind, duration and Stinger settings; undo/redo availability and step tooltips.
 - `audio_channels[]` (name, volume, muted, monitor, kind, runtime active-in-Program/device
-  status), `master_volume`, `master_muted`.
+  status).
 - Output runtime state: recording (`paused`, `elapsed`), stream (`reconnecting`, `elapsed`,
   `total_bitrate_kbps`).
 - Metrics snapshot: measured/configured FPS, optional GPU percent, CPU percent, PSS RAM MB.
@@ -360,7 +382,7 @@ State read by the main window:
 ## Accessibility Notes
 
 - Every icon-only button has a tooltip; the mixer's icon-only buttons also set explicit
-  accessible labels (`Mute channel`, `Monitor channel`, `Audio filters`, `Mute master`).
+  accessible labels (`Mute channel`, `Monitor channel`, `Audio filters`).
   Undo/Redo tooltips name the step they would undo/redo.
 - Status icons are always paired with text (`Not streaming`, `Recording …`, `Streaming …`,
   `Reconnecting …`), and fixed reserved widths/positions prevent neighboring indicators from

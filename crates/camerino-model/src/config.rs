@@ -1505,10 +1505,6 @@ pub struct Profile {
     pub scenes: Vec<SceneConfig>,
     #[serde(default)]
     pub audio_channels: Vec<AudioChannelConfig>,
-    #[serde(default = "default_volume")]
-    pub master_volume: f32,
-    #[serde(default)]
-    pub master_muted: bool,
     #[serde(default)]
     pub color_space: ColorSpace,
     #[serde(default)]
@@ -1533,8 +1529,6 @@ impl Default for Profile {
             studio_mode: true,
             scenes: default_scenes(),
             audio_channels: Vec::new(),
-            master_volume: 1.0,
-            master_muted: false,
             color_space: ColorSpace::Bt709,
             color_range: ColorRange::Limited,
             transitions: TransitionsConfig::default(),
@@ -1580,8 +1574,6 @@ impl Serialize for Profile {
             studio_mode: self.studio_mode,
             scenes,
             audio_channels: &self.audio_channels,
-            master_volume: self.master_volume,
-            master_muted: self.master_muted,
             color_space: self.color_space,
             color_range: self.color_range,
             transitions: &self.transitions,
@@ -1599,8 +1591,6 @@ struct ProfileSer<'a> {
     studio_mode: bool,
     scenes: Vec<SceneSer<'a>>,
     audio_channels: &'a [AudioChannelConfig],
-    master_volume: f32,
-    master_muted: bool,
     color_space: ColorSpace,
     color_range: ColorRange,
     transitions: &'a TransitionsConfig,
@@ -1673,10 +1663,6 @@ struct ProfileDe {
     scenes: Vec<SceneDe>,
     #[serde(default)]
     audio_channels: Vec<AudioChannelConfig>,
-    #[serde(default = "default_volume")]
-    master_volume: f32,
-    #[serde(default)]
-    master_muted: bool,
     #[serde(default)]
     color_space: Option<ColorSpace>,
     #[serde(default)]
@@ -1819,8 +1805,6 @@ impl From<ProfileDe> for Profile {
             studio_mode: de.studio_mode,
             scenes,
             audio_channels: de.audio_channels,
-            master_volume: de.master_volume,
-            master_muted: de.master_muted,
             color_space,
             color_range,
             transitions: de.transitions,
@@ -3869,6 +3853,18 @@ volume = 1.25
         let text = toml::to_string_pretty(&Profile::default()).unwrap();
         assert!(!text.lines().any(|l| l.trim_start().starts_with("key =")));
         assert!(!text.contains("\"key\""));
+    }
+
+    #[test]
+    fn legacy_master_volume_and_mute_keys_are_ignored() {
+        let legacy = r#"
+master_volume = 0.25
+master_muted = true
+"#;
+        let profile: Profile = toml::from_str(legacy).unwrap();
+        let text = toml::to_string_pretty(&profile).unwrap();
+        assert!(!text.contains("master_volume"));
+        assert!(!text.contains("master_muted"));
     }
 
     #[test]

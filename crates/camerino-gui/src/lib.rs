@@ -250,7 +250,7 @@ pub struct Ui {
     stinger_button: gtk4::Button,
     inspector_box: gtk4::Box,
     mixer_box: gtk4::Box,
-    mixer_master_box: gtk4::Box,
+    mixer_output_box: gtk4::Box,
     mixer_vus: Rc<RefCell<HashMap<String, Rc<Cell<f32>>>>>,
     pub toast_overlay: adw::ToastOverlay,
     syncing_lists: Rc<Cell<bool>>,
@@ -998,7 +998,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     dock.append(&sources_col);
     dock.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
 
-    // Audio Mixer column: channels scroll vertically as rows, Master pinned at the bottom.
+    // Audio Mixer column: channel blocks scroll vertically, Output meter pinned at the bottom.
     let mixer_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     mixer_col.set_hexpand(true);
     mixer_col.set_margin_top(4);
@@ -1015,15 +1015,15 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     let mixer_scroll = gtk4::ScrolledWindow::new();
     mixer_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     mixer_scroll.set_vexpand(true);
-    let mixer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let mixer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     mixer_box.set_margin_top(2);
     mixer_box.set_margin_bottom(2);
     mixer_scroll.set_child(Some(&mixer_box));
     mixer_col.append(&mixer_scroll);
     mixer_col.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-    let mixer_master_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    mixer_master_box.set_margin_top(2);
-    mixer_col.append(&mixer_master_box);
+    let mixer_output_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    mixer_output_box.set_margin_top(2);
+    mixer_col.append(&mixer_output_box);
     dock.append(&mixer_col);
 
     let content_paned = gtk4::Paned::new(gtk4::Orientation::Vertical);
@@ -1146,7 +1146,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         stinger_button: stinger_button.clone(),
         inspector_box: inspector_box.clone(),
         mixer_box: mixer_box.clone(),
-        mixer_master_box: mixer_master_box.clone(),
+        mixer_output_box: mixer_output_box.clone(),
         mixer_vus: Rc::new(RefCell::new(HashMap::new())),
         toast_overlay: toast_overlay.clone(),
         syncing_lists: Rc::new(Cell::new(false)),

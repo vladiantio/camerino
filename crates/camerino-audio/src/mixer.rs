@@ -84,8 +84,6 @@ pub struct MixerChannel {
 
 pub struct MixerState {
     pub channels: Vec<MixerChannel>,
-    pub master_volume: f32,
-    pub master_muted: bool,
     pub scene_mix: SceneAudioMix,
 }
 
@@ -98,7 +96,7 @@ pub struct OutputAudioSink {
 #[derive(Default, Clone)]
 pub struct PeakState {
     pub channels: HashMap<String, f32>,
-    pub master: f32,
+    pub output: f32,
 }
 
 pub struct MixerShared {
@@ -114,8 +112,6 @@ impl MixerShared {
         Self {
             state: Mutex::new(MixerState {
                 channels: Vec::new(),
-                master_volume: 1.0,
-                master_muted: false,
                 scene_mix: SceneAudioMix::default(),
             }),
             outputs: Mutex::new(Vec::new()),
@@ -259,8 +255,6 @@ impl AudioEngine {
         {
             let mut state = self.shared.state.lock().unwrap();
             state.channels = channels;
-            state.master_volume = profile.master_volume.clamp(0.0, 2.0);
-            state.master_muted = profile.master_muted;
         }
 
         {
@@ -564,16 +558,12 @@ fn mixer_loop(shared: Arc<MixerShared>, stop: Arc<AtomicBool>) {
 fn mix_step(shared: &MixerShared, dsps: &mut HashMap<String, ChannelDsp>) {
     struct Snapshot {
         channels: Vec<MixerChannel>,
-        master_volume: f32,
-        master_muted: bool,
         scene_mix: SceneAudioMix,
     }
     let snap = {
         let state = shared.state.lock().unwrap();
         Snapshot {
             channels: state.channels.clone(),
-            master_volume: state.master_volume,
-            master_muted: state.master_muted,
             scene_mix: state.scene_mix.clone(),
         }
     };
@@ -624,17 +614,11 @@ fn mix_step(shared: &MixerShared, dsps: &mut HashMap<String, ChannelDsp>) {
         }
     }
 
-    let master_gain = if snap.master_muted {
-        0.0
-    } else {
-        snap.master_volume
-    };
-    let mut master_peak = 0.0f32;
-    for s in mix.iter_mut() {
-        *s *= master_gain;
+    let mut output_peak = 0.0f32;
+    for s in mix.iter() {
         let a = s.abs();
-        if a > master_peak {
-            master_peak = a;
+        if a > output_peak {
+            output_peak = a;
         }
     }
 
@@ -662,7 +646,7 @@ fn mix_step(shared: &MixerShared, dsps: &mut HashMap<String, ChannelDsp>) {
     {
         let mut peaks = shared.peaks.lock().unwrap();
         peaks.channels = channel_peaks;
-        peaks.master = master_peak;
+        peaks.output = output_peak;
     }
 }
 

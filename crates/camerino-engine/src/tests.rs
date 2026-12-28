@@ -1304,36 +1304,36 @@ fn history_coalescing_uses_manual_clock() {
     let mut profile = Profile::default();
     let mut history = History::new(&profile);
     let clock = ManualClock::new(Instant::now());
-    let key = Some("master-volume");
+    let key = Some("fade-duration");
 
-    profile.master_volume = 0.8;
-    history.record_at(&profile, "Change Master Volume", key, clock.now());
+    profile.transitions.fade_duration_ms = 800;
+    history.record_at(&profile, "Change Transition Duration", key, clock.now());
     clock.advance(Duration::from_millis(200));
-    profile.master_volume = 0.6;
-    history.record_at(&profile, "Change Master Volume", key, clock.now());
+    profile.transitions.fade_duration_ms = 600;
+    history.record_at(&profile, "Change Transition Duration", key, clock.now());
     clock.advance(Duration::from_millis(100));
-    profile.master_volume = 0.5;
-    history.record_at(&profile, "Change Master Volume", key, clock.now());
+    profile.transitions.fade_duration_ms = 500;
+    history.record_at(&profile, "Change Transition Duration", key, clock.now());
 
     let step = history.undo(&profile).unwrap();
     history.apply_step(&mut profile, &step);
-    assert_eq!(profile.master_volume, 1.0);
+    assert_eq!(profile.transitions.fade_duration_ms, 300);
     assert!(!history.can_undo());
 
     let mut profile = Profile::default();
     let mut history = History::new(&profile);
     let clock = ManualClock::new(Instant::now());
-    profile.master_volume = 0.8;
-    history.record_at(&profile, "Change Master Volume", key, clock.now());
+    profile.transitions.fade_duration_ms = 800;
+    history.record_at(&profile, "Change Transition Duration", key, clock.now());
     clock.advance(COALESCE_WINDOW + Duration::from_millis(1));
-    profile.master_volume = 0.6;
-    history.record_at(&profile, "Change Master Volume", key, clock.now());
+    profile.transitions.fade_duration_ms = 600;
+    history.record_at(&profile, "Change Transition Duration", key, clock.now());
     let step = history.undo(&profile).unwrap();
     history.apply_step(&mut profile, &step);
-    assert_eq!(profile.master_volume, 0.8);
+    assert_eq!(profile.transitions.fade_duration_ms, 800);
     let step = history.undo(&profile).unwrap();
     history.apply_step(&mut profile, &step);
-    assert_eq!(profile.master_volume, 1.0);
+    assert_eq!(profile.transitions.fade_duration_ms, 300);
 }
 
 #[test]

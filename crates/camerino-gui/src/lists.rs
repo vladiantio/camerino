@@ -208,8 +208,8 @@ fn set_mixer_monitor_state(button: &gtk4::ToggleButton, monitoring: bool) {
 
 pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     clear_box(&ui.mixer_box);
-    clear_box(&ui.mixer_master_box);
-    let (channels, master_volume, master_muted, channel_states, has_browser_source) = {
+    clear_box(&ui.mixer_output_box);
+    let (channels, channel_states, has_browser_source) = {
         let app = app_rc.borrow();
         let channels = app.profile.audio_channels.clone();
         let has_browser_source = app
@@ -235,33 +235,39 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 (ch.id.clone(), (active, status))
             })
             .collect();
-        (
-            channels,
-            app.profile.master_volume,
-            app.profile.master_muted,
-            states,
-            has_browser_source,
-        )
+        (channels, states, has_browser_source)
     };
     let mut vus: HashMap<String, Rc<Cell<f32>>> = HashMap::new();
+    let mut first_visible = true;
 
     for ch in &channels {
         if ch.kind == AudioChannelKind::Browser && !has_browser_source {
             continue;
         }
+        if !first_visible {
+            let separator = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+            separator.set_margin_end(20);
+            ui.mixer_box.append(&separator);
+        }
+        first_visible = false;
+
         let id = ch.id.clone();
-        let strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        strip.set_hexpand(true);
-        // Leave room for the overlay scrollbar so the mixer buttons stay clear.
-        strip.set_margin_end(20);
-        let name_box = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-        name_box.set_size_request(130, -1);
+        let block = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        block.set_hexpand(true);
+        // Leave room for the overlay scrollbar so the mixer controls stay clear.
+        block.set_margin_end(20);
+
+        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let name_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        name_box.set_hexpand(true);
         name_box.set_valign(gtk4::Align::Center);
         let name = gtk4::Label::new(Some(&ch.name));
         name.set_xalign(0.0);
         name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        name.set_tooltip_text(Some(&ch.name));
         name.add_css_class("heading");
         name_box.append(&name);
+
         let is_device_source = matches!(
             ch.kind,
             AudioChannelKind::AudioInput | AudioChannelKind::AudioOutput
@@ -270,40 +276,33 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             .get(&id)
             .cloned()
             .unwrap_or((true, String::new()));
+        let mut statuses: Vec<&str> = Vec::new();
         if is_device_source && !active_in_program {
-            strip.set_opacity(0.62);
-            name.add_css_class("dim-label");
-            let inactive = gtk4::Label::new(Some("Not in Program"));
-            inactive.set_xalign(0.0);
-            inactive.add_css_class("dim-label");
-            inactive.add_css_class("caption");
-            name_box.append(&inactive);
+            statuses.push("Not in Program");
         }
-        if is_device_source && !device_status.is_empty() && device_status != "Capturing" {
-            let status_label = gtk4::Label::new(Some(&device_status));
+        let device_error =
+            is_device_source && !device_status.is_empty() && device_status != "Capturing";
+        if device_error {
+            statuses.push(device_status.as_str());
+        }
+        if is_device_source && !active_in_program {
+            block.set_opacity(0.62);
+            name.add_css_class("dim-label");
+        }
+        if !statuses.is_empty() {
+            let status_text = format!("({})", statuses.join(", "));
+            let status_label = gtk4::Label::new(Some(&status_text));
             status_label.set_xalign(0.0);
-            status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            status_label.set_tooltip_text(Some(&device_status));
-            status_label.add_css_class("field-error");
+            status_label.set_tooltip_text(Some(&status_text));
             status_label.add_css_class("caption");
+            if device_error {
+                status_label.add_css_class("field-error");
+            } else {
+                status_label.add_css_class("dim-label");
+            }
             name_box.append(&status_label);
         }
-        strip.append(&name_box);
-
-        let level = Rc::new(Cell::new(0.0f32));
-        vus.insert(id.clone(), level.clone());
-        let vu = build_vu_meter(level.clone());
-        vu.set_hexpand(false);
-        vu.set_size_request(70, -1);
-        vu.set_valign(gtk4::Align::Center);
-        strip.append(&vu);
-
-        let volume = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.0, 0.01);
-        volume.set_draw_value(false);
-        volume.set_value(ch.volume as f64);
-        volume.set_hexpand(true);
-        volume.set_valign(gtk4::Align::Center);
-        strip.append(&volume);
+        header.append(&name_box);
 
         let mute = gtk4::ToggleButton::new();
         mute.add_css_class("mixer-row-button");
@@ -320,9 +319,24 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         filters.set_valign(gtk4::Align::Center);
         filters.set_tooltip_text(Some("Open audio filters"));
         filters.update_property(&[gtk4::accessible::Property::Label("Audio filters")]);
-        strip.append(&mute);
-        strip.append(&monitor);
-        strip.append(&filters);
+        header.append(&mute);
+        header.append(&monitor);
+        header.append(&filters);
+        block.append(&header);
+
+        let level = Rc::new(Cell::new(0.0f32));
+        vus.insert(id.clone(), level.clone());
+        let vu = build_vu_meter(level);
+        vu.set_hexpand(true);
+        vu.set_valign(gtk4::Align::Center);
+        block.append(&vu);
+
+        let volume = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.0, 0.01);
+        volume.set_draw_value(false);
+        volume.set_value(ch.volume as f64);
+        volume.set_hexpand(true);
+        volume.set_valign(gtk4::Align::Center);
+        block.append(&volume);
 
         break_coalesce_on_focus_leave(&volume, app_rc);
         {
@@ -371,69 +385,33 @@ pub(crate) fn rebuild_mixer(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 open_filters_dialog(&app_rc, &id);
             });
         }
-        ui.mixer_box.append(&strip);
+        ui.mixer_box.append(&block);
     }
 
-    // Master row (pinned at the bottom of the mixer column)
-    let strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    strip.set_hexpand(true);
-    // Match the channel rows' scrollbar margin so the Mute buttons line up.
-    strip.set_margin_end(20);
-    let name_box = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-    name_box.set_size_request(130, -1);
-    name_box.set_valign(gtk4::Align::Center);
-    let name = gtk4::Label::new(Some("Master"));
+    // Output block (pinned at the bottom of the mixer column): name and VU only.
+    let output = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    output.set_hexpand(true);
+    // Match the channel blocks' scrollbar margin so the meters line up.
+    output.set_margin_end(20);
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let name = gtk4::Label::new(Some("Output"));
     name.set_xalign(0.0);
     name.add_css_class("heading");
-    name_box.append(&name);
-    strip.append(&name_box);
+    header.append(&name);
+    output.append(&header);
     let level = Rc::new(Cell::new(0.0f32));
-    vus.insert("__master__".to_string(), level.clone());
-    let vu = build_vu_meter(level.clone());
-    vu.set_hexpand(false);
-    vu.set_size_request(70, -1);
+    vus.insert("__output__".to_string(), level.clone());
+    let vu = build_vu_meter(level);
+    vu.set_hexpand(true);
     vu.set_valign(gtk4::Align::Center);
-    strip.append(&vu);
-    let volume = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 1.0, 0.01);
-    volume.set_draw_value(false);
-    volume.set_value(master_volume as f64);
-    volume.set_hexpand(true);
-    volume.set_valign(gtk4::Align::Center);
-    strip.append(&volume);
-    let mute = gtk4::ToggleButton::new();
-    mute.add_css_class("mixer-row-button");
-    mute.set_valign(gtk4::Align::Center);
-    mute.update_property(&[gtk4::accessible::Property::Label("Mute master")]);
-    set_mixer_mute_state(&mute, master_muted);
-    strip.append(&mute);
-    break_coalesce_on_focus_leave(&volume, app_rc);
-    {
-        let app_rc = app_rc.clone();
-        volume.connect_value_changed(move |s| {
-            let v = s.value() as f32;
-            {
-                let mut app = app_rc.borrow_mut();
-                app.profile.master_volume = v;
-                app.apply_live("Change Master Volume", Some("master-volume"));
-            }
-        });
-    }
-    {
-        let app_rc = app_rc.clone();
-        mute.connect_toggled(move |b| {
-            set_mixer_mute_state(b, b.is_active());
-            let mut app = app_rc.borrow_mut();
-            app.profile.master_muted = b.is_active();
-            app.apply_live("Toggle Master Mute", None);
-        });
-    }
-    ui.mixer_master_box.append(&strip);
+    output.append(&vu);
+    ui.mixer_output_box.append(&output);
     *ui.mixer_vus.borrow_mut() = vus;
 }
 
 pub(crate) fn build_vu_meter(level: Rc<Cell<f32>>) -> gtk4::DrawingArea {
     let area = gtk4::DrawingArea::new();
-    area.set_content_height(14);
+    area.set_content_height(12);
     area.set_hexpand(true);
     area.set_draw_func(move |_, cr, w, h| {
         let w = w as f64;
