@@ -32,9 +32,9 @@ use camerino_contracts::output::{OutputBackend, OutputKind};
 use camerino_model::bounds;
 use camerino_model::config::YuvConversionSpec;
 use camerino_model::config::{
-    AudioChannelKind, BrowserMode, CanvasConfig, PreviewConfig, Profile, RecordingConfig,
-    SceneConfig, ShadowConfig, ShadowKind, SourceConfig, SourceKind, SourcePlacement,
-    VideoFilterConfig,
+    AudioChannelKind, BackdropFilterConfig, BrowserMode, CanvasConfig, PreviewConfig, Profile,
+    RecordingConfig, ScaleFilter, SceneConfig, ShadowConfig, ShadowKind, SourceConfig, SourceKind,
+    SourcePlacement, VideoFilterConfig,
 };
 use camerino_output::backend::RealOutputBackend;
 use camerino_render::gl::{
@@ -755,6 +755,7 @@ pub struct Engine {
     output_fps: crate::fps::OutputFps,
     yuv_converters: HashMap<YuvConversionSpec, YuvFrameConverter>,
     filter_scratch: RefCell<FilterScratch>,
+    backdrop_scratch: RefCell<FilterScratch>,
     gl: Rc<GlEngine>,
 }
 

@@ -2,8 +2,8 @@ use super::*;
 use camerino_contracts::clock::ManualClock;
 use camerino_contracts::output::OutputBackend;
 use camerino_model::config::{
-    BoundsMode, ColorRange, ColorSpace, ScaleFilter, ShadowConfig, ShadowKind, SourcePlacement,
-    StrokeAlign, TransitionsConfig, VideoFilterConfig,
+    BackdropFilterConfig, BoundsMode, ColorRange, ColorSpace, ScaleFilter, ShadowConfig,
+    ShadowKind, SourcePlacement, StrokeAlign, TransitionsConfig, VideoFilterConfig,
 };
 use camerino_model::history::{History, COALESCE_WINDOW};
 
@@ -1583,6 +1583,263 @@ fn render_scene_color_correction_adjusts_solid_color_content() {
     assert!(
         center[0] > 160 && center[0] < 200 && (center[0] as i32 - center[1] as i32).abs() <= 2,
         "brightness should lift the solid gray {center:?}"
+    );
+}
+
+#[test]
+fn render_scene_backdrop_blur_softens_lower_placement_inside_frame() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let red_kind = SourceKind::SolidColor {
+        color: "#ff0000".into(),
+    };
+    let blue_kind = SourceKind::SolidColor {
+        color: "#0000ff".into(),
+    };
+    let missing_kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-red", "Red", red_kind.clone()));
+    profile
+        .sources
+        .push(SourceConfig::new("src-blue", "Blue", blue_kind.clone()));
+    profile.sources.push(SourceConfig::new(
+        "src-upper",
+        "Upper",
+        missing_kind.clone(),
+    ));
+    let mut top = SourcePlacement::new("src-red", &red_kind, 160, 90);
+    top.x = 0.0;
+    top.y = 0.0;
+    top.w = 160.0;
+    top.h = 45.0;
+    let mut bottom = SourcePlacement::new("src-blue", &blue_kind, 160, 90);
+    bottom.x = 0.0;
+    bottom.y = 45.0;
+    bottom.w = 160.0;
+    bottom.h = 45.0;
+    let mut upper = SourcePlacement::new("src-upper", &missing_kind, 160, 90);
+    upper.x = 40.0;
+    upper.y = 10.0;
+    upper.w = 80.0;
+    upper.h = 70.0;
+    upper.backdrop_filters.push(BackdropFilterConfig::Blur {
+        enabled: true,
+        radius: 20.0,
+    });
+    profile.scenes[0].placements.push(top);
+    profile.scenes[0].placements.push(bottom);
+    profile.scenes[0].placements.push(upper);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let edge = pixel(80, 45);
+    assert!(
+        edge[0] > 70 && edge[2] > 70,
+        "backdrop blur should mix top red and bottom blue at the boundary {edge:?}"
+    );
+    let upper_band = pixel(80, 18);
+    assert!(
+        upper_band[0] > 200 && upper_band[2] < 40,
+        "blurred backdrop should preserve top red away from the edge {upper_band:?}"
+    );
+    let outside = pixel(20, 18);
+    assert!(
+        outside[0] > 240 && outside[2] < 15,
+        "outside the placement frame the lower placement stays sharp {outside:?}"
+    );
+}
+
+#[test]
+fn render_scene_backdrop_color_correction_clips_corners_opacity_and_disable() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let gray_kind = SourceKind::SolidColor {
+        color: "#808080".into(),
+    };
+    let missing_kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-gray", "Gray", gray_kind.clone()));
+    profile.sources.push(SourceConfig::new(
+        "src-upper",
+        "Upper",
+        missing_kind.clone(),
+    ));
+    let mut lower = SourcePlacement::new("src-gray", &gray_kind, 160, 90);
+    lower.x = 0.0;
+    lower.y = 0.0;
+    lower.w = 160.0;
+    lower.h = 90.0;
+    let mut upper = SourcePlacement::new("src-upper", &missing_kind, 160, 90);
+    upper.x = 40.0;
+    upper.y = 20.0;
+    upper.w = 80.0;
+    upper.h = 50.0;
+    upper.corner_radius = 25.0;
+    upper.opacity = 0.5;
+    upper
+        .backdrop_filters
+        .push(BackdropFilterConfig::ColorCorrection {
+            enabled: true,
+            brightness: 100.0,
+            contrast: 0.0,
+            saturation: 100.0,
+            hue: 0.0,
+            gamma: 1.0,
+        });
+    profile.scenes[0].placements.push(lower);
+    profile.scenes[0].placements.push(upper);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    let read_pixel = |x: usize, y: usize| -> [u8; 4] {
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    engine.render_scene(&scene, &dst, 1.0);
+    let center = read_pixel(80, 45);
+    assert!(
+        center[0] > 175 && center[0] < 210 && (center[0] as i32 - center[1] as i32).abs() <= 3,
+        "brightened backdrop at half opacity should be light gray {center:?}"
+    );
+    let corner = read_pixel(40, 20);
+    assert!(
+        (corner[0] as i32 - 128).abs() <= 3,
+        "rounded corner should keep the untouched lower gray {corner:?}"
+    );
+
+    let mut disabled_scene = scene.clone();
+    disabled_scene.placements[1].backdrop_filters[0].set_enabled(false);
+    engine.render_scene(&disabled_scene, &dst, 1.0);
+    let plain = read_pixel(80, 45);
+    assert!(
+        (plain[0] as i32 - 128).abs() <= 3,
+        "disabled backdrop chain should leave the lower placement unchanged {plain:?}"
+    );
+    disabled_scene.placements[1].backdrop_filters.clear();
+    engine.render_scene(&disabled_scene, &dst, 1.0);
+    let empty = read_pixel(80, 45);
+    assert!(
+        (empty[0] as i32 - 128).abs() <= 3,
+        "empty backdrop chain should leave the lower placement unchanged {empty:?}"
+    );
+}
+
+#[test]
+fn render_scene_backdrop_filters_paint_under_fill_and_content() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let gray_kind = SourceKind::SolidColor {
+        color: "#808080".into(),
+    };
+    let missing_kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    let green_kind = SourceKind::SolidColor {
+        color: "#00ff0080".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-gray", "Gray", gray_kind.clone()));
+    profile.sources.push(SourceConfig::new(
+        "src-upper",
+        "Upper",
+        missing_kind.clone(),
+    ));
+    profile.sources.push(SourceConfig::new(
+        "src-content",
+        "Content",
+        green_kind.clone(),
+    ));
+    let mut lower = SourcePlacement::new("src-gray", &gray_kind, 160, 90);
+    lower.x = 0.0;
+    lower.y = 0.0;
+    lower.w = 160.0;
+    lower.h = 90.0;
+    let mut fill_upper = SourcePlacement::new("src-upper", &missing_kind, 160, 90);
+    fill_upper.x = 20.0;
+    fill_upper.y = 10.0;
+    fill_upper.w = 50.0;
+    fill_upper.h = 70.0;
+    fill_upper.fill_enabled = true;
+    fill_upper.fill_color = "#ff000080".into();
+    fill_upper
+        .backdrop_filters
+        .push(BackdropFilterConfig::new_color_correction());
+    if let BackdropFilterConfig::ColorCorrection { brightness, .. } =
+        &mut fill_upper.backdrop_filters[0]
+    {
+        *brightness = 100.0;
+    }
+    let mut content_upper = SourcePlacement::new("src-content", &green_kind, 160, 90);
+    content_upper.x = 90.0;
+    content_upper.y = 10.0;
+    content_upper.w = 50.0;
+    content_upper.h = 70.0;
+    content_upper
+        .backdrop_filters
+        .push(BackdropFilterConfig::ColorCorrection {
+            enabled: true,
+            brightness: 100.0,
+            contrast: 0.0,
+            saturation: 100.0,
+            hue: 0.0,
+            gamma: 1.0,
+        });
+    profile.scenes[0].placements.push(lower);
+    profile.scenes[0].placements.push(fill_upper);
+    profile.scenes[0].placements.push(content_upper);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let fill_px = pixel(45, 45);
+    assert!(
+        fill_px[0] > 240 && fill_px[1] > 90 && fill_px[1] < 170 && fill_px[2] > 90,
+        "translucent red Fill should tint the brightened backdrop {fill_px:?}"
+    );
+    let content_px = pixel(115, 45);
+    assert!(
+        content_px[1] > 235 && content_px[0] > 90 && content_px[0] < 170,
+        "translucent content should draw over the brightened backdrop {content_px:?}"
     );
 }
 

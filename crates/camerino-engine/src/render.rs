@@ -729,6 +729,132 @@ impl Engine {
         Some(draw(result))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_backdrop_filters(
+        &self,
+        target: &GlTarget,
+        frame: bounds::Rect,
+        radius: f32,
+        filters: &[BackdropFilterConfig],
+        opacity: f32,
+        scale: f32,
+    ) {
+        if !(scale.is_finite() && scale > 0.0) {
+            return;
+        }
+        let active: Vec<&BackdropFilterConfig> = filters
+            .iter()
+            .filter(|filter| filter.is_enabled())
+            .collect();
+        if active.is_empty() || target.width == 0 || target.height == 0 {
+            return;
+        }
+        let mut pad_canvas = 0.0_f32;
+        for filter in &active {
+            if let BackdropFilterConfig::Blur { radius, .. } = filter {
+                if radius.is_finite() && *radius > 0.0 {
+                    let sigma = *radius * scale * 0.5;
+                    if sigma >= 0.25 {
+                        let step = (sigma * 3.0 / 16.0).max(1.0);
+                        pad_canvas += 16.0 * step / scale;
+                    }
+                }
+            }
+        }
+        let pad_px = pad_canvas * scale + 2.0;
+        let fx0 = frame.x * scale;
+        let fy0 = frame.y * scale;
+        let fx1 = (frame.x + frame.w) * scale;
+        let fy1 = (frame.y + frame.h) * scale;
+        if !(fx0.is_finite() && fy0.is_finite() && fx1.is_finite() && fy1.is_finite()) {
+            return;
+        }
+        let width = target.width as f32;
+        let height = target.height as f32;
+        let rx0 = (fx0 - pad_px).floor().clamp(0.0, width) as u32;
+        let ry0 = (fy0 - pad_px).floor().clamp(0.0, height) as u32;
+        let rx1 = (fx1 + pad_px).ceil().clamp(0.0, width) as u32;
+        let ry1 = (fy1 + pad_px).ceil().clamp(0.0, height) as u32;
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let rw = rx1 - rx0;
+        let rh = ry1 - ry0;
+        {
+            let mut scratch = self.backdrop_scratch.borrow_mut();
+            let Some((a, b)) = scratch.ensure(&self.gl, rw, rh) else {
+                return;
+            };
+            self.gl.filter_copy_region(
+                a,
+                target.texture_id(),
+                width,
+                height,
+                rx0 as f32,
+                (target.height - ry1) as f32,
+            );
+            let mut current_is_a = true;
+            for filter in &active {
+                let (src, dst) = if current_is_a { (a, b) } else { (b, a) };
+                match filter {
+                    BackdropFilterConfig::ColorCorrection {
+                        brightness,
+                        contrast,
+                        saturation,
+                        hue,
+                        gamma,
+                        ..
+                    } => {
+                        self.gl.filter_color_correction(
+                            dst,
+                            src,
+                            *brightness,
+                            *contrast,
+                            *saturation,
+                            *hue,
+                            *gamma,
+                        );
+                        current_is_a = !current_is_a;
+                    }
+                    BackdropFilterConfig::Blur { radius, .. } => {
+                        let radius_px = *radius * scale;
+                        if !radius_px.is_finite() || radius_px < 0.5 {
+                            continue;
+                        }
+                        self.gl.filter_blur(dst, src, radius_px, false);
+                        current_is_a = !current_is_a;
+                        let (src2, dst2) = if current_is_a { (a, b) } else { (b, a) };
+                        self.gl.filter_blur(dst2, src2, radius_px, true);
+                        current_is_a = !current_is_a;
+                    }
+                }
+            }
+            let result = if current_is_a { a } else { b };
+            let crop_l = fx0 - rx0 as f32;
+            let crop_t = fy0 - ry0 as f32;
+            let crop_r = rx1 as f32 - fx1;
+            let crop_b = ry1 as f32 - fy1;
+            self.gl.bind_target(Some(target));
+            self.gl.draw_target_ex_filtered(
+                target,
+                result,
+                frame.x,
+                frame.y,
+                frame.w,
+                frame.h,
+                radius,
+                crop_l,
+                crop_t,
+                crop_r,
+                crop_b,
+                opacity,
+                FLAG_FLIP | FLAG_PREMULT,
+                scale,
+                ScaleFilter::Bilinear,
+            );
+        }
+    }
+
     pub(crate) fn render_scene(&self, scene: &SceneConfig, target: &GlTarget, scale: f32) {
         self.gl.bind_target(Some(target));
         self.gl.clear(0.0, 0.0, 0.0, 1.0);
@@ -766,6 +892,19 @@ impl Engine {
                 }
             }
             let frame = bounds::decoration_frame(placement);
+            if !placement.backdrop_filters.is_empty() {
+                if let Some(frame) = frame {
+                    let radius = bounds::clamped_corner_radius(placement.corner_radius, frame);
+                    self.apply_backdrop_filters(
+                        target,
+                        frame,
+                        radius,
+                        &placement.backdrop_filters,
+                        opacity,
+                        scale,
+                    );
+                }
+            }
             if placement.fill_enabled && !solid {
                 if let Some(frame) = frame {
                     let [r, g, b, a] = color_to_rgb(&placement.fill_color);

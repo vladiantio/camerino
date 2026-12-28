@@ -189,6 +189,15 @@ extern "C" {
         texture: u32,
         flags: c_int,
     );
+    fn camerino_gl_filter_copy_region(
+        gl: *mut CamerinoGL,
+        dst: *mut CamerinoTarget,
+        texture: u32,
+        src_w: f32,
+        src_h: f32,
+        src_x: f32,
+        src_y: f32,
+    );
     fn camerino_gl_filter_color_correction(
         gl: *mut CamerinoGL,
         dst: *mut CamerinoTarget,
@@ -795,6 +804,22 @@ impl GlEngine {
     pub fn filter_normalize(&self, dst: &GlTarget, texture: u32, flags: c_int) {
         unsafe {
             camerino_gl_filter_normalize(self.ptr, dst.ptr, texture, flags);
+        }
+    }
+
+    /// Copies a sub-rectangle of a target texture into `dst` at 1:1 scale.
+    /// Coordinates use the source's GL texture space (origin bottom-left).
+    pub fn filter_copy_region(
+        &self,
+        dst: &GlTarget,
+        texture: u32,
+        src_w: f32,
+        src_h: f32,
+        src_x: f32,
+        src_y: f32,
+    ) {
+        unsafe {
+            camerino_gl_filter_copy_region(self.ptr, dst.ptr, texture, src_w, src_h, src_x, src_y);
         }
     }
 

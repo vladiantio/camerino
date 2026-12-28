@@ -590,6 +590,8 @@ pub struct SourcePlacement {
     pub shadows: Vec<ShadowConfig>,
     #[serde(default)]
     pub filters: Vec<VideoFilterConfig>,
+    #[serde(default)]
+    pub backdrop_filters: Vec<BackdropFilterConfig>,
 }
 
 impl SourcePlacement {
@@ -652,6 +654,7 @@ impl SourcePlacement {
             corner_radius: 0.0,
             shadows: Vec::new(),
             filters: Vec::new(),
+            backdrop_filters: Vec::new(),
         }
     }
 }
@@ -684,6 +687,33 @@ pub enum VideoFilterConfig {
         smoothness: f32,
         #[serde(default)]
         spill: f32,
+    },
+    Blur {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default = "default_video_blur_radius")]
+        radius: f32,
+    },
+}
+
+/// Filters applied to the already-composed Canvas behind a Source Placement
+/// within its Placement Frame, before Fill and content are painted.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BackdropFilterConfig {
+    ColorCorrection {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default)]
+        brightness: f32,
+        #[serde(default)]
+        contrast: f32,
+        #[serde(default = "default_video_saturation")]
+        saturation: f32,
+        #[serde(default)]
+        hue: f32,
+        #[serde(default = "default_video_gamma")]
+        gamma: f32,
     },
     Blur {
         #[serde(default = "default_true")]
@@ -814,6 +844,71 @@ impl VideoFilterConfig {
                 spill: clamp_filter_value(*spill, 0.0, 100.0, 0.0),
             },
             VideoFilterConfig::Blur { enabled, radius } => VideoFilterConfig::Blur {
+                enabled: *enabled,
+                radius: clamp_filter_value(*radius, 0.0, 200.0, 10.0),
+            },
+        }
+    }
+}
+
+impl BackdropFilterConfig {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            BackdropFilterConfig::ColorCorrection { .. } => "Color Correction",
+            BackdropFilterConfig::Blur { .. } => "Blur",
+        }
+    }
+
+    pub fn new_color_correction() -> Self {
+        Self::ColorCorrection {
+            enabled: true,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: default_video_saturation(),
+            hue: 0.0,
+            gamma: default_video_gamma(),
+        }
+    }
+
+    pub fn new_blur() -> Self {
+        Self::Blur {
+            enabled: true,
+            radius: default_video_blur_radius(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            BackdropFilterConfig::ColorCorrection { enabled, .. }
+            | BackdropFilterConfig::Blur { enabled, .. } => *enabled,
+        }
+    }
+
+    pub fn set_enabled(&mut self, active: bool) {
+        match self {
+            BackdropFilterConfig::ColorCorrection { enabled, .. }
+            | BackdropFilterConfig::Blur { enabled, .. } => *enabled = active,
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        match self {
+            BackdropFilterConfig::ColorCorrection {
+                enabled,
+                brightness,
+                contrast,
+                saturation,
+                hue,
+                gamma,
+            } => BackdropFilterConfig::ColorCorrection {
+                enabled: *enabled,
+                brightness: clamp_filter_value(*brightness, -100.0, 100.0, 0.0),
+                contrast: clamp_filter_value(*contrast, -100.0, 100.0, 0.0),
+                saturation: clamp_filter_value(*saturation, 0.0, 200.0, 100.0),
+                hue: clamp_filter_value(*hue, -180.0, 180.0, 0.0),
+                gamma: clamp_filter_value(*gamma, 0.1, 3.0, 1.0),
+            },
+            BackdropFilterConfig::Blur { enabled, radius } => BackdropFilterConfig::Blur {
                 enabled: *enabled,
                 radius: clamp_filter_value(*radius, 0.0, 200.0, 10.0),
             },
@@ -1976,6 +2071,7 @@ impl From<ProfileDe> for Profile {
                     corner_radius: 0.0,
                     shadows: Vec::new(),
                     filters: Vec::new(),
+                    backdrop_filters: Vec::new(),
                 });
             }
             scenes.push(SceneConfig {
@@ -2221,6 +2317,9 @@ impl Profile {
                     }
                 }
                 for filter in &mut placement.filters {
+                    *filter = filter.sanitized();
+                }
+                for filter in &mut placement.backdrop_filters {
                     *filter = filter.sanitized();
                 }
             }
@@ -3581,6 +3680,115 @@ radius = -4.0
         assert_eq!(
             filters[2],
             VideoFilterConfig::Blur {
+                enabled: true,
+                radius: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn placement_backdrop_filters_serialize_defaults_and_roundtrip() {
+        let legacy = "source_id = \"src-1\"\n";
+        let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
+        assert!(parsed.backdrop_filters.is_empty());
+
+        let partial = r#"
+source_id = "src-1"
+
+[[backdrop_filters]]
+type = "blur"
+
+[[backdrop_filters]]
+type = "color_correction"
+brightness = 10.0
+"#;
+        let parsed: SourcePlacement = toml::from_str(partial).unwrap();
+        assert_eq!(
+            parsed.backdrop_filters[0],
+            BackdropFilterConfig::Blur {
+                enabled: true,
+                radius: 10.0,
+            }
+        );
+        assert_eq!(
+            parsed.backdrop_filters[1],
+            BackdropFilterConfig::ColorCorrection {
+                enabled: true,
+                brightness: 10.0,
+                contrast: 0.0,
+                saturation: 100.0,
+                hue: 0.0,
+                gamma: 1.0,
+            }
+        );
+
+        let kind = SourceKind::SolidColor {
+            color: "#112233".into(),
+        };
+        let mut placement = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        placement
+            .backdrop_filters
+            .push(BackdropFilterConfig::new_color_correction());
+        placement
+            .backdrop_filters
+            .push(BackdropFilterConfig::new_blur());
+        let text = toml::to_string(&placement).unwrap();
+        assert!(text.contains("[[backdrop_filters]]"));
+        assert!(text.contains("type = \"color_correction\""));
+        assert!(text.contains("type = \"blur\""));
+        let parsed: SourcePlacement = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, placement);
+
+        let defaults = BackdropFilterConfig::new_color_correction();
+        assert!(defaults.is_enabled());
+        assert_eq!(defaults.kind_name(), "Color Correction");
+        assert_eq!(BackdropFilterConfig::new_blur().kind_name(), "Blur");
+    }
+
+    #[test]
+    fn backdrop_filters_sanitize_bounds_on_normalize() {
+        let text = r##"
+[[sources]]
+id = "src-1"
+name = "Color"
+type = "solid_color"
+color = "#112233"
+
+[[scenes]]
+id = "scene-1"
+name = "Scene 1"
+
+[[scenes.placements]]
+source_id = "src-1"
+
+[[scenes.placements.backdrop_filters]]
+type = "color_correction"
+brightness = 500.0
+contrast = -500.0
+saturation = -10.0
+hue = 999.0
+gamma = 0.0
+
+[[scenes.placements.backdrop_filters]]
+type = "blur"
+radius = -4.0
+"##;
+        let profile: Profile = toml::from_str(text).unwrap();
+        let filters = &profile.scenes[0].placements[0].backdrop_filters;
+        assert_eq!(
+            filters[0],
+            BackdropFilterConfig::ColorCorrection {
+                enabled: true,
+                brightness: 100.0,
+                contrast: -100.0,
+                saturation: 0.0,
+                hue: 180.0,
+                gamma: 0.1,
+            }
+        );
+        assert_eq!(
+            filters[1],
+            BackdropFilterConfig::Blur {
                 enabled: true,
                 radius: 0.0,
             }

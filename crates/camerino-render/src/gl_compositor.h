@@ -85,6 +85,9 @@ void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
                                          float opacity, int flags, float scale, int scale_filter);
 
 void camerino_gl_filter_normalize(CamerinoGL *gl, CamerinoTarget *dst, uint32_t texture, int flags);
+void camerino_gl_filter_copy_region(CamerinoGL *gl, CamerinoTarget *dst,
+                                    uint32_t texture, float src_w, float src_h,
+                                    float src_x, float src_y);
 void camerino_gl_filter_color_correction(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
                                          float brightness, float contrast, float saturation,
                                          float hue, float gamma);

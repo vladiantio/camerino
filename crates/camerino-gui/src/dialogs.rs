@@ -1936,3 +1936,488 @@ pub(crate) fn rebuild_video_filter_rows(
         container.append(&frame);
     }
 }
+
+fn update_backdrop_filter_placement(
+    app: &mut App,
+    scene_id: &str,
+    source_id: &str,
+    edit: impl FnOnce(&mut Vec<BackdropFilterConfig>) -> bool,
+) -> bool {
+    let Some(scene) = app.profile.scene_mut(scene_id) else {
+        return false;
+    };
+    let Some(placement) = scene
+        .placements
+        .iter_mut()
+        .find(|placement| placement.source_id == source_id)
+    else {
+        return false;
+    };
+    edit(&mut placement.backdrop_filters)
+}
+
+fn set_backdrop_filter_numeric(filter: &mut BackdropFilterConfig, field: usize, value: f32) {
+    match filter {
+        BackdropFilterConfig::ColorCorrection {
+            brightness,
+            contrast,
+            saturation,
+            hue,
+            gamma,
+            ..
+        } => match field {
+            0 => *brightness = value,
+            1 => *contrast = value,
+            2 => *saturation = value,
+            3 => *hue = value,
+            _ => *gamma = value,
+        },
+        BackdropFilterConfig::Blur { radius, .. } => *radius = value,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_backdrop_filter_slider(
+    grid: &gtk4::Grid,
+    row: i32,
+    label: &str,
+    initial: f32,
+    min: f64,
+    max: f64,
+    step: f64,
+    digits: u32,
+    app_rc: &Rc<RefCell<App>>,
+    scene_id: &str,
+    source_id: &str,
+    idx: usize,
+    field: usize,
+) {
+    let lbl = gtk4::Label::new(Some(label));
+    lbl.set_xalign(0.0);
+    lbl.add_css_class("dim-label");
+    grid.attach(&lbl, 0, row, 1, 1);
+    let value = clamped_spin_value(initial, min, max, min);
+    let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, min, max, step);
+    scale.set_draw_value(false);
+    scale.set_hexpand(true);
+    scale.set_valign(gtk4::Align::Center);
+    scale.set_value(value);
+    let spin = spin_new(min, max, step, digits);
+    spin.set_width_chars(8);
+    spin.set_halign(gtk4::Align::End);
+    spin.set_valign(gtk4::Align::Center);
+    spin.set_value(value);
+    grid.attach(&scale, 1, row, 1, 1);
+    grid.attach(&spin, 2, row, 1, 1);
+    break_coalesce_on_focus_leave(&scale, app_rc);
+    break_coalesce_on_focus_leave(&spin, app_rc);
+    let updating = Rc::new(Cell::new(false));
+    {
+        let app_rc = app_rc.clone();
+        let scene_id = scene_id.to_string();
+        let source_id = source_id.to_string();
+        let updating = updating.clone();
+        let spin_sync = spin.clone();
+        scale.connect_value_changed(move |s| {
+            if updating.get() {
+                return;
+            }
+            let value = s.value() as f32;
+            updating.set(true);
+            spin_sync.set_value(s.value());
+            updating.set(false);
+            let mut app = app_rc.borrow_mut();
+            let changed =
+                update_backdrop_filter_placement(&mut app, &scene_id, &source_id, |filters| {
+                    if let Some(filter) = filters.get_mut(idx) {
+                        set_backdrop_filter_numeric(filter, field, value);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if changed {
+                let key = format!("backdrop-filter:{scene_id}:{source_id}:{idx}:{field}");
+                app.apply_live("Edit Backdrop Filter", Some(&key));
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let scene_id = scene_id.to_string();
+        let source_id = source_id.to_string();
+        let updating = updating.clone();
+        let scale_sync = scale.clone();
+        spin.connect_value_changed(move |s| {
+            if updating.get() {
+                return;
+            }
+            let value = s.value() as f32;
+            updating.set(true);
+            scale_sync.set_value(s.value());
+            updating.set(false);
+            let mut app = app_rc.borrow_mut();
+            let changed =
+                update_backdrop_filter_placement(&mut app, &scene_id, &source_id, |filters| {
+                    if let Some(filter) = filters.get_mut(idx) {
+                        set_backdrop_filter_numeric(filter, field, value);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if changed {
+                let key = format!("backdrop-filter:{scene_id}:{source_id}:{idx}:{field}");
+                app.apply_live("Edit Backdrop Filter", Some(&key));
+            }
+        });
+    }
+}
+
+fn add_backdrop_filter_to_placement(
+    app_rc: &Rc<RefCell<App>>,
+    scene_id: &str,
+    source_id: &str,
+    filter: BackdropFilterConfig,
+    container: &gtk4::Box,
+) {
+    let label = format!("Add Backdrop {}", filter.kind_name());
+    {
+        let mut app = app_rc.borrow_mut();
+        let changed = update_backdrop_filter_placement(&mut app, scene_id, source_id, |filters| {
+            filters.push(filter);
+            true
+        });
+        if changed {
+            app.apply_live(&label, None);
+        }
+    }
+    rebuild_backdrop_filter_rows(app_rc, container, scene_id, source_id);
+}
+
+pub(crate) fn open_backdrop_filters_dialog(app_rc: &Rc<RefCell<App>>, source_id: &str) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let (scene_id, scene_name, source_name) = {
+        let app = app_rc.borrow();
+        let scene_id = app.editor_scene_id();
+        let Some(scene) = app.profile.scene(&scene_id) else {
+            return;
+        };
+        if !scene
+            .placements
+            .iter()
+            .any(|placement| placement.source_id == source_id)
+        {
+            return;
+        }
+        let Some(source) = app.profile.source(source_id) else {
+            return;
+        };
+        (scene_id, scene.name.clone(), source.name.clone())
+    };
+    let window = gtk4::Window::builder()
+        .title(format!("Backdrop Filters — {source_name} ({scene_name})"))
+        .transient_for(&parent)
+        .modal(true)
+        .default_width(520)
+        .default_height(560)
+        .build();
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+    let add_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let add_btn = gtk4::MenuButton::new();
+    add_btn.set_label("Add filter");
+    let add_popover = gtk4::Popover::new();
+    let add_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    add_box.set_margin_top(6);
+    add_box.set_margin_bottom(6);
+    add_box.set_margin_start(6);
+    add_box.set_margin_end(6);
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_vexpand(true);
+    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    scroller.set_child(Some(&list_box));
+    for (label, filter) in [
+        (
+            "Color Correction",
+            BackdropFilterConfig::new_color_correction(),
+        ),
+        ("Blur", BackdropFilterConfig::new_blur()),
+    ] {
+        let btn = gtk4::Button::with_label(label);
+        btn.add_css_class("flat");
+        let app_rc = app_rc.clone();
+        let add_popover = add_popover.clone();
+        let list_box = list_box.clone();
+        let scene_id = scene_id.clone();
+        let source_id = source_id.to_string();
+        btn.connect_clicked(move |_| {
+            add_backdrop_filter_to_placement(
+                &app_rc,
+                &scene_id,
+                &source_id,
+                filter.clone(),
+                &list_box,
+            );
+            add_popover.popdown();
+        });
+        add_box.append(&btn);
+    }
+    add_popover.set_child(Some(&add_box));
+    add_btn.set_popover(Some(&add_popover));
+    add_row.append(&add_btn);
+    root.append(&add_row);
+    root.append(&scroller);
+    let close = gtk4::Button::with_label("Close");
+    close.set_halign(gtk4::Align::End);
+    {
+        let window = window.clone();
+        close.connect_clicked(move |_| window.close());
+    }
+    root.append(&close);
+    window.set_child(Some(&root));
+    rebuild_backdrop_filter_rows(app_rc, &list_box, &scene_id, source_id);
+    window.present();
+}
+
+pub(crate) fn rebuild_backdrop_filter_rows(
+    app_rc: &Rc<RefCell<App>>,
+    container: &gtk4::Box,
+    scene_id: &str,
+    source_id: &str,
+) {
+    clear_box(container);
+    let filters = {
+        let app = app_rc.borrow();
+        app.profile
+            .scene(scene_id)
+            .and_then(|scene| {
+                scene
+                    .placements
+                    .iter()
+                    .find(|placement| placement.source_id == source_id)
+            })
+            .map(|placement| placement.backdrop_filters.clone())
+            .unwrap_or_default()
+    };
+    if filters.is_empty() {
+        let hint = gtk4::Label::new(Some("No filters yet. Add one above."));
+        hint.add_css_class("dim-label");
+        container.append(&hint);
+        return;
+    }
+    for (idx, filter) in filters.iter().enumerate() {
+        let frame = gtk4::Frame::new(None);
+        let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        vbox.set_margin_top(8);
+        vbox.set_margin_bottom(8);
+        vbox.set_margin_start(8);
+        vbox.set_margin_end(8);
+        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let title = gtk4::Label::new(Some(filter.kind_name()));
+        title.add_css_class("heading");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        let up = gtk4::Button::from_icon_name("go-up-symbolic");
+        let down = gtk4::Button::from_icon_name("go-down-symbolic");
+        let remove = gtk4::Button::from_icon_name("user-trash-symbolic");
+        up.set_tooltip_text(Some("Move filter earlier"));
+        down.set_tooltip_text(Some("Move filter later"));
+        remove.set_tooltip_text(Some("Remove filter"));
+        up.set_sensitive(idx > 0);
+        down.set_sensitive(idx + 1 < filters.len());
+        header.append(&title);
+        header.append(&up);
+        header.append(&down);
+        header.append(&remove);
+        vbox.append(&header);
+
+        let en_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let en_lbl = gtk4::Label::new(Some("Enabled"));
+        en_lbl.set_xalign(0.0);
+        en_lbl.set_hexpand(true);
+        let en_switch = gtk4::Switch::new();
+        en_switch.set_active(filter.is_enabled());
+        en_row.append(&en_lbl);
+        en_row.append(&en_switch);
+        vbox.append(&en_row);
+        {
+            let app_rc = app_rc.clone();
+            let scene_id = scene_id.to_string();
+            let source_id = source_id.to_string();
+            en_switch.connect_state_set(move |_, active| {
+                let mut app = app_rc.borrow_mut();
+                let changed =
+                    update_backdrop_filter_placement(&mut app, &scene_id, &source_id, |filters| {
+                        if let Some(filter) = filters.get_mut(idx) {
+                            filter.set_enabled(active);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if changed {
+                    app.apply_live("Toggle Backdrop Filter", None);
+                }
+                glib::Propagation::Proceed
+            });
+        }
+
+        match filter {
+            BackdropFilterConfig::ColorCorrection {
+                brightness,
+                contrast,
+                saturation,
+                hue,
+                gamma,
+                ..
+            } => {
+                let grid = helper_grid();
+                attach_backdrop_filter_slider(
+                    &grid,
+                    0,
+                    "Brightness",
+                    *brightness,
+                    -100.0,
+                    100.0,
+                    1.0,
+                    1,
+                    app_rc,
+                    scene_id,
+                    source_id,
+                    idx,
+                    0,
+                );
+                attach_backdrop_filter_slider(
+                    &grid, 1, "Contrast", *contrast, -100.0, 100.0, 1.0, 1, app_rc, scene_id,
+                    source_id, idx, 1,
+                );
+                attach_backdrop_filter_slider(
+                    &grid,
+                    2,
+                    "Saturation",
+                    *saturation,
+                    0.0,
+                    200.0,
+                    1.0,
+                    1,
+                    app_rc,
+                    scene_id,
+                    source_id,
+                    idx,
+                    2,
+                );
+                attach_backdrop_filter_slider(
+                    &grid, 3, "Hue", *hue, -180.0, 180.0, 1.0, 1, app_rc, scene_id, source_id, idx,
+                    3,
+                );
+                attach_backdrop_filter_slider(
+                    &grid, 4, "Gamma", *gamma, 0.1, 3.0, 0.05, 2, app_rc, scene_id, source_id, idx,
+                    4,
+                );
+                vbox.append(&grid);
+            }
+            BackdropFilterConfig::Blur { radius, .. } => {
+                let grid = helper_grid();
+                attach_backdrop_filter_slider(
+                    &grid, 0, "Radius", *radius, 0.0, 200.0, 0.5, 1, app_rc, scene_id, source_id,
+                    idx, 0,
+                );
+                vbox.append(&grid);
+            }
+        }
+
+        {
+            let app_rc = app_rc.clone();
+            let scene_id = scene_id.to_string();
+            let source_id = source_id.to_string();
+            let container = container.clone();
+            up.connect_clicked(move |_| {
+                {
+                    let mut app = app_rc.borrow_mut();
+                    let changed = update_backdrop_filter_placement(
+                        &mut app,
+                        &scene_id,
+                        &source_id,
+                        |filters| {
+                            if idx > 0 && idx < filters.len() {
+                                filters.swap(idx, idx - 1);
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    );
+                    if changed {
+                        app.apply_live("Reorder Backdrop Filter", None);
+                    }
+                }
+                rebuild_backdrop_filter_rows(&app_rc, &container, &scene_id, &source_id);
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let scene_id = scene_id.to_string();
+            let source_id = source_id.to_string();
+            let container = container.clone();
+            down.connect_clicked(move |_| {
+                {
+                    let mut app = app_rc.borrow_mut();
+                    let changed = update_backdrop_filter_placement(
+                        &mut app,
+                        &scene_id,
+                        &source_id,
+                        |filters| {
+                            if idx + 1 < filters.len() {
+                                filters.swap(idx, idx + 1);
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    );
+                    if changed {
+                        app.apply_live("Reorder Backdrop Filter", None);
+                    }
+                }
+                rebuild_backdrop_filter_rows(&app_rc, &container, &scene_id, &source_id);
+            });
+        }
+        {
+            let app_rc = app_rc.clone();
+            let scene_id = scene_id.to_string();
+            let source_id = source_id.to_string();
+            let container = container.clone();
+            remove.connect_clicked(move |_| {
+                {
+                    let mut app = app_rc.borrow_mut();
+                    let changed = update_backdrop_filter_placement(
+                        &mut app,
+                        &scene_id,
+                        &source_id,
+                        |filters| {
+                            if idx < filters.len() {
+                                filters.remove(idx);
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    );
+                    if changed {
+                        app.apply_live("Remove Backdrop Filter", None);
+                    }
+                }
+                rebuild_backdrop_filter_rows(&app_rc, &container, &scene_id, &source_id);
+            });
+        }
+        frame.set_child(Some(&vbox));
+        container.append(&frame);
+    }
+}
