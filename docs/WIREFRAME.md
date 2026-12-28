@@ -13,12 +13,15 @@ Two drawings are included:
 2. Studio Mode layout — Preview and Program panes, with the Cut and Transition buttons.
 
 The drawings are schematic, not pixel-accurate: panel widths are roughly proportional to the
-real size requests (left panel 230 px, Inspector 310 px, center expands), and the vertical
-rules between panels are added for readability (the app separates panels with spacing, not
-lines). Three real properties shape the drawing: the Inspector is a vertical ScrolledWindow
-(only its top is visible at 800 px height), the Audio Mixer scrolls horizontally, and the
-status bar uses fixed-width slots that do not shift when values change. Bracketed labels such
-as `[lock]`, `[eye]`, `[spk]`, `[+]`, `[Dup]`, `[Ren]`, `[x]`, `[Del]`, `[^]`, `[v]` stand for
+real size requests (center expands, Inspector 310 px, bottom dock columns Scenes 220 px and
+Sources 260 px with the Audio Mixer taking the remaining width), and the rules between panels
+are added for readability. Several real properties shape the drawing: the Inspector is a
+vertical ScrolledWindow (only its top is visible at 800 px height); the bottom dock is above
+the status bar and its height is user-resizable with a vertical `GtkPaned` handle (initial
+~240 px, minimum 140 px); each dock column scrolls vertically on its own; the Audio Mixer
+shows one horizontal row per channel with the Master row pinned at the bottom; and the status
+bar uses fixed-width slots that do not shift when values change. Bracketed labels such as
+`[lock]`, `[eye]`, `[spk]`, `[+]`, `[Dup]`, `[Ren]`, `[x]`, `[Del]`, `[^]`, `[v]` stand for
 icon-only buttons.
 
 ## Components
@@ -26,124 +29,90 @@ icon-only buttons.
 - **(1) Header bar** (`AdwHeaderBar`): Record/Stop, Pause/Resume (visible only while recording),
   Stream/Stop Stream on the left; centered `Profile: <name>` title; Undo, Redo, Studio Mode
   toggle, Canvas preview eye toggle, Preferences and Quit on the right.
-- **(2) Scenes panel**: `Scenes` heading with add, duplicate, rename, remove, move up and move
-  down buttons, then the scene list.
-- **(3) Sources panel**: `Sources` heading with add-source menu, remove, move up and move down
-  buttons, then the current scene's Source Placements (topmost layer first) with per-row lock
-  and eye buttons, or a Speaker (mute in this scene) button for audio-only Sources.
+- **(2) Scenes panel**: first column of the bottom dock; `Scenes` heading with add, duplicate,
+  rename, remove, move up and move down buttons, then the scene list.
+- **(3) Sources panel**: second column of the bottom dock; `Sources` heading with add-source
+  menu, remove, move up and move down buttons, then the current scene's Source Placements
+  (topmost layer first) with per-row lock and eye buttons, or a Speaker (mute in this scene)
+  button for audio-only Sources.
 - **(4) Canvas / Preview pane**: editable canvas showing the active scene (title
   `Canvas — <scene>`), or `Preview — <scene>` in Studio Mode.
 - **(5) Program pane**: live output (`Program — <scene>`); present only in Studio Mode.
 - **(6) Transition bar**: Transition selector, `Duration (ms)` spin button and `Stinger…`
   button always visible; `Cut` and `Transition` buttons only in Studio Mode.
-- **(7) Inspector**: scrolling property sheet for the selected Source Placement (or Source).
-- **(8) Audio Mixer**: heading, horizontal strip list of audio channels
-  and the Master strip.
+- **(7) Inspector**: scrolling property sheet for the selected Source Placement (or Source),
+  on the right side of the main area above the dock.
+- **(8) Audio Mixer**: third column of the bottom dock; heading, vertically scrolling list of
+  audio channel rows, and the Master row pinned below a separator.
 - **(9) Status bar**: Output status widgets on the left, process/render metrics on the right.
 - **(10) Canvas selection overlay**: eight resize handles on the selected unlocked placement.
+- **(11) Bottom dock**: full-width panel above the status bar, separated from the main area by
+  a draggable vertical `GtkPaned` handle; contains the Scenes, Sources and Audio Mixer columns
+  from left to right with independent vertical scrolling.
 
 ## Base Layout — 1280×800, no Studio Mode, idle
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ [Record] [Stream]                                         Profile: Podcast    [Undo] [Redo] [Studio Mode] [Eye] [Prefs] [Quit] │
-├──────────────────────────────┬──────────────────────────────────────────────────────────────────────┬──────────────────────────┤
-│Scenes [+][Dup][Ren][x][^][v] │ (4) Canvas - Interview                                               │ (7) Logo                 │
-│ ┌───────────────────┐        │ ┌──────────────────────────────────────────────────────────────────┐ │ Used in 2 scenes         │
-│ │ Intro             │        │ │                                                                  │ │ [ Logo              ]    │
-│ │>Interview         │        │ │            o───────────────────o───────────────────o             │ │ Visible            [on]  │
-│ │ BRB               │        │ │            │ [Logo]                                │             │ │ Locked           [off]   │
-│ └───────────────────┘        │ │            │                                       │             │ │ Opacity                  │
-│                              │ │            │          (Live camera image)          │             │ │ [======o-------------]   │
-│ Sources[+][Del][^][v]        │ │            o                                       o             │ │ Transform                │
-│ ┌───────────────────┐        │ │            │                                       │             │ │ X        [    40 ]       │
-│ │>Logo   [lock][eye]│        │ │            │                                       │             │ │ Y        [    24 ]       │
-│ │ Webcam [lock][eye]│        │ │            o───────────────────o───────────────────o             │ │ Width    [   320 ]       │
-│ │ Mic: USB     [spk]│        │ │                                                                  │ │ Height   [   180 ]       │
-│ │ Text   [lock][eye]│        │ │                     "Hello, world!"  (Text)                      │ │ Bounds                   │
-│ │ BG     [lock][eye]│        │ │                                                                  │ │ Mode     [Auto   v]      │
-│ └───────────────────┘        │ │  [BG] (Solid Color)                                              │ │ Alignment                │
-│                              │ │                                                                  │ │   [ ][ ][ ]              │
-│                              │ └──────────────────────────────────────────────────────────────────┘ │   [ ][o][ ]              │
-│                              │                                                                      │   [ ][ ][ ]              │
-│                              │                                                                      │ Width    [   320 ]       │
-│                              │                                                                      │ Height   [   180 ]       │
-│                              │                                                                      │ [ ] Crop to bounds       │
-│                              │                                                                      │ Crop (px)                │
-│                              │                                                                      │ Left     [     0 ]       │
-│                              │                                                                      │ Top      [     0 ]       │
-│                              │                                                                      │ Right    [     0 ]       │
-│                              │                                                                      │ Bottom   [     0 ]       │
-│                              │                                                                      │ Scaling filter [Bilinear]│
-│                              │                                                                      │ Fill                     │
-│                              │ Transition [Fade v] Duration (ms) [ 300 ] [Stinger…]                 │ Enabled          [off]   │
-│                              │                                                                      │ Color [#000000] [pick]   │
-├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Audio Mixer                                                                                                                     │
-│                                                                                                                                │
-│ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐                        │
-│ │ Mic: USB              │ │ System Audio          │ │ Browser               │ │ Master                │                        │
-│ │ VU [#######.........] │ │ VU [####............] │ │ VU [................] │ │ VU [######..........] │                        │
-│ │ [=======o---------]   │ │ [=====o-----------]   │ │ [====o------------]   │ │ [======o----------]   │                        │
-│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute]                │                        │
-│ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘                        │
-│                                                                                                                                │
-├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+├──────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────────────────┤
+│ (4) Canvas - Interview                                           │ (7) Logo                                                    │
+│ ┌──────────────────────────────────────────────────────────────┐ │ Used in 2 scenes                                            │
+│ │                                                              │ │ [ Logo              ]                                       │
+│ │            o───────────────────o───────────────────o         │ │ Visible            [on]                                     │
+│ │            │ [Logo]                                │         │ │ Locked           [off]                                      │
+│ │            │          (Live camera image)          │         │ │ Opacity                                                     │
+│ │            o                                       o         │ │ [======o-------------]                                      │
+│ │            │                                       │         │ │ Transform                                                   │
+│ │            o───────────────────o───────────────────o         │ │ X        [    40 ]                                          │
+│ │                     "Hello, world!"  (Text)                  │ │ Y        [    24 ]                                          │
+│ │  [BG] (Solid Color)                                          │ │ Width    [   320 ]                                          │
+│ └──────────────────────────────────────────────────────────────┘ │ ... (Inspector scrolls)                                     │
+│ Transition [Fade v] Duration (ms) [ 300 ] [Stinger…]             │                                                             │
+├──────────────────────────────┬───────────────────────────────┬───────────────────────────────────────────────────────────────┤
+│Scenes [+][Dup][Ren][x][^][v] │Sources[+][Del][^][v]          │ Audio Mixer                                                   │
+│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [Mute][Mon][Filters]│
+│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ System    VU [####.........] [===o-------] [Mute][Mon][Filters]│
+│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ Browser   VU [.............] [==o--------] [Mute][Mon][Filters]│
+│ │ BRB               │        │ │ Mic: USB     [spk]        │ │                                                               │
+│ └───────────────────┘        │ │ Text   [lock][eye]        │ ├───────────────────────────────────────────────────────────────┤
+│                              │ │ BG     [lock][eye]        │ │ Master    VU [######......] [=====o-----] [Mute]              │
+├──────────────────────────────┴───────────────────────────────┴───────────────────────────────────────────────────────────────┤
 │ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-The Inspector is taller than the drawing: the visible portion ends at `Fill → Color`; `Stroke`,
-`Corners`, `Shadows` and the type-specific settings (for the sample Image source, the path and
-`Choose image…`) continue below the fold.
+The Inspector is taller than the drawing: the visible portion ends at `Width`; `Height`,
+`Bounds`, `Crop`, `Fill`, `Stroke`, `Corners`, `Shadows` and the type-specific settings (for
+the sample Image source, the path and `Choose image…`) continue below the fold. The bottom
+dock columns scroll vertically on their own when their content exceeds the dock height.
 
 ## Studio Mode Layout — 1280×800, idle
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ [Record] [Stream]                                         Profile: Podcast   [Undo] [Redo] [Studio Mode*] [Eye] [Prefs] [Quit] │
-├──────────────────────────────┬──────────────────────────────────────────────────────────────────────┬──────────────────────────┤
-│Scenes [+][Dup][Ren][x][^][v] │  Preview - Interview                Program - Intro                  │ (7) Logo                 │
-│ ┌───────────────────┐        │ ┌───────────────────────────────┐  ┌───────────────────────────────┐ │ Used in 2 scenes         │
-│ │ Intro             │        │ │                               │  │                               │ │ [ Logo              ]    │
-│ │>Interview         │        │ │  o────────────o────────────o  │  │         (Live output)         │ │ Visible            [on]  │
-│ │ BRB               │        │ │  │ [Logo]                  │  │  │                               │ │ Locked           [off]   │
-│ └───────────────────┘        │ │  │                         │  │  │        "Hello, world!"        │ │ Opacity                  │
-│                              │ │  o                         o  │  │                               │ │ [======o-------------]   │
-│ Sources[+][Del][^][v]        │ │  │     (camera image)      │  │  │             [BG]              │ │ Transform                │
-│ ┌───────────────────┐        │ │  │                         │  │  │                               │ │ X        [    40 ]       │
-│ │>Logo   [lock][eye]│        │ │  │                         │  │  │                               │ │ Y        [    24 ]       │
-│ │ Webcam [lock][eye]│        │ │  o────────────o────────────o  │  │                               │ │ Width    [   320 ]       │
-│ │ Mic: USB     [spk]│        │ │                               │  │                               │ │ Height   [   180 ]       │
-│ │ Text   [lock][eye]│        │ │        "Hello, world!"        │  │                               │ │ Bounds                   │
-│ │ BG     [lock][eye]│        │ │                               │  │                               │ │ Mode     [Auto   v]      │
-│ └───────────────────┘        │ │                               │  │                               │ │ Alignment                │
-│                              │ └───────────────────────────────┘  │                               │ │   [ ][ ][ ]              │
-│                              │                                    └───────────────────────────────┘ │   [ ][o][ ]              │
-│                              │                                                                      │   [ ][ ][ ]              │
-│                              │                                                                      │ Width    [   320 ]       │
-│                              │                                                                      │ Height   [   180 ]       │
-│                              │                                                                      │ [ ] Crop to bounds       │
-│                              │                                                                      │ Crop (px)                │
-│                              │                                                                      │ Left     [     0 ]       │
-│                              │                                                                      │ Top      [     0 ]       │
-│                              │                                                                      │ Right    [     0 ]       │
-│                              │                                                                      │ Bottom   [     0 ]       │
-│                              │                                                                      │ Scaling filter [Bilinear]│
-│                              │                                                                      │ Fill                     │
-│                              │ Transition [Fade v] Duration (ms) [300] [Stinger…] [Cut] [Transition]│ Enabled          [off]   │
-│                              │                                                                      │ Color [#000000] [pick]   │
-├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Audio Mixer                                                                                                                     │
-│                                                                                                                                │
-│ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐                        │
-│ │ Mic: USB              │ │ System Audio          │ │ Browser               │ │ Master                │                        │
-│ │ VU [#######.........] │ │ VU [####............] │ │ VU [................] │ │ VU [######..........] │                        │
-│ │ [=======o---------]   │ │ [=====o-----------]   │ │ [====o------------]   │ │ [======o----------]   │                        │
-│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute] [Mon] [Filters]│ │ [Mute]                │                        │
-│ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘ └───────────────────────┘                        │
-│                                                                                                                                │
-├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+├──────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────────────────┤
+│ Preview - Interview              Program - Intro                 │ (7) Logo                                                    │
+│ ┌───────────────────────────┐  ┌───────────────────────────┐     │ Used in 2 scenes                                            │
+│ │                           │  │                           │     │ [ Logo              ]                                       │
+│ │  o────────o───────o       │  │         (Live output)     │     │ Visible            [on]                                     │
+│ │  │ [Logo]           │     │  │                           │     │ Locked           [off]                                      │
+│ │  │  (camera image)  │     │  │      "Hello, world!"      │     │ Opacity                                                     │
+│ │  o                  o     │  │                           │     │ [======o-------------]                                      │
+│ │                           │  │            [BG]           │     │ Transform                                                   │
+│ │      "Hello, world!"      │  │                           │     │ X        [    40 ]                                          │
+│ └───────────────────────────┘  └───────────────────────────┘     │ Y        [    24 ]                                          │
+│ Transition [Fade v] Duration (ms) [300] [Stinger…] [Cut] [Transition]│ ... (Inspector scrolls)                                  │
+├──────────────────────────────┬───────────────────────────────┬───────────────────────────────────────────────────────────────┤
+│Scenes [+][Dup][Ren][x][^][v] │Sources[+][Del][^][v]          │ Audio Mixer                                                   │
+│ ┌───────────────────┐        │ ┌───────────────────────────┐ │ Mic: USB  VU [#######......] [====o------] [Mute][Mon][Filters]│
+│ │ Intro             │        │ │>Logo   [lock][eye]        │ │ System    VU [####.........] [===o-------] [Mute][Mon][Filters]│
+│ │>Interview         │        │ │ Webcam [lock][eye]        │ │ Browser   VU [.............] [==o--------] [Mute][Mon][Filters]│
+│ │ BRB               │        │ │ Mic: USB     [spk]        │ │                                                               │
+│ └───────────────────┘        │ │ Text   [lock][eye]        │ ├───────────────────────────────────────────────────────────────┤
+│                              │ │ BG     [lock][eye]        │ │ Master    VU [######......] [=====o-----] [Mute]              │
+├──────────────────────────────┴───────────────────────────────┴───────────────────────────────────────────────────────────────┤
 │ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -152,24 +121,25 @@ The Inspector is taller than the drawing: the visible portion ends at `Fill → 
 the left pane is the editable Preview, the right pane is the live Program output. In this
 example the Scenes list and Inspector target the destination (Preview) scene `Interview`, while
 Program shows `Intro`. The `Cut` and `Transition` buttons appear at the right end of the
-transition bar.
+transition bar. The bottom dock keeps the same three columns in Studio Mode.
 
 ## Compact Layout — 960×620
 
 Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints apply. At the
 960×620 minimum window size:
 
-- The left panel (230 px request) and Inspector (310 px request) keep their widths; the center
-  column absorbs the loss and each canvas keeps its aspect ratio (snapped preview).
-- The Scenes list is limited to 130–190 px height and the Sources list expands vertically; the
-  Inspector scrolls further.
-- The Audio Mixer keeps its 150–170 px height and scrolls horizontally; fewer strips are
-  visible at once.
+- The Inspector (310 px request) keeps its width and the center column absorbs the loss, with
+  each canvas keeping its aspect ratio (snapped preview).
+- The bottom dock cannot shrink below 140 px height; the `GtkPaned` handle clamps dragging so
+  the main area keeps its minimum and the dock stays usable. Inside the dock, Scenes (220 px)
+  and Sources (260 px) keep their widths and each column scrolls vertically; the Audio Mixer
+  takes the remaining width.
+- The Audio Mixer channel rows fill the available width and scroll vertically; the Master row
+  stays pinned at the bottom.
 - Status-bar widgets keep their fixed reserved widths, so Recording/Streaming toggling does not
   shift the metrics.
-- In Studio Mode, each pane has a 300×170 minimum request; together with both side panels this
-  needs roughly 1160–1180 px, so Studio Mode effectively raises the minimum window width above
-  960 px (see Improvement Notes).
+- In Studio Mode, each pane has a 300×170 minimum request; with the Inspector this fits within
+  the 960 px width now that the Scenes/Sources column no longer sits on the left.
 
 ## Interactions
 
@@ -190,6 +160,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 
 ### (2) Scenes panel
 
+- First column of the bottom dock; the scene list fills the column height and scrolls
+  vertically when the dock is short or there are many scenes.
 - Add, duplicate, rename and remove buttons open the corresponding text dialogs. **Add scene**
   defaults to the next free `Scene N`; **Duplicate scene** defaults to `<name> N` starting at 2,
   copies placements while sharing Sources, and inserts the copy after the original; **Rename**
@@ -206,6 +178,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 
 ### (3) Sources panel
 
+- Second column of the bottom dock; the placement list fills the column height and scrolls
+  vertically on its own.
 - The `+` button opens the Add source popover (see Popovers and Dialogs); remove, up and down
   act on the selected placement; layers are listed topmost first.
 - Visual placement rows end with **lock** then **eye** buttons (each its own Undo Step; clicking
@@ -264,21 +238,25 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - Audio-only Sources (Microphone / Aux, System Audio) show only the name, a `Device` selector
   and device status (or `Device unavailable`); they have no geometry, bounds, opacity, lock,
   fill, stroke or corners.
-- The Inspector is a vertical ScrolledWindow; the drawn view ends at `Fill → Color`, and the
-  remaining sections continue by scrolling.
+- The Inspector is a vertical ScrolledWindow; the drawn view ends at `Width`, and the remaining
+  sections continue by scrolling.
 
 ### (8) Audio Mixer
 
+- Third column of the bottom dock, taking the remaining width; channel rows fill that width and
+  scroll vertically above the pinned Master row.
 - There is no `Add Channel` menu or `Remove channel` button; every channel belongs to its Source.
   Media, Microphone / Aux and System Audio channels are created and removed with their Source.
-  The shared Browser channel is created with the first Browser Source and its strip is shown
+  The shared Browser channel is created with the first Browser Source and its row is shown
   only while at least one Browser Source exists; otherwise it stays stored in the Profile,
   hidden, keeping its settings.
-- Each strip (150 px wide): channel name, optional dimmed `Not in Program` caption for audio-only
-  channels absent from the Program Scene (meters silent, controls still editable), optional
-  `Device unavailable` error, VU meter, volume slider, and `Mute`, `Mon`, `Filters` buttons.
-- The Master strip (rightmost) has a VU meter, volume slider and `Mute`. The strip row scrolls
-  horizontally; VU meters refresh at about 10 fps.
+- Each channel is one horizontal row: fixed-width name area (with optional dimmed `Not in
+  Program` caption for audio-only channels absent from the Program Scene — meters silent,
+  controls still editable — and optional `Device unavailable` error), VU meter, volume slider,
+  and `Mute`, `Mon`, `Filters` buttons.
+- The Master row is pinned below a horizontal separator at the bottom of the mixer column and
+  stays visible while channels scroll; it has a name, VU meter, volume slider and `Mute`. VU
+  meters refresh at about 10 fps.
 
 ### (9) Status bar
 
@@ -301,6 +279,18 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - Handles take priority over placement bodies and other placements. A locked placement selected
   from the Sources list shows only a selection outline, no handles. Hidden and locked
   placements are skipped by canvas hit-testing.
+
+### (11) Bottom dock
+
+- Spans the full window width above the status bar and below the main area (Canvas or
+  Preview/Program + transition bar, with the Inspector at the right).
+- A draggable vertical `GtkPaned` handle between the main area and the dock resizes its height;
+  initial height is about 240 px at the default 800 px window height, minimum 140 px, no
+  collapse control. The main area keeps its own minimum height and the window minimum stays
+  960×620. The dock height is not persisted across restarts.
+- Columns are fixed in order from left to right: Scenes (220 px), Sources (260 px), Audio Mixer
+  (expands). There are no draggable splitters between columns; each column scrolls vertically
+  independently.
 
 ## States (described, not drawn)
 
@@ -383,13 +373,7 @@ These are suggestions only; the drawings above intentionally show the current UI
 - **Inspector depth**: at 800 px height, the single scrolling column reaches only through `Fill`;
   `Stroke`, `Corners`, `Shadows` and type-specific settings sit well below the fold. Collapsible
   groups or tabs would shorten the path to common controls.
-- **Studio Mode at 960×620**: the two panes' 300×170 minimum requests plus the 230 px left panel
-  and 310 px Inspector need roughly 1160–1180 px, so Studio Mode effectively raises the minimum
-  window width. Collapsible side panels or smaller pane minimums would keep 960×620 usable.
 - **Transition bar density**: label + dropdown + label + spin + button, plus Cut and Transition
   in Studio Mode, share one horizontal row; at narrower widths the controls compress or clip.
-- **Mixer scrolling**: 150 px strips share one horizontal scroller, so when the row fills
-  Master (the last strip) scrolls out of view with the rest; pinning Master or a narrower strip
-  could help.
 - **Header crowding**: at narrow widths, Record/Stream (plus Pause) and six right-side controls
   leave little room for the centered `Profile: <name>` title.

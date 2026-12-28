@@ -249,6 +249,7 @@ pub struct Ui {
     duration_spin: gtk4::SpinButton,
     inspector_box: gtk4::Box,
     mixer_box: gtk4::Box,
+    mixer_master_box: gtk4::Box,
     mixer_vus: Rc<RefCell<HashMap<String, Rc<Cell<f32>>>>>,
     pub toast_overlay: adw::ToastOverlay,
     syncing_lists: Rc<Cell<bool>>,
@@ -706,7 +707,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
              .status-icon.streaming { color: #9141ac; }\n\
              .status-icon.reconnecting { color: #e5a50a; }\n\
              .field-error { color: #e01b24; }\n\
-             .source-row-button { min-height: 0; min-width: 0; padding: 4px; }",
+             .source-row-button { min-height: 0; min-width: 0; padding: 4px; }\n\
+             .mixer-row-button { min-height: 0; padding: 4px 8px; }",
         );
         if let Some(display) = gtk4::gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
@@ -762,95 +764,10 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
 
     let toast_overlay = adw::ToastOverlay::new();
 
-    // Main layout
+    // Main area: center panes + Inspector
     let main_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    main_box.set_hexpand(true);
     main_box.set_vexpand(true);
-
-    // Left panel
-    let left = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    left.set_size_request(230, -1);
-    left.set_margin_top(6);
-    left.set_margin_bottom(6);
-    left.set_margin_start(6);
-    left.set_margin_end(6);
-
-    let scenes_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let scenes_title = gtk4::Label::new(Some("Scenes"));
-    scenes_title.add_css_class("heading");
-    scenes_title.set_xalign(0.0);
-    scenes_title.set_hexpand(true);
-    let add_scene_btn = gtk4::Button::from_icon_name("list-add-symbolic");
-    add_scene_btn.set_tooltip_text(Some("Add scene"));
-    let duplicate_scene_btn = gtk4::Button::from_icon_name("edit-copy-symbolic");
-    duplicate_scene_btn.set_tooltip_text(Some("Duplicate selected scene"));
-    let rename_scene_btn = gtk4::Button::from_icon_name("document-edit-symbolic");
-    rename_scene_btn.set_tooltip_text(Some("Rename selected scene"));
-    let remove_scene_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
-    remove_scene_btn.set_tooltip_text(Some("Remove selected scene"));
-    let up_scene_btn = gtk4::Button::from_icon_name("go-up-symbolic");
-    up_scene_btn.set_tooltip_text(Some("Move scene up"));
-    let down_scene_btn = gtk4::Button::from_icon_name("go-down-symbolic");
-    down_scene_btn.set_tooltip_text(Some("Move scene down"));
-    scenes_header.append(&scenes_title);
-    scenes_header.append(&add_scene_btn);
-    scenes_header.append(&duplicate_scene_btn);
-    scenes_header.append(&rename_scene_btn);
-    scenes_header.append(&remove_scene_btn);
-    scenes_header.append(&up_scene_btn);
-    scenes_header.append(&down_scene_btn);
-    left.append(&scenes_header);
-
-    let scenes_list = gtk4::ListBox::new();
-    scenes_list.set_selection_mode(gtk4::SelectionMode::Single);
-    let scenes_scroll = gtk4::ScrolledWindow::new();
-    scenes_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-    scenes_scroll.set_min_content_height(130);
-    scenes_scroll.set_max_content_height(190);
-    scenes_scroll.set_propagate_natural_height(true);
-    scenes_scroll.set_child(Some(&scenes_list));
-    left.append(&scenes_scroll);
-
-    let sources_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let sources_title = gtk4::Label::new(Some("Sources"));
-    sources_title.add_css_class("heading");
-    sources_title.set_xalign(0.0);
-    sources_title.set_hexpand(true);
-    let add_source_btn = gtk4::MenuButton::new();
-    add_source_btn.set_icon_name("list-add-symbolic");
-    add_source_btn.set_tooltip_text(Some("Add source"));
-    let remove_source_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
-    remove_source_btn.set_tooltip_text(Some("Remove selected source from this scene"));
-    let up_source_btn = gtk4::Button::from_icon_name("go-up-symbolic");
-    up_source_btn.set_tooltip_text(Some("Move source up a layer"));
-    let down_source_btn = gtk4::Button::from_icon_name("go-down-symbolic");
-    down_source_btn.set_tooltip_text(Some("Move source down a layer"));
-    sources_header.append(&sources_title);
-    sources_header.append(&add_source_btn);
-    sources_header.append(&remove_source_btn);
-    sources_header.append(&up_source_btn);
-    sources_header.append(&down_source_btn);
-    left.append(&sources_header);
-
-    // Add source popover (rebuilt on open so the existing-sources list is current)
-    let source_popover = gtk4::Popover::new();
-    populate_source_popover(&source_popover, app_rc, &toast_overlay);
-    {
-        let app_rc = app_rc.clone();
-        let overlay = toast_overlay.clone();
-        source_popover.connect_show(move |popover| {
-            populate_source_popover(popover, &app_rc, &overlay);
-        });
-    }
-    add_source_btn.set_popover(Some(&source_popover));
-
-    let sources_list = gtk4::ListBox::new();
-    sources_list.set_selection_mode(gtk4::SelectionMode::Single);
-    let sources_scroll = gtk4::ScrolledWindow::new();
-    sources_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-    sources_scroll.set_vexpand(true);
-    sources_scroll.set_child(Some(&sources_list));
-    left.append(&sources_scroll);
-    main_box.append(&left);
 
     // Center
     let center = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -977,36 +894,141 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     inspector_scroll.set_child(Some(&inspector_box));
     main_box.append(&inspector_scroll);
 
-    // Mixer panel
-    let mixer_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    mixer_panel.set_margin_top(4);
-    mixer_panel.set_margin_bottom(6);
-    mixer_panel.set_margin_start(6);
-    mixer_panel.set_margin_end(6);
+    // Bottom dock: Scenes | Sources | Audio Mixer (resizable height via Paned below)
+    let dock = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    dock.set_size_request(-1, 140);
+
+    // Scenes column
+    let scenes_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    scenes_col.set_size_request(220, -1);
+    scenes_col.set_margin_top(4);
+    scenes_col.set_margin_bottom(6);
+    scenes_col.set_margin_start(6);
+    scenes_col.set_margin_end(6);
+    let scenes_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let scenes_title = gtk4::Label::new(Some("Scenes"));
+    scenes_title.add_css_class("heading");
+    scenes_title.set_xalign(0.0);
+    scenes_title.set_hexpand(true);
+    let add_scene_btn = gtk4::Button::from_icon_name("list-add-symbolic");
+    add_scene_btn.set_tooltip_text(Some("Add scene"));
+    let duplicate_scene_btn = gtk4::Button::from_icon_name("edit-copy-symbolic");
+    duplicate_scene_btn.set_tooltip_text(Some("Duplicate selected scene"));
+    let rename_scene_btn = gtk4::Button::from_icon_name("document-edit-symbolic");
+    rename_scene_btn.set_tooltip_text(Some("Rename selected scene"));
+    let remove_scene_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
+    remove_scene_btn.set_tooltip_text(Some("Remove selected scene"));
+    let up_scene_btn = gtk4::Button::from_icon_name("go-up-symbolic");
+    up_scene_btn.set_tooltip_text(Some("Move scene up"));
+    let down_scene_btn = gtk4::Button::from_icon_name("go-down-symbolic");
+    down_scene_btn.set_tooltip_text(Some("Move scene down"));
+    scenes_header.append(&scenes_title);
+    scenes_header.append(&add_scene_btn);
+    scenes_header.append(&duplicate_scene_btn);
+    scenes_header.append(&rename_scene_btn);
+    scenes_header.append(&remove_scene_btn);
+    scenes_header.append(&up_scene_btn);
+    scenes_header.append(&down_scene_btn);
+    scenes_col.append(&scenes_header);
+
+    let scenes_list = gtk4::ListBox::new();
+    scenes_list.set_selection_mode(gtk4::SelectionMode::Single);
+    let scenes_scroll = gtk4::ScrolledWindow::new();
+    scenes_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scenes_scroll.set_vexpand(true);
+    scenes_scroll.set_child(Some(&scenes_list));
+    scenes_col.append(&scenes_scroll);
+    dock.append(&scenes_col);
+    dock.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+
+    // Sources column
+    let sources_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    sources_col.set_size_request(260, -1);
+    sources_col.set_margin_top(4);
+    sources_col.set_margin_bottom(6);
+    sources_col.set_margin_start(6);
+    sources_col.set_margin_end(6);
+    let sources_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let sources_title = gtk4::Label::new(Some("Sources"));
+    sources_title.add_css_class("heading");
+    sources_title.set_xalign(0.0);
+    sources_title.set_hexpand(true);
+    let add_source_btn = gtk4::MenuButton::new();
+    add_source_btn.set_icon_name("list-add-symbolic");
+    add_source_btn.set_tooltip_text(Some("Add source"));
+    let remove_source_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
+    remove_source_btn.set_tooltip_text(Some("Remove selected source from this scene"));
+    let up_source_btn = gtk4::Button::from_icon_name("go-up-symbolic");
+    up_source_btn.set_tooltip_text(Some("Move source up a layer"));
+    let down_source_btn = gtk4::Button::from_icon_name("go-down-symbolic");
+    down_source_btn.set_tooltip_text(Some("Move source down a layer"));
+    sources_header.append(&sources_title);
+    sources_header.append(&add_source_btn);
+    sources_header.append(&remove_source_btn);
+    sources_header.append(&up_source_btn);
+    sources_header.append(&down_source_btn);
+    sources_col.append(&sources_header);
+
+    // Add source popover (rebuilt on open so the existing-sources list is current)
+    let source_popover = gtk4::Popover::new();
+    populate_source_popover(&source_popover, app_rc, &toast_overlay);
+    {
+        let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
+        source_popover.connect_show(move |popover| {
+            populate_source_popover(popover, &app_rc, &overlay);
+        });
+    }
+    add_source_btn.set_popover(Some(&source_popover));
+
+    let sources_list = gtk4::ListBox::new();
+    sources_list.set_selection_mode(gtk4::SelectionMode::Single);
+    let sources_scroll = gtk4::ScrolledWindow::new();
+    sources_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    sources_scroll.set_vexpand(true);
+    sources_scroll.set_child(Some(&sources_list));
+    sources_col.append(&sources_scroll);
+    dock.append(&sources_col);
+    dock.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+
+    // Audio Mixer column: channels scroll vertically as rows, Master pinned at the bottom.
+    let mixer_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    mixer_col.set_hexpand(true);
+    mixer_col.set_margin_top(4);
+    mixer_col.set_margin_bottom(6);
+    mixer_col.set_margin_start(6);
+    mixer_col.set_margin_end(6);
     let mixer_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let mixer_title = gtk4::Label::new(Some("Audio Mixer"));
     mixer_title.add_css_class("heading");
     mixer_title.set_xalign(0.0);
     mixer_title.set_hexpand(true);
     mixer_header.append(&mixer_title);
-    mixer_panel.append(&mixer_header);
+    mixer_col.append(&mixer_header);
     let mixer_scroll = gtk4::ScrolledWindow::new();
-    mixer_scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
-    mixer_scroll.set_min_content_height(150);
-    mixer_scroll.set_max_content_height(170);
-    mixer_scroll.set_propagate_natural_height(true);
-    let mixer_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    mixer_box.set_margin_top(4);
-    mixer_box.set_margin_bottom(4);
-    mixer_box.set_margin_start(4);
-    mixer_box.set_margin_end(4);
+    mixer_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    mixer_scroll.set_vexpand(true);
+    let mixer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    mixer_box.set_margin_top(2);
+    mixer_box.set_margin_bottom(2);
     mixer_scroll.set_child(Some(&mixer_box));
-    mixer_panel.append(&mixer_scroll);
+    mixer_col.append(&mixer_scroll);
+    mixer_col.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    let mixer_master_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    mixer_master_box.set_margin_top(2);
+    mixer_col.append(&mixer_master_box);
+    dock.append(&mixer_col);
 
-    let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    content_box.append(&main_box);
-    content_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-    content_box.append(&mixer_panel);
+    let content_paned = gtk4::Paned::new(gtk4::Orientation::Vertical);
+    content_paned.set_wide_handle(true);
+    content_paned.set_resize_start_child(true);
+    content_paned.set_shrink_start_child(false);
+    content_paned.set_shrink_end_child(false);
+    content_paned.set_start_child(Some(&main_box));
+    content_paned.set_end_child(Some(&dock));
+    // At the default 800 px window height this leaves the bottom dock ~240 px.
+    content_paned.set_position(480);
+    let content_box = content_paned;
 
     // Bottom status bar: independent flat widgets with symbolic icons and fixed slots.
     let status_idle = StatusIndicator::new("network-idle-symbolic", Some("idle"), false);
@@ -1116,6 +1138,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         duration_spin: duration_spin.clone(),
         inspector_box: inspector_box.clone(),
         mixer_box: mixer_box.clone(),
+        mixer_master_box: mixer_master_box.clone(),
         mixer_vus: Rc::new(RefCell::new(HashMap::new())),
         toast_overlay: toast_overlay.clone(),
         syncing_lists: Rc::new(Cell::new(false)),

@@ -653,18 +653,20 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
 }
 
 pub(crate) fn redraw_mixer_vus(ui: &Ui) {
-    // Find DrawingAreas inside channel strips (the second child of each strip).
-    let mut child = ui.mixer_box.first_child();
-    while let Some(widget) = child {
-        if let Some(strip) = widget.downcast_ref::<gtk4::Box>() {
-            let mut c = strip.first_child();
-            while let Some(inner) = c {
-                if let Some(area) = inner.downcast_ref::<gtk4::DrawingArea>() {
-                    area.queue_draw();
+    // Find DrawingAreas inside channel rows and the pinned Master row.
+    for container in [&ui.mixer_box, &ui.mixer_master_box] {
+        let mut child = container.first_child();
+        while let Some(widget) = child {
+            if let Some(strip) = widget.downcast_ref::<gtk4::Box>() {
+                let mut c = strip.first_child();
+                while let Some(inner) = c {
+                    if let Some(area) = inner.downcast_ref::<gtk4::DrawingArea>() {
+                        area.queue_draw();
+                    }
+                    c = inner.next_sibling();
                 }
-                c = inner.next_sibling();
             }
+            child = widget.next_sibling();
         }
-        child = widget.next_sibling();
     }
 }
