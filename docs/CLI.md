@@ -1,0 +1,35 @@
+# CLI
+
+```text
+camerino                                      Open or show the window (starts the GUI if needed)
+camerino record [start|stop|toggle|pause|resume]
+camerino stream [start|stop|toggle]
+camerino scene <name|next|prev> [--cut]
+camerino profile list|switch <name>
+camerino status [--json]
+camerino quit [--force]                       Stop outputs gracefully and exit
+camerino --help
+```
+
+- Commands that need the engine (`record`, `stream`, `scene`) automatically start a background headless instance if none is running. `status` and `quit` report when nothing is running without starting it.
+- The GUI and CLI share one process over `$XDG_RUNTIME_DIR/camerino.sock`.
+- Quitting from the Header Quit button, the Tray Icon Quit item, `on_window_close = "quit"` or `camerino quit` asks for confirmation whenever a Recording (including paused) or Stream (including reconnecting) is active. Without active outputs it exits immediately without a dialog. The dialog names what is running, defaults to Cancel, and its Quit button is destructive; cancelling (Cancel, Esc or closing the dialog) leaves the app, Recording and Stream running, and the CLI prints `Quit cancelled` and exits with status 1. If a streaming confirmation is already open when Quit arrives, it is cancelled (its CLI request gets the cancelled result) and replaced by the Quit confirmation; if a Quit confirmation is already open, it stays open and a second CLI `quit` request fails with `A confirmation dialog is already open`. Confirming stops both Outputs cleanly before exiting, and recording files are finalized.
+- When the CLI triggers the Quit confirmation and no Camerino window is available (for example a headless instance without a display), it prompts in the terminal instead: `Recording is in progress. Quit anyway? [y/N] ` (mentioning streaming or both as applicable). The default is No: Enter, `n`, EOF or any answer other than `y`/`yes` prints `Quit cancelled` and exits with status 1 without touching the Outputs; `y`/`yes` re-sends the Quit as confirmed. When stdin is not a terminal (pipes, scripts, keybinds) the CLI cancels with `Quit cancelled` and exit 1; `camerino quit --force` skips the confirmation and stops any active Outputs immediately. For non-CLI Quit paths without an available window, the quit is rejected with an error and Outputs keep running.
+- Starting a Stream (`stream start`, or `stream toggle` while idle) asks for confirmation in the Camerino window when `confirm_stream_start = true`; stopping one (`stream stop`, or `stream toggle` while streaming, including while reconnecting) asks for confirmation when `confirm_stream_stop = true`. In both cases the window is presented if the instance is hidden or headless, and the CLI waits for the answer. Confirming prints `Stream started` or `Stream stopped`; cancelling (Cancel, Esc, or closing/hiding the window) prints `Stream start cancelled` or `Stream stop cancelled` and exits with status 1 (for a cancelled stop, the Stream keeps running). While any confirmation dialog is open, another start, stop or `toggle` request fails immediately with `A confirmation dialog is already open`.
+- `camerino scene <name|next|prev>` switches Scenes using the selected Transition both in Studio Mode and outside it; `--cut` forces an immediate Cut. `next`/`prev` are relative to the active Preview/Program Scene, or to the destination Scene while a Transition is in flight. The command responds immediately after starting the Transition. Requesting a new Scene mid-transition finishes the current Transition at its destination and starts a new one from there; requesting the in-flight destination again without `--cut` does nothing, while `--cut` to it completes the cut immediately.
+- `camerino status --json` includes `stream_state` (`idle`, `live` or `reconnecting`) and `stream_bitrate_kbps` (the current adaptive video bitrate, `0` while idle); while a Stream reconnects, `streaming` stays `true` and `stream_elapsed_ms` keeps counting.
+- Starting a Recording while a Stream is active prints `Recording started (using stream encoder): <path>` when Stream Encoder Reuse applies. Resuming a paused shared Recording prints `Recording resumed: <path>` for the new segment file and notifies `Recording saved` when pausing finalized the previous file.
+
+## niri keybind examples
+
+Camerino never edits your niri configuration. Add binds you like, for example:
+
+```kdl
+binds {
+    Mod+Shift+R { spawn-sh "camerino record toggle"; }
+    Mod+Shift+P { spawn-sh "camerino record pause"; }
+    Mod+Shift+S { spawn-sh "camerino stream toggle"; }
+    Mod+Shift+N { spawn-sh "camerino scene next"; }
+    Mod+Shift+C { spawn-sh "camerino scene next --cut"; }
+}
+```
