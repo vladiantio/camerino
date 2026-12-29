@@ -1277,16 +1277,94 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     window.present();
 }
 
-pub(crate) fn populate_source_popover(
-    popover: &gtk4::Popover,
-    app_rc: &Rc<RefCell<App>>,
-    overlay: &adw::ToastOverlay,
-) {
-    let source_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    source_pop_box.set_margin_top(6);
-    source_pop_box.set_margin_bottom(6);
-    source_pop_box.set_margin_start(6);
-    source_pop_box.set_margin_end(6);
+fn add_source_dialog_row(label: &str, icon_name: &str) -> gtk4::Button {
+    let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let icon = gtk4::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(16);
+    icon.set_valign(gtk4::Align::Center);
+    let text = gtk4::Label::new(Some(label));
+    text.set_xalign(0.0);
+    text.set_hexpand(true);
+    content.append(&icon);
+    content.append(&text);
+    let btn = gtk4::Button::new();
+    btn.set_child(Some(&content));
+    btn.add_css_class("flat");
+    btn.set_halign(gtk4::Align::Fill);
+    btn.set_hexpand(true);
+    btn
+}
+
+fn add_source_type_icon(idx: usize) -> &'static str {
+    let kind = match idx {
+        0 => SourceKind::Monitor {
+            restore_token: None,
+        },
+        1 => SourceKind::Window {
+            restore_token: None,
+        },
+        2 => SourceKind::Camera {
+            node_id: 0,
+            node_name: String::new(),
+            format: None,
+            controls: BTreeMap::new(),
+        },
+        3 => SourceKind::Image {
+            path: String::new(),
+        },
+        4 => SourceKind::Text {
+            text: String::new(),
+            font_family: String::new(),
+            font_size: 0.0,
+            color: String::new(),
+            max_width: 0.0,
+        },
+        5 => SourceKind::SolidColor {
+            color: String::new(),
+        },
+        6 => SourceKind::Media {
+            path: String::new(),
+            loop_playback: false,
+        },
+        7 => SourceKind::Browser {
+            mode: BrowserMode::Url,
+            url: String::new(),
+            path: String::new(),
+            html: String::new(),
+            css: String::new(),
+            js: String::new(),
+            transparent: false,
+            muted: false,
+            base_width: 0,
+            base_height: 0,
+        },
+        8 => SourceKind::AudioInput { device: None },
+        _ => SourceKind::AudioOutput { device: None },
+    };
+    source_icon_name(&kind)
+}
+
+pub(crate) fn open_add_source_dialog(app_rc: &Rc<RefCell<App>>, overlay: &adw::ToastOverlay) {
+    let Some(parent) = parent_window(app_rc) else {
+        return;
+    };
+    let window = gtk4::Window::builder()
+        .title("Add Source")
+        .transient_for(&parent)
+        .modal(true)
+        .default_width(360)
+        .resizable(false)
+        .build();
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    root.set_margin_top(14);
+    root.set_margin_bottom(14);
+    root.set_margin_start(14);
+    root.set_margin_end(14);
+    let heading = gtk4::Label::new(Some("Add new source"));
+    heading.set_xalign(0.0);
+    heading.add_css_class("heading");
+    root.append(&heading);
+    let types_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     for (idx, name) in [
         "Monitor",
         "Window",
@@ -1302,39 +1380,37 @@ pub(crate) fn populate_source_popover(
     .iter()
     .enumerate()
     {
-        let btn = gtk4::Button::with_label(name);
-        btn.add_css_class("flat");
+        let btn = add_source_dialog_row(name, add_source_type_icon(idx));
         let app_rc = app_rc.clone();
         let overlay = overlay.clone();
-        let popover = popover.clone();
+        let window = window.clone();
         btn.connect_clicked(move |_| {
             let res = add_source_by_index(&app_rc, idx);
+            window.close();
             if let Err(e) = res {
                 toast(&overlay, &e);
             }
-            popover.popdown();
         });
-        source_pop_box.append(&btn);
+        types_box.append(&btn);
     }
+    root.append(&types_box);
+    root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
-    let existing: Vec<(String, String)> = {
+    let existing_title = gtk4::Label::new(Some("Existing sources"));
+    existing_title.set_xalign(0.0);
+    existing_title.add_css_class("dim-label");
+    existing_title.add_css_class("caption");
+    root.append(&existing_title);
+    let existing: Vec<(String, String, &'static str)> = {
         let app = app_rc.borrow();
         let scene_id = app.editor_scene_id();
         app.profile
             .sources
             .iter()
             .filter(|s| !app.profile.scene_has_source(&scene_id, &s.id))
-            .map(|s| (s.id.clone(), s.name.clone()))
+            .map(|s| (s.id.clone(), s.name.clone(), source_icon_name(&s.kind)))
             .collect()
     };
-    source_pop_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-    let existing_title = gtk4::Label::new(Some("Existing sources"));
-    existing_title.set_xalign(0.0);
-    existing_title.add_css_class("dim-label");
-    existing_title.add_css_class("caption");
-    existing_title.set_margin_top(6);
-    existing_title.set_margin_start(6);
-    source_pop_box.append(&existing_title);
     if existing.is_empty() {
         let empty = gtk4::Label::new(Some("No other sources in this profile"));
         empty.set_xalign(0.0);
@@ -1342,27 +1418,42 @@ pub(crate) fn populate_source_popover(
         empty.set_margin_top(4);
         empty.set_margin_bottom(4);
         empty.set_margin_start(6);
-        source_pop_box.append(&empty);
+        root.append(&empty);
     } else {
-        for (id, name) in existing {
-            let btn = gtk4::Button::with_label(&name);
-            btn.add_css_class("flat");
+        let existing_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        for (id, name, icon_name) in existing {
+            let btn = add_source_dialog_row(&name, icon_name);
             let app_rc = app_rc.clone();
             let overlay = overlay.clone();
-            let popover = popover.clone();
+            let window = window.clone();
             btn.connect_clicked(move |_| {
                 let res = app_rc
                     .borrow_mut()
                     .add_existing_source_to_preview_scene(&id);
+                window.close();
                 if let Err(e) = res {
                     toast(&overlay, &e);
                 }
-                popover.popdown();
             });
-            source_pop_box.append(&btn);
+            existing_box.append(&btn);
         }
+        let scroller = gtk4::ScrolledWindow::new();
+        scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_max_content_height(260);
+        scroller.set_child(Some(&existing_box));
+        root.append(&scroller);
     }
-    popover.set_child(Some(&source_pop_box));
+
+    let close = gtk4::Button::with_label("Close");
+    close.set_halign(gtk4::Align::End);
+    {
+        let window = window.clone();
+        close.connect_clicked(move |_| window.close());
+    }
+    root.append(&close);
+    window.set_child(Some(&root));
+    window.present();
 }
 
 fn update_video_filter_placement(

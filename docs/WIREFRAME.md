@@ -33,7 +33,7 @@ bar uses fixed-width slots that do not shift when values change. Bracketed label
 - **(2) Scenes panel**: first column of the bottom dock; `Scenes` heading with add, duplicate,
   rename, remove, move up and move down buttons, then the scene list.
 - **(3) Sources panel**: second column of the bottom dock; `Sources` heading with add-source
-  menu, remove, move up and move down buttons, then the current scene's Source Placements
+  button, remove, move up and move down buttons, then the current scene's Source Placements
   (topmost layer first) with per-row lock and eye buttons, or a Speaker (mute in this scene)
   button for audio-only Sources.
 - **(4) Canvas / Preview pane**: editable canvas showing the active scene (title
@@ -199,7 +199,7 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 
 - Second column of the bottom dock; the placement list fills the column height and scrolls
   vertically on its own.
-- The `+` button opens the Add source popover (see Popovers and Dialogs); remove, up and down
+- The `+` button opens the Add source dialog (see Popovers and Dialogs); remove, up and down
   act on the selected placement; layers are listed topmost first.
 - Visual placement rows end with **lock** then **eye** buttons (each its own Undo Step; clicking
   them does not change the selected row). Audio-only rows have no lock and use a **Speaker**
@@ -349,9 +349,12 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 
 ## Popovers and Dialogs (not drawn)
 
-- **Add source popover** (`Sources → +`): Monitor, Window, Camera, Image, Text, Solid Color,
-  Media, Browser, Microphone / Aux, System Audio, plus **Existing sources** to place a profile
-  Source in the current Scene; entries in more than one Scene show `Used in N scenes`.
+- **Add source dialog** (`Sources → +`): modal `Add Source` window, non-resizable and ~360 px
+  wide, with an `Add new source` heading listing Monitor, Window, Camera, Image, Text, Solid Color, Media, Browser,
+  Microphone / Aux and System Audio, then **Existing sources** to place a profile Source in the
+  current Scene (scrolling when long, with `No other sources in this profile` when empty), and
+  a **Close** button. Every row shows its source-kind icon; a click adds it to the current Scene
+  and closes the dialog, and `Close` or `Esc` dismisses it without changes.
 - **Scene name dialogs**: add (`Scene N`), duplicate (`<name> N`), rename; validation errors
   stay inline.
 - **Preferences**: preview box/FPS, snapping, encoders, shared output color, Recording,

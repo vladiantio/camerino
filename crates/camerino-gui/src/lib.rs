@@ -1021,8 +1021,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     sources_title.add_css_class("heading");
     sources_title.set_xalign(0.0);
     sources_title.set_hexpand(true);
-    let add_source_btn = gtk4::MenuButton::new();
-    add_source_btn.set_icon_name("list-add-symbolic");
+    let add_source_btn = gtk4::Button::from_icon_name("list-add-symbolic");
     add_source_btn.set_tooltip_text(Some("Add source"));
     let remove_source_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
     remove_source_btn.set_tooltip_text(Some("Remove selected source from this scene"));
@@ -1037,17 +1036,13 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     sources_header.append(&down_source_btn);
     sources_col.append(&sources_header);
 
-    // Add source popover (rebuilt on open so the existing-sources list is current)
-    let source_popover = gtk4::Popover::new();
-    populate_source_popover(&source_popover, app_rc, &toast_overlay);
     {
         let app_rc = app_rc.clone();
         let overlay = toast_overlay.clone();
-        source_popover.connect_show(move |popover| {
-            populate_source_popover(popover, &app_rc, &overlay);
+        add_source_btn.connect_clicked(move |_| {
+            open_add_source_dialog(&app_rc, &overlay);
         });
     }
-    add_source_btn.set_popover(Some(&source_popover));
 
     let sources_list = gtk4::ListBox::new();
     sources_list.set_selection_mode(gtk4::SelectionMode::Single);
