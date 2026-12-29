@@ -23,8 +23,8 @@ use crate::preview_snap::{PreviewRect, SnappedPreview};
 use camerino_capture::v4l2 as camera_v4l2;
 use camerino_engine::{ExportedPreview, PreviewExportError};
 use camerino_host::app::{
-    default_duplicate_scene_name, default_new_scene_name, outputs_active, unique_source_name,
-    validate_scene_name, App, PendingConfirmAction,
+    default_duplicate_scene_name, default_new_scene_name, outputs_active, request_remove_scene,
+    request_remove_source, unique_source_name, validate_scene_name, App, PendingConfirmAction,
 };
 use camerino_host::gui_bridge::GuiBridge;
 use camerino_host::ipc::Response;
@@ -1528,12 +1528,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let app_rc = app_rc.clone();
         let overlay = toast_overlay.clone();
         remove_scene_btn.connect_clicked(move |_| {
-            let res = {
-                let mut app = app_rc.borrow_mut();
-                let id = app.editor_scene_id();
-                app.remove_scene(&id)
-            };
-            if let Err(e) = res {
+            let id = app_rc.borrow().editor_scene_id();
+            if let Err(e) = request_remove_scene(&app_rc, &id) {
                 toast(&overlay, &e);
             }
         });
@@ -1578,10 +1574,14 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     }
     {
         let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
         remove_source_btn.connect_clicked(move |_| {
-            let mut app = app_rc.borrow_mut();
-            if let Some(id) = app.selected_source_id.clone() {
-                app.remove_source(&id);
+            let id = app_rc.borrow().selected_source_id.clone();
+            let Some(id) = id else {
+                return;
+            };
+            if let Err(e) = request_remove_source(&app_rc, &id) {
+                toast(&overlay, &e);
             }
         });
     }
@@ -2289,7 +2289,7 @@ impl GuiBridge for GuiBridgeImpl {
     }
 
     fn confirmation_action(&self) -> Option<PendingConfirmAction> {
-        PENDING_CONFIRM.with(|cell| cell.borrow().as_ref().map(|pending| pending.action))
+        PENDING_CONFIRM.with(|cell| cell.borrow().as_ref().map(|pending| pending.action.clone()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2356,6 +2356,14 @@ impl GuiBridge for GuiBridgeImpl {
                     PendingConfirmAction::Quit => {
                         app_rc_cb.borrow_mut().shutdown();
                         Ok("Camerino stopped".to_string())
+                    }
+                    PendingConfirmAction::RemoveScene(id) => app_rc_cb
+                        .borrow_mut()
+                        .remove_scene(&id)
+                        .map(|_| String::new()),
+                    PendingConfirmAction::RemoveSource(id) => {
+                        app_rc_cb.borrow_mut().remove_source(&id);
+                        Ok(String::new())
                     }
                 };
                 if let Err(e) = &res {

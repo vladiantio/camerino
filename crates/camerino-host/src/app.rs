@@ -143,19 +143,23 @@ fn insert_duplicate_scene(
 
 pub const WINDOW_UNAVAILABLE_ERROR: &str = "Camerino window is not available";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingConfirmAction {
     StartStream,
     StopStream,
     Quit,
+    RemoveScene(String),
+    RemoveSource(String),
 }
 
 impl PendingConfirmAction {
-    pub fn cancelled_message(self) -> &'static str {
+    pub fn cancelled_message(&self) -> &'static str {
         match self {
             Self::StartStream => "Stream start cancelled",
             Self::StopStream => "Stream stop cancelled",
             Self::Quit => "Quit cancelled",
+            Self::RemoveScene(_) => "Remove scene cancelled",
+            Self::RemoveSource(_) => "Remove source cancelled",
         }
     }
 }
@@ -996,6 +1000,7 @@ fn show_confirmation(
     destructive: bool,
     reply: Option<SyncSender<Response>>,
 ) -> Result<(), String> {
+    let is_quit = action == PendingConfirmAction::Quit;
     let gui = app_rc.borrow().gui.clone();
     let shown = gui.is_some_and(|gui| {
         gui.confirm_action(
@@ -1011,7 +1016,7 @@ fn show_confirmation(
     if shown {
         return Ok(());
     }
-    let data = if action == PendingConfirmAction::Quit {
+    let data = if is_quit {
         let app = app_rc.borrow();
         Some(serde_json::json!({
             "recording": app.engine.recording.is_some(),
@@ -1071,6 +1076,83 @@ fn stream_stop_confirm_body(
         }
     }
     body
+}
+
+pub fn remove_scene_confirm_body(profile: &Profile, scene_id: &str) -> String {
+    let name = profile
+        .scene(scene_id)
+        .map(|scene| scene.name.as_str())
+        .unwrap_or(scene_id);
+    let mut body = format!("Remove \"{name}\"?");
+    let prunes_sources = profile.sources.iter().any(|source| {
+        profile.scene_has_source(scene_id, &source.id)
+            && profile.source_scene_count(&source.id) == 1
+    });
+    if prunes_sources {
+        body.push_str(" Sources used only by this scene will also be removed.");
+    }
+    body
+}
+
+pub fn remove_source_confirm_body(profile: &Profile, source_id: &str) -> String {
+    let name = profile
+        .source(source_id)
+        .map(|source| source.name.as_str())
+        .unwrap_or(source_id);
+    if profile.source_scene_count(source_id) <= 1 {
+        format!(
+            "Remove \"{name}\"? It is only used by this scene, so the source and its audio channels will also be removed."
+        )
+    } else {
+        format!("Remove \"{name}\" from this scene?")
+    }
+}
+
+pub fn request_remove_scene(app_rc: &Rc<RefCell<App>>, scene_id: &str) -> Result<(), String> {
+    let body = {
+        let app = app_rc.borrow();
+        if app.gui.as_ref().is_some_and(|gui| gui.confirmation_open()) {
+            return Err("A confirmation dialog is already open".to_string());
+        }
+        if app.profile.scenes.len() <= 1 {
+            return Err("At least one scene is required".to_string());
+        }
+        if app.profile.scene(scene_id).is_none() {
+            return Err("Scene not found".to_string());
+        }
+        remove_scene_confirm_body(&app.profile, scene_id)
+    };
+    show_confirmation(
+        app_rc,
+        PendingConfirmAction::RemoveScene(scene_id.to_string()),
+        "Remove scene?",
+        body,
+        "Remove",
+        true,
+        None,
+    )
+}
+
+pub fn request_remove_source(app_rc: &Rc<RefCell<App>>, source_id: &str) -> Result<(), String> {
+    let body = {
+        let app = app_rc.borrow();
+        if app.gui.as_ref().is_some_and(|gui| gui.confirmation_open()) {
+            return Err("A confirmation dialog is already open".to_string());
+        }
+        if app.profile.source(source_id).is_none() {
+            return Err("Source not found".to_string());
+        }
+        remove_source_confirm_body(&app.profile, source_id)
+    };
+    show_confirmation(
+        app_rc,
+        PendingConfirmAction::RemoveSource(source_id.to_string()),
+        "Remove source?",
+        body,
+        "Remove",
+        true,
+        None,
+    )
 }
 
 fn request_stream_start(
@@ -1574,6 +1656,49 @@ mod tests {
     }
 
     #[test]
+    fn remove_confirm_bodies_describe_consequences() {
+        let mut profile = Profile {
+            scenes: vec![
+                SceneConfig::new("scene-1", "Scene 1"),
+                SceneConfig::new("scene-2", "Scene 2"),
+            ],
+            ..Profile::default()
+        };
+        let kind = SourceKind::AudioOutput { device: None };
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "System Audio", kind.clone()));
+        profile.scenes[0]
+            .placements
+            .push(SourcePlacement::new("src-1", &kind, 1920, 1080));
+
+        assert_eq!(
+            remove_scene_confirm_body(&profile, "scene-1"),
+            "Remove \"Scene 1\"? Sources used only by this scene will also be removed."
+        );
+        assert_eq!(
+            remove_scene_confirm_body(&profile, "scene-2"),
+            "Remove \"Scene 2\"?"
+        );
+        assert_eq!(
+            remove_source_confirm_body(&profile, "src-1"),
+            "Remove \"System Audio\"? It is only used by this scene, so the source and its audio channels will also be removed."
+        );
+
+        profile.scenes[1]
+            .placements
+            .push(SourcePlacement::new("src-1", &kind, 1920, 1080));
+        assert_eq!(
+            remove_source_confirm_body(&profile, "src-1"),
+            "Remove \"System Audio\" from this scene?"
+        );
+        assert_eq!(
+            remove_scene_confirm_body(&profile, "scene-1"),
+            "Remove \"Scene 1\"?"
+        );
+    }
+
+    #[test]
     fn confirmation_cancelled_messages_are_action_specific() {
         assert_eq!(
             PendingConfirmAction::StartStream.cancelled_message(),
@@ -1586,6 +1711,14 @@ mod tests {
         assert_eq!(
             PendingConfirmAction::Quit.cancelled_message(),
             "Quit cancelled"
+        );
+        assert_eq!(
+            PendingConfirmAction::RemoveScene("scene-1".to_string()).cancelled_message(),
+            "Remove scene cancelled"
+        );
+        assert_eq!(
+            PendingConfirmAction::RemoveSource("src-1".to_string()).cancelled_message(),
+            "Remove source cancelled"
         );
     }
 
