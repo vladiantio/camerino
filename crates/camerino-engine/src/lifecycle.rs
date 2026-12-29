@@ -137,6 +137,16 @@ impl Engine {
     }
 
     pub fn emit(&mut self, event: EngineEvent) {
+        match &event {
+            EngineEvent::Info(msg) => log::info!("{msg}"),
+            EngineEvent::Error(msg) => log::error!("{msg}"),
+            EngineEvent::StreamReconnecting => log::warn!("stream reconnecting"),
+            EngineEvent::StreamReconnected => log::info!("stream reconnected"),
+            EngineEvent::RecordingSaved(path) => {
+                log::info!("recording saved: {}", path.display());
+            }
+            EngineEvent::SourceToken { .. } => {}
+        }
         self.events.push(event);
     }
 
@@ -298,7 +308,7 @@ impl Engine {
             }
         }
         for msg in failures {
-            self.events.push(EngineEvent::Error(msg));
+            self.emit(EngineEvent::Error(msg));
         }
     }
 

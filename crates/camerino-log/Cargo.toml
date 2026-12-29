@@ -1,0 +1,9 @@
+[package]
+name = "camerino-log"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Local file logging, rotation, filtering and redaction for Camerino"
+
+[dependencies]
+log = { version = "0.4", features = ["std", "alloc"] }

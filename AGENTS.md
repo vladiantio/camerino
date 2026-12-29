@@ -19,6 +19,7 @@ Read only what the task needs:
 |---|---|
 | Profile/config schema, validation, bounds, snapping, undo | `crates/camerino-model/src/` |
 | Backend traits, frames, clock | `crates/camerino-contracts/src/` |
+| Local logging install, rotation, filters, redaction | `crates/camerino-log/src/` |
 | Test doubles for engine/host tests | `crates/camerino-testkit/src/` |
 | GL/EGL composition and frame conversion | `crates/camerino-render/src/gl.rs`, `render_util.rs` |
 | ScreenCast/PipeWire/V4L2 capture | `crates/camerino-capture/src/` |

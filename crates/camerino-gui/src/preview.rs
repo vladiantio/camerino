@@ -211,9 +211,7 @@ pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
         ui.dmabuf_disabled = true;
         if !ui.dmabuf_warned {
             ui.dmabuf_warned = true;
-            eprintln!(
-                "camerino: DMA-BUF preview presentation unavailable; falling back to CPU readback"
-            );
+            log::warn!("DMA-BUF preview presentation unavailable; falling back to CPU readback");
         }
     }
     if fallback_preview || fallback_program {

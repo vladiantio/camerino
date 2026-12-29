@@ -33,6 +33,9 @@ crates/
                                FakeOutputBackend; re-exports ManualClock
   camerino-host/               application core (no GTK): App state, profile/secret/
                                IPC, tray, metrics, notifications, GuiBridge trait
+  camerino-log/                local logging implementation (log::Log sink, file
+                               rotation, filters, redaction); installed only by
+                               camerino-app
   camerino-gui/                GTK4/libadwaita window, editor, inspector, mixer,
                                dialogs, preview presentation (preview_snap), Browser
                                interaction windows and GTK Application/MainLoop/
@@ -61,12 +64,14 @@ The binary name stays `camerino`; only the package location changes (`cargo inst
 | `camerino-web` | WPE WebKit platform shim: Browser frame delivery, input/IME events, WPEClipboard bridge, native page-dialog signals and persistent shared WebKit network session | Engine orchestration, outputs, GTK widgets |
 | `camerino-engine` | Scene graph runtime, transitions, media/stinger playback, tick scheduling, output session orchestration | GTK widgets, host state, IPC/CLI, profile persistence policy |
 | `camerino-host` | `App` state and profile actions, IPC server, tray, metrics/status formatting, secrets adapter, notifications, `GuiBridge` trait | GTK/GLib/libadwaita types, concrete GUI widgets; it talks to the GUI only through `GuiBridge` |
+| `camerino-log` | `log::Log` implementation: file sink with size rotation, `CAMERINO_LOG` filter parsing, UTC line formatting and redaction helpers | GTK/GLib, profiles, engine state; only `camerino-app` depends on it |
 | `camerino-gui` | GTK4/libadwaita window, canvas editor, inspector, mixer, dialogs, preview presentation, GTK `Application`/`MainLoop` runtime and confirmation dialogs; owns concrete `Ui` state | Composition wiring, backend construction, file persistence details |
-| `camerino-app` | Composition root (`main.rs`): CLI, single-instance dispatch, main-loop wiring, `GuiBridge` installation | Reimplementing domain, engine, host or UI logic |
+| `camerino-app` | Composition root (`main.rs`): CLI, single-instance dispatch, logger installation, main-loop wiring, `GuiBridge` installation | Reimplementing domain, engine, host or UI logic |
 
 Internal dependency rules:
 
-- `camerino-model` has no internal dependencies; `camerino-contracts` may depend on `camerino-model` (it must not depend on any other workspace crate). Their external dependencies are limited to serialization crates (`serde`, `serde_json`, `toml`); they contain no `unsafe`, no build script and no FFI.
+- `camerino-model` has no internal dependencies; `camerino-contracts` may depend on `camerino-model` (it must not depend on any other workspace crate). Their external dependencies are limited to serialization crates (`serde`, `serde_json`, `toml`) and the `log` facade; they contain no `unsafe`, no build script and no FFI.
+- `camerino-log` has no internal dependencies and is depended on only by `camerino-app`, which installs the logger in server processes. Other crates emit through the `log` facade directly and never depend on the logging implementation (`camerino-model`, `camerino-contracts` and `camerino-testkit` emit nothing).
 - `camerino-host` must not depend on GTK/GLib crates (`gtk4`, `libadwaita`, `gio`, `glib`, `gdk4`); those stay in `camerino-gui`.
 - Platform service crates (`camerino-render`, `camerino-capture`, `camerino-audio`, `camerino-output`, `camerino-web`) depend internally only on `camerino-model` and `camerino-contracts`, never on each other.
 - `camerino-engine` is the orchestration layer: it may depend on the platform service crates plus `camerino-model` and `camerino-contracts`. Engine state machines use `OutputBackend`/`CaptureBackend`/`Clock` trait objects (defaulting to `RealOutputBackend` and `PipeWireCaptureBackend`) and keep pure session handles (`RecordingHandle`, `StreamHandle`, transition timing) testable without GPU. It does not depend on host, GUI or app.

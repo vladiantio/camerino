@@ -7,6 +7,7 @@ members = [
     "crates/camerino-engine",
     "crates/camerino-gui",
     "crates/camerino-host",
+    "crates/camerino-log",
     "crates/camerino-model",
     "crates/camerino-output",
     "crates/camerino-render",

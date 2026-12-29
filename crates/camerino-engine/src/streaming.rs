@@ -195,7 +195,7 @@ impl Engine {
                 }
             }
         }
-        eprintln!("camerino: adaptive bitrate: {old_bitrate} -> {new_bitrate} kbps ({reason})");
+        log::info!("adaptive bitrate: {old_bitrate} -> {new_bitrate} kbps ({reason})");
         Ok(())
     }
 
@@ -206,7 +206,7 @@ impl Engine {
         reason: &str,
     ) {
         if let Err(e) = self.change_stream_bitrate(to_rung, reason, true) {
-            eprintln!("camerino: adaptive bitrate change failed: {e}");
+            log::warn!("adaptive bitrate change failed: {e}");
             let sink_missing = self
                 .stream
                 .as_ref()
@@ -239,7 +239,7 @@ impl Engine {
         let to_rung = handle.rung + 1;
         if let Err(e) = self.change_stream_bitrate(to_rung, &format!("reconnect: {reason}"), false)
         {
-            eprintln!("camerino: adaptive bitrate downshift failed: {e}");
+            log::warn!("adaptive bitrate downshift failed: {e}");
         }
     }
 
@@ -250,8 +250,8 @@ impl Engine {
             .map(|handle| handle.note_reconnect_failed(now))
             .unwrap_or_else(|| reconnect_delay(0));
         self.adaptive_downshift_for_retry(reason);
-        eprintln!(
-            "camerino: stream reconnect attempt failed: {reason}; retrying in {}s",
+        log::warn!(
+            "stream reconnect attempt failed: {reason}; retrying in {}s",
             delay.as_secs()
         );
     }
@@ -392,7 +392,7 @@ impl Engine {
                 self.emit(EngineEvent::StreamReconnected);
             }
             StreamStep::Lost { reason, was_live } => {
-                eprintln!("camerino: stream connection lost: {reason}");
+                log::warn!("stream connection lost: {reason}");
                 self.release_stream_sink();
                 let failed_retry_in = self
                     .stream
@@ -400,8 +400,8 @@ impl Engine {
                     .and_then(|handle| handle.note_lost(now, was_live));
                 self.adaptive_downshift_for_retry(&reason);
                 if let Some(delay) = failed_retry_in {
-                    eprintln!(
-                        "camerino: stream reconnect attempt failed: {reason}; retrying in {}s",
+                    log::warn!(
+                        "stream reconnect attempt failed: {reason}; retrying in {}s",
                         delay.as_secs()
                     );
                 }

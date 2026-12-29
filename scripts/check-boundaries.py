@@ -19,7 +19,7 @@ PURE_INTERNAL_DEPS = {
     "camerino-model": set(),
     "camerino-contracts": {"camerino-model"},
 }
-PURE_ALLOWED_EXTERNAL = {"serde", "serde_json", "toml"}
+PURE_ALLOWED_EXTERNAL = {"serde", "serde_json", "toml", "log"}
 HOST_FORBIDDEN_EXTERNAL = {"gtk4", "libadwaita", "gio", "glib", "gdk4"}
 SERVICE_CRATES = {
     "camerino-render",
@@ -54,6 +54,7 @@ INTERNAL_DEPS = {
         "camerino-render",
         "camerino-capture",
     },
+    "camerino-log": set(),
 }
 BUILD_SCRIPT_ALLOWED = SERVICE_CRATES
 UNSAFE_FORBIDDEN = PURE_CRATES
@@ -126,6 +127,10 @@ def check() -> list[str]:
         # No crate may depend on the composition root.
         if name != "camerino-app" and "camerino-app" in deps:
             errors.append(f"{name}: crates must not depend on camerino-app")
+
+        # Only the composition root installs the logging implementation.
+        if name != "camerino-app" and "camerino-log" in deps:
+            errors.append(f"{name}: only camerino-app may depend on camerino-log")
 
         # Internal dependency allowlist.
         if name in INTERNAL_DEPS:

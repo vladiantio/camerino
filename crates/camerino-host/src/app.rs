@@ -192,13 +192,13 @@ impl App {
     ) -> Result<Rc<RefCell<App>>, String> {
         let (global, mut profile) = config::init_config()?;
         for error in config::migrate_all_profile_settings() {
-            eprintln!("camerino: {error}");
+            log::warn!("{error}");
             notify("Camerino error", &error);
         }
         if let Err(e) =
             config::migrate_legacy_key(&secrets::KeyringStore, &global.active_profile, &mut profile)
         {
-            eprintln!("camerino: {e}");
+            log::warn!("{e}");
             notify("Camerino error", &e);
         }
         let server = ControlServer::start()?;
@@ -208,6 +208,7 @@ impl App {
             Engine::new_with_clock(profile.clone(), global.preview.clone(), clock.clone())?;
         let history = History::new(&profile);
         let profile_name = global.active_profile.clone();
+        log::info!("profile loaded: {profile_name}");
         let app = App {
             clock,
             global,
@@ -253,6 +254,7 @@ impl App {
         self.history.break_coalesce();
         self.engine.apply_profile(&self.profile);
         if let Err(e) = config::save_profile(&self.profile_name, &self.profile) {
+            log::warn!("failed to save profile '{}': {e}", self.profile_name);
             notify("Camerino", &format!("Failed to save profile: {e}"));
         }
         self.profile_rev = self.profile_rev.wrapping_add(1);
@@ -260,7 +262,7 @@ impl App {
 
     pub fn save_profile_quiet(&mut self) {
         if let Err(e) = config::save_profile(&self.profile_name, &self.profile) {
-            eprintln!("camerino: failed to save profile: {e}");
+            log::warn!("failed to save profile '{}': {e}", self.profile_name);
         }
     }
 
@@ -340,11 +342,16 @@ impl App {
             .map(|h| h.uses_stream_encoder())
             .unwrap_or(false);
         if shared {
+            log::info!(
+                "recording started: {} (using stream encoder)",
+                path.display()
+            );
             notify(
                 "Recording started",
                 &format!("{} (using stream encoder)", path.display()),
             );
         } else {
+            log::info!("recording started: {}", path.display());
             notify("Recording started", &path.display().to_string());
         }
         Ok((path, shared))
@@ -370,8 +377,14 @@ impl App {
                 let path = self.engine.stop_recording()?;
                 self.recording_started_by_stream = false;
                 let msg = match path {
-                    Some(p) => format!("Recording stopped: {}", p.display()),
-                    None => "Recording stopped".to_string(),
+                    Some(p) => {
+                        log::info!("recording stopped: {}", p.display());
+                        format!("Recording stopped: {}", p.display())
+                    }
+                    None => {
+                        log::info!("recording stopped");
+                        "Recording stopped".to_string()
+                    }
                 };
                 Ok(msg)
             }
@@ -384,16 +397,21 @@ impl App {
             }
             "pause" => {
                 self.engine.pause_recording()?;
+                log::info!("recording paused");
                 Ok("Recording paused".to_string())
             }
             "resume" => {
                 let path = self.engine.resume_recording()?;
                 match path {
                     Some(path) => {
+                        log::info!("recording resumed: {}", path.display());
                         notify("Recording resumed", &path.display().to_string());
                         Ok(format!("Recording resumed: {}", path.display()))
                     }
-                    None => Ok("Recording resumed".to_string()),
+                    None => {
+                        log::info!("recording resumed");
+                        Ok("Recording resumed".to_string())
+                    }
                 }
             }
             other => Err(format!(
@@ -405,7 +423,11 @@ impl App {
     pub fn start_stream_now(&mut self) -> Result<String, String> {
         self.migrate_stream_key_if_needed()?;
         let key = secrets::get_stream_key(&self.profile_name)?.unwrap_or_default();
-        self.engine.start_stream(&key)?;
+        if let Err(e) = self.engine.start_stream(&key) {
+            log::warn!("stream failed to start: {e}");
+            return Err(e);
+        }
+        log::info!("stream started");
         notify("Stream started", "Streaming to the configured RTMP server");
         if should_auto_start_recording(
             self.profile.recording.record_while_streaming,
@@ -414,6 +436,7 @@ impl App {
             match self.start_recording_output() {
                 Ok(_) => self.recording_started_by_stream = true,
                 Err(e) => {
+                    log::error!("recording failed to start while streaming: {e}");
                     notify("Camerino error", &format!("Recording failed to start: {e}"));
                 }
             }
@@ -423,6 +446,7 @@ impl App {
 
     pub fn stop_stream_now(&mut self) -> Result<String, String> {
         self.engine.stop_stream()?;
+        log::info!("stream stopped");
         let auto_recording = std::mem::take(&mut self.recording_started_by_stream);
         if should_stop_auto_recording(
             auto_recording,
@@ -430,6 +454,7 @@ impl App {
             self.engine.recording.is_some(),
         ) {
             if let Err(e) = self.engine.stop_recording() {
+                log::error!("failed to stop automatic recording: {e}");
                 notify("Camerino error", &format!("Failed to stop recording: {e}"));
             }
         }
@@ -447,14 +472,17 @@ impl App {
         let name = config::sanitize_profile_name(name)?;
         let mut profile = config::load_profile(&name)?;
         if let Err(e) = config::migrate_profile_settings(&name) {
+            log::warn!("{e}");
             notify("Camerino error", &e);
         }
         if let Err(e) = config::migrate_legacy_key(&secrets::KeyringStore, &name, &mut profile) {
+            log::warn!("{e}");
             notify("Camerino error", &e);
         }
         let mut global = self.global.clone();
         global.active_profile = name.clone();
         config::save_global(&global)?;
+        let old_name = self.profile_name.clone();
         self.global = global;
         self.profile_name = name.clone();
         self.profile = profile;
@@ -463,6 +491,7 @@ impl App {
         self.selected_audio_channel = None;
         self.engine.reset_for_profile(&self.profile);
         self.profile_rev = self.profile_rev.wrapping_add(1);
+        log::info!("profile switched: {old_name} -> {name}");
         Ok(format!("Switched to profile '{name}'"))
     }
 
@@ -639,6 +668,7 @@ impl App {
         }
         self.selected_source_id = Some(id.clone());
         self.commit_profile("Add Source");
+        log::info!("source added: {name} ({id}) in scene {scene_id}");
         Ok(id)
     }
 
@@ -661,6 +691,10 @@ impl App {
         }
         self.selected_source_id = Some(source_id.to_string());
         self.commit_profile("Add Source to Scene");
+        log::info!(
+            "source added to scene: {} ({source_id}) in scene {scene_id}",
+            source.name
+        );
         Ok(())
     }
 
@@ -819,6 +853,7 @@ impl App {
         if let Some(gui) = self.gui.as_ref() {
             gui.quit();
         }
+        log::info!("Camerino stopped");
     }
 
     pub fn update_tray(&mut self) {

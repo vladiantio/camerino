@@ -12,9 +12,11 @@ path = "src/main.rs"
 [dependencies]
 camerino-gui = { path = "../camerino-gui" }
 camerino-host = { path = "../camerino-host" }
+camerino-log = { path = "../camerino-log" }
 camerino-model = { path = "../camerino-model" }
 camerino-web = { path = "../camerino-web" }
 gio = "0.22"
 glib = "0.22"
 libadwaita = { version = "0.9", features = ["v1_10"] }
+log = "0.4"
 serde_json = "1"

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -127,32 +127,11 @@ pub fn is_running() -> bool {
 pub fn spawn_headless_server() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot locate executable: {e}"))?;
     let log_path = log_file_path();
-    if let Some(parent) = log_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .ok();
     let mut cmd = Command::new(exe);
     cmd.arg("__serve").arg("--headless");
     cmd.stdin(Stdio::null());
-    match log {
-        Some(file) => {
-            let file2 = file.try_clone().ok();
-            cmd.stdout(Stdio::from(file));
-            if let Some(f2) = file2 {
-                cmd.stderr(Stdio::from(f2));
-            } else {
-                cmd.stderr(Stdio::null());
-            }
-        }
-        None => {
-            cmd.stdout(Stdio::null());
-            cmd.stderr(Stdio::null());
-        }
-    }
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();

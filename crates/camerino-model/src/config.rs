@@ -2591,7 +2591,7 @@ pub fn load_profile(name: &str) -> Result<Profile, String> {
     let (profile, needs_migration) = read_profile_file(&name)?;
     if needs_migration {
         if let Err(e) = save_profile(&name, &profile) {
-            eprintln!("camerino: could not migrate profile settings for profile '{name}': {e}");
+            log::warn!("could not migrate profile settings for profile '{name}': {e}");
         }
     }
     Ok(profile)

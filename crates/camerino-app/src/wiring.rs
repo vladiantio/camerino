@@ -8,11 +8,19 @@ use std::time::{Duration, Instant};
 /// Single composition point: builds the application, installs the real GUI
 /// bridge and drives the GTK/libadwaita main loop.
 pub fn run_server(show_gui: bool, started_headless: bool) -> i32 {
+    camerino_log::init();
+    let mode = if started_headless { "headless" } else { "gui" };
+    log::info!(
+        "Camerino {} starting (pid {}, mode {})",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        mode
+    );
     camerino_web::configure_gstreamer_ranks();
     let app_rc = match App::new(started_headless) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("camerino: {e}");
+            log::error!("{e}");
             return 1;
         }
     };
@@ -26,7 +34,7 @@ pub fn run_server(show_gui: bool, started_headless: bool) -> i32 {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     if let Err(e) = application.register(None::<&gio::Cancellable>) {
-        eprintln!("camerino: failed to initialize GTK/libadwaita: {e}");
+        log::error!("failed to initialize GTK/libadwaita: {e}");
         return 1;
     }
     let main_loop = glib::MainLoop::new(None, false);

@@ -317,7 +317,7 @@ impl Engine {
                     if let Some(err) = import_error {
                         if !cap_mut.import_error_logged {
                             cap_mut.import_error_logged = true;
-                            eprintln!("camerino: dmabuf texture import failed: {err}");
+                            log::warn!("dmabuf texture import failed: {err}");
                         }
                     }
                 }

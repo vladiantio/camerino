@@ -7,4 +7,5 @@ description = "Pure domain model for Camerino: profiles, bounds, snapping and hi
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+log = "0.4"
 toml = "0.8"

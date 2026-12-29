@@ -190,7 +190,7 @@ impl TrayManager {
                         }
                         Err(e) => {
                             if self.visible {
-                                eprintln!("camerino: tray icon unavailable: {e}");
+                                log::warn!("tray icon unavailable: {e}");
                             }
                             self.visible = false;
                         }

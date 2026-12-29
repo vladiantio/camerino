@@ -373,7 +373,7 @@ impl SharedVideoEncoder {
                             }
                         }
                         Err(reason) => {
-                            eprintln!("camerino: video encoder error: {reason}");
+                            log::error!("video encoder error: {reason}");
                             record_sink_error(&thread_error, reason);
                             failed = true;
                             break;
@@ -394,7 +394,7 @@ impl SharedVideoEncoder {
                             }
                         }
                         Err(reason) => {
-                            eprintln!("camerino: video encoder flush error: {reason}");
+                            log::error!("video encoder flush error: {reason}");
                             record_sink_error(&thread_error, reason);
                         }
                     }
