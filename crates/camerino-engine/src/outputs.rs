@@ -180,10 +180,10 @@ impl Engine {
         let Some(error) = self.output.recording_error() else {
             return;
         };
-        let _ = self.output.stop_recording();
         if let Some(id) = self.recording_sink_id.take() {
             self.audio.remove_output_sink(id);
         }
+        let _ = self.output.stop_recording();
         self.recording = None;
         self.clear_output_converters_if_idle();
         self.emit(EngineEvent::Error(format!("Recording failed: {error}")));

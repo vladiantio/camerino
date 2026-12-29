@@ -524,6 +524,7 @@ impl SinkProgress {
 pub struct StreamSinkHandle {
     sink_id: u64,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
+    stop: Arc<AtomicBool>,
     progress: SinkProgress,
     metrics: Arc<SinkMetrics>,
     rtmp: RtmpMediaSink,
@@ -582,6 +583,7 @@ impl StreamSinkHandle {
     }
 
     fn stop_impl(&mut self, encoder: &SharedVideoEncoder) {
+        self.stop.store(true, Ordering::SeqCst);
         self.rtmp.shutdown();
         encoder.detach_sink(self.sink_id);
         self.audio_txs.clear();
@@ -696,6 +698,8 @@ fn spawn_stream_sink_inner(
     let (audio_tx, audio_rx) = std::sync::mpsc::channel::<Vec<f32>>();
     let audio_sender = sender;
     let audio_gate = started.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let audio_stop = stop.clone();
     threads.push(
         thread::Builder::new()
             .name("camerino-stream-audio".into())
@@ -704,7 +708,15 @@ fn spawn_stream_sink_inner(
                 let mut encoder = aac;
                 let mut sequence_sent = false;
                 let mut frame_index: u64 = 0;
-                while let Ok(block) = rx.recv() {
+                loop {
+                    if audio_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let block = match rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(block) => block,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     if !audio_gate.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -752,6 +764,7 @@ fn spawn_stream_sink_inner(
     Ok(StreamSinkHandle {
         sink_id,
         audio_txs: vec![audio_tx],
+        stop,
         progress,
         metrics,
         rtmp,
@@ -775,6 +788,7 @@ pub struct RecordingSink {
     pub path: PathBuf,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     sink_id: u64,
+    stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     mux_thread: Option<JoinHandle<()>>,
     error: Arc<Mutex<Option<String>>>,
@@ -786,6 +800,7 @@ impl RecordingSink {
     }
 
     pub fn stop(mut self, encoder: &SharedVideoEncoder) {
+        self.stop.store(true, Ordering::SeqCst);
         encoder.detach_sink(self.sink_id);
         self.audio_txs.clear();
         for handle in self.threads.drain(..) {
@@ -858,6 +873,7 @@ fn start_recording_sink(
     let gate = client.started.clone();
     encoder.attach_sink(sink_id, client);
     let audio_ready = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
 
     let mut threads = Vec::new();
     let video_audio_ready = audio_ready.clone();
@@ -899,13 +915,22 @@ fn start_recording_sink(
         let mux_tx = mux_tx.clone();
         let error = error.clone();
         let paused = paused.clone();
+        let audio_stop = stop.clone();
         threads.push(
             thread::Builder::new()
                 .name(format!("camerino-shared-rec-audio-{track_index}"))
                 .spawn(move || {
                     let rx = rx;
                     let mut encoder = aac;
-                    while let Ok(block) = rx.recv() {
+                    loop {
+                        if audio_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let block = match rx.recv_timeout(Duration::from_millis(10)) {
+                            Ok(block) => block,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
                         if paused
                             .as_ref()
                             .is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -998,6 +1023,7 @@ fn start_recording_sink(
         path,
         audio_txs,
         sink_id,
+        stop,
         threads,
         mux_thread: Some(mux_thread),
         error,
@@ -1538,6 +1564,57 @@ mod tests {
             .trim()
             .parse()
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn recording_sink_stops_even_while_an_audio_sender_stays_alive() {
+        let dir = std::env::temp_dir().join(format!(
+            "camerino-stop-live-audio-sender-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let rec = shared_test_config(&dir);
+        let encoder = SharedVideoEncoder::new(shared_test_spec()).unwrap();
+        let sink = start_shared_recording_sink(&rec, Vec::new(), &encoder, 30).unwrap();
+        // The audio mixer keeps its own Sender alive until the Engine removes
+        // the output sink, so stopping must not wait for all senders to drop.
+        let held_sender = sink.audio_txs[0].clone();
+        let _ = held_sender.send(vec![0.0f32; 960 * 2]);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let joiner = thread::spawn(move || {
+            sink.stop(&encoder);
+            encoder.stop();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "recording sink stop deadlocked while an audio sender was still alive"
+        );
+        drop(held_sender);
+        joiner.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_sink_stops_even_while_an_audio_sender_stays_alive() {
+        let server = FakeRtmpServer::start(ServerMode::Normal);
+        let profile = stream_test_profile(server.url("app"));
+        let encoder = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let sink = spawn_stream_sink(&profile, "key", &encoder, 31).unwrap();
+        let held_sender = sink.audio_txs[0].clone();
+        let _ = held_sender.send(vec![0.0f32; 960 * 2]);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let joiner = thread::spawn(move || {
+            sink.stop(&encoder);
+            encoder.stop();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "stream sink stop deadlocked while an audio sender was still alive"
+        );
+        drop(held_sender);
+        joiner.join().unwrap();
     }
 
     #[test]
