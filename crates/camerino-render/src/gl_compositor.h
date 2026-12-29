@@ -96,6 +96,8 @@ void camerino_gl_filter_chroma_key(CamerinoGL *gl, CamerinoTarget *dst, Camerino
                                    float similarity, float smoothness, float spill);
 void camerino_gl_filter_blur(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
                              float radius, int vertical);
+void camerino_gl_filter_tint_alpha(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
+                                   float r, float g, float b, float a);
 
 uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pixels);
 void camerino_gl_texture_update(CamerinoGL *gl, uint32_t texture, int w, int h, const void *pixels);

@@ -756,6 +756,7 @@ pub struct Engine {
     yuv_converters: HashMap<YuvConversionSpec, YuvFrameConverter>,
     filter_scratch: RefCell<FilterScratch>,
     backdrop_scratch: RefCell<FilterScratch>,
+    drop_shadow_scratch: RefCell<FilterScratch>,
     gl: Rc<GlEngine>,
 }
 

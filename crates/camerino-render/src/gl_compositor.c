@@ -636,6 +636,11 @@ static int init_filter_shader(CamerinoGL *gl)
         "    gl_FragColor = vec4(rgb * out_a, out_a);\n"
         "    return;\n"
         "  }\n"
+        "  if (u_mode > 5.5) {\n"
+        "    float a = texture2D(u_tex, uv).a * u_p3;\n"
+        "    gl_FragColor = vec4(u_p0 * a, u_p1 * a, u_p2 * a, a);\n"
+        "    return;\n"
+        "  }\n"
         "  if (u_mode > 4.5) {\n"
         "    vec2 src_xy = vec2(u_p2, u_p3) + gl_FragCoord.xy;\n"
         "    gl_FragColor = texture2D(u_tex, src_xy / vec2(u_p0, u_p1));\n"
@@ -1527,6 +1532,16 @@ void camerino_gl_filter_blur(CamerinoGL *gl, CamerinoTarget *dst,
         return;
     filter_pass(gl, dst, src->tex, vertical ? 4.0f : 3.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                 radius, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+void camerino_gl_filter_tint_alpha(CamerinoGL *gl, CamerinoTarget *dst,
+                                   CamerinoTarget *src,
+                                   float r, float g, float b, float a)
+{
+    if (!src)
+        return;
+    filter_pass(gl, dst, src->tex, 6.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                r, g, b, a, 0.0f, 0.0f);
 }
 
 uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pixels)

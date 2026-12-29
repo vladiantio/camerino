@@ -94,7 +94,7 @@ bar uses fixed-width slots that do not shift when values change. Bracketed label
 ```
 
 The Inspector is taller than the drawing: the visible portion ends at `Width`; `Height`,
-`Bounds`, `Crop`, `Fill`, `Stroke`, `Corners`, `Shadows` and the type-specific settings (for
+`Bounds`, `Crop`, `Fill`, `Stroke`, `Corners`, `Drop Shadow`, `Shadows` and the type-specific settings (for
 the sample Image source, the path and `Choose image…`) continue below the fold. The bottom
 dock columns scroll vertically on their own when their content exceeds the dock height.
 
@@ -247,7 +247,7 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   caption, Source name entry, `Visible`, `Locked`, `Opacity`, `Transform` (X, Y, Width, Height),
   `Bounds` (Mode, 3×3 Alignment, Width, Height, `Crop to bounds`), `Crop (px)` (Left, Top, Right,
   Bottom), `Scaling filter`, `Fill` (Enabled, Color), `Stroke` (Enabled, Color, Width,
-  Alignment), `Corners` (Radius), `Shadows` (list plus `Add shadow`), `Video Filters…`, `Backdrop Filters…`, and type-specific settings
+  Alignment), `Corners` (Radius), `Drop Shadow` (Enabled, Color, Offset X, Offset Y, Blur), `Shadows` (list plus `Add shadow`), `Video Filters…`, `Backdrop Filters…`, and type-specific settings
   (Image/video path and picker buttons, Media transport and Loop, Browser `Input` selector
   (URL/HTML file/HTML code) with its field and `Choose HTML file…` picker plus page size/CSS/JS/
   transparent background/Mute audio/Apply/Reload/Interact, Monitor/Window pickers, Camera
@@ -385,7 +385,7 @@ State read by the main window:
   bottom-to-top, listed topmost first) with `visible` and `locked`.
 - `sources[]` (`id`, `name`, `kind`) and per-placement properties: `x`, `y`, `w`, `h`,
   `bounds_mode`, bounds alignment and box size, crop edges, `scale_filter`, opacity, fill,
-  stroke, corners, shadows, video filters; type-specific fields.
+  stroke, corners, drop shadow, shadows, video filters; type-specific fields.
 - Transition kind, duration and Stinger settings; undo/redo availability and step tooltips.
 - `audio_channels[]` (name, volume, muted, monitor, kind, runtime active-in-Program/device
   status).
@@ -415,7 +415,7 @@ State read by the main window:
 These are suggestions only; the drawings above intentionally show the current UI unchanged.
 
 - **Inspector depth**: at 800 px height, the single scrolling column reaches only through `Fill`;
-  `Stroke`, `Corners`, `Shadows` and type-specific settings sit well below the fold. Collapsible
+  `Stroke`, `Corners`, `Drop Shadow`, `Shadows` and type-specific settings sit well below the fold. Collapsible
   groups or tabs would shorten the path to common controls.
 - **Transition bar density**: label + dropdown + label + spin + button, plus Cut and Transition
   in Studio Mode, share one horizontal row; at narrower widths the controls compress or clip.

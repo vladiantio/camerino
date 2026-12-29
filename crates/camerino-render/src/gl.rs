@@ -226,6 +226,15 @@ extern "C" {
         radius: f32,
         vertical: c_int,
     );
+    fn camerino_gl_filter_tint_alpha(
+        gl: *mut CamerinoGL,
+        dst: *mut CamerinoTarget,
+        src: *mut CamerinoTarget,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    );
     fn camerino_gl_target_texture(target: *mut CamerinoTarget) -> u32;
     fn camerino_gl_texture_create(
         gl: *mut CamerinoGL,
@@ -863,6 +872,20 @@ impl GlEngine {
     pub fn filter_blur(&self, dst: &GlTarget, src: &GlTarget, radius: f32, vertical: bool) {
         unsafe {
             camerino_gl_filter_blur(self.ptr, dst.ptr, src.ptr, radius, vertical as c_int);
+        }
+    }
+
+    pub fn filter_tint_alpha(
+        &self,
+        dst: &GlTarget,
+        src: &GlTarget,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    ) {
+        unsafe {
+            camerino_gl_filter_tint_alpha(self.ptr, dst.ptr, src.ptr, r, g, b, a);
         }
     }
 

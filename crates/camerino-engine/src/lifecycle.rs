@@ -128,6 +128,7 @@ impl Engine {
             yuv_converters: HashMap::new(),
             filter_scratch: RefCell::new(FilterScratch::default()),
             backdrop_scratch: RefCell::new(FilterScratch::default()),
+            drop_shadow_scratch: RefCell::new(FilterScratch::default()),
             gl,
         };
         engine.audio.refresh_defaults();

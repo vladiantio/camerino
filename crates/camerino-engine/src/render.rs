@@ -730,6 +730,350 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_placement_content(
+        &self,
+        placement: &SourcePlacement,
+        kind: Option<&SourceKind>,
+        rt: &SourceRuntime,
+        target: &GlTarget,
+        offset_x: f32,
+        offset_y: f32,
+        opacity: f32,
+        scale: f32,
+    ) {
+        let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
+        match &rt.texture {
+            SourceTexture::None => {}
+            SourceTexture::Texture {
+                texture,
+                width,
+                height,
+                flags,
+            } => {
+                if *texture != 0 {
+                    let runtime_dims = Some((*width as f32, *height as f32));
+                    let intrinsic =
+                        kind.and_then(|k| bounds::intrinsic_size(k, placement, runtime_dims));
+                    if let Some(geometry) = bounds::placement_geometry(placement, intrinsic) {
+                        let visible = geometry.visible;
+                        let radius =
+                            bounds::clamped_corner_radius(placement.corner_radius, visible);
+                        // Solid Color is a uniform 1x1 texture; bounds geometry uses the
+                        // stored Auto size as its reference aspect, while the draw samples
+                        // the full 1x1 texture into the computed rectangle.
+                        let zero_crops = solid && placement.bounds_mode.is_active();
+                        let (crop_l, crop_t, crop_r, crop_b) = if zero_crops {
+                            (0.0, 0.0, 0.0, 0.0)
+                        } else {
+                            (
+                                geometry.crop_left,
+                                geometry.crop_top,
+                                geometry.crop_right,
+                                geometry.crop_bottom,
+                            )
+                        };
+                        let x = visible.x - offset_x;
+                        let y = visible.y - offset_y;
+                        if self
+                            .with_filtered_source(
+                                *texture,
+                                *flags,
+                                *width,
+                                *height,
+                                &placement.filters,
+                                |filtered| {
+                                    self.gl.bind_target(Some(target));
+                                    self.gl.draw_target_ex_filtered(
+                                        target,
+                                        filtered,
+                                        x,
+                                        y,
+                                        visible.w,
+                                        visible.h,
+                                        radius,
+                                        crop_l,
+                                        crop_t,
+                                        crop_r,
+                                        crop_b,
+                                        opacity,
+                                        FLAG_FLIP | FLAG_PREMULT,
+                                        scale,
+                                        placement.scale_filter,
+                                    );
+                                },
+                            )
+                            .is_none()
+                        {
+                            self.gl.bind_target(Some(target));
+                            if zero_crops {
+                                self.gl.draw_texture_filtered(
+                                    target,
+                                    *texture,
+                                    1.0,
+                                    1.0,
+                                    x,
+                                    y,
+                                    visible.w,
+                                    visible.h,
+                                    radius,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    opacity,
+                                    *flags,
+                                    scale,
+                                    placement.scale_filter,
+                                );
+                            } else {
+                                self.gl.draw_texture_filtered(
+                                    target,
+                                    *texture,
+                                    *width as f32,
+                                    *height as f32,
+                                    x,
+                                    y,
+                                    visible.w,
+                                    visible.h,
+                                    radius,
+                                    crop_l,
+                                    crop_t,
+                                    crop_r,
+                                    crop_b,
+                                    opacity,
+                                    *flags,
+                                    scale,
+                                    placement.scale_filter,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            SourceTexture::Browser => {
+                if let Some(browser) = rt.browser.as_ref() {
+                    if let Ok(gpu) = browser.shared.try_borrow() {
+                        let runtime_dims =
+                            Some((gpu.target.width as f32, gpu.target.height as f32));
+                        let intrinsic =
+                            kind.and_then(|k| bounds::intrinsic_size(k, placement, runtime_dims));
+                        if let Some(geometry) = bounds::placement_geometry(placement, intrinsic) {
+                            let visible = geometry.visible;
+                            let radius =
+                                bounds::clamped_corner_radius(placement.corner_radius, visible);
+                            let x = visible.x - offset_x;
+                            let y = visible.y - offset_y;
+                            if self
+                                .with_filtered_source(
+                                    gpu.target.texture_id(),
+                                    FLAG_FLIP | FLAG_PREMULT,
+                                    gpu.target.width,
+                                    gpu.target.height,
+                                    &placement.filters,
+                                    |filtered| {
+                                        self.gl.bind_target(Some(target));
+                                        self.gl.draw_target_ex_filtered(
+                                            target,
+                                            filtered,
+                                            x,
+                                            y,
+                                            visible.w,
+                                            visible.h,
+                                            radius,
+                                            geometry.crop_left,
+                                            geometry.crop_top,
+                                            geometry.crop_right,
+                                            geometry.crop_bottom,
+                                            opacity,
+                                            FLAG_FLIP | FLAG_PREMULT,
+                                            scale,
+                                            placement.scale_filter,
+                                        );
+                                    },
+                                )
+                                .is_none()
+                            {
+                                self.gl.bind_target(Some(target));
+                                self.gl.draw_target_ex_filtered(
+                                    target,
+                                    &gpu.target,
+                                    x,
+                                    y,
+                                    visible.w,
+                                    visible.h,
+                                    radius,
+                                    geometry.crop_left,
+                                    geometry.crop_top,
+                                    geometry.crop_right,
+                                    geometry.crop_bottom,
+                                    opacity,
+                                    FLAG_FLIP | FLAG_PREMULT,
+                                    scale,
+                                    placement.scale_filter,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_placement_drop_shadow(
+        &self,
+        placement: &SourcePlacement,
+        target: &GlTarget,
+        scale: f32,
+    ) {
+        if !placement.drop_shadow_enabled
+            || !(scale.is_finite() && scale > 0.0)
+            || target.width == 0
+            || target.height == 0
+        {
+            return;
+        }
+        let opacity = placement.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        let [red, green, blue, color_alpha] = color_to_rgb(&placement.drop_shadow_color);
+        let color_alpha = color_alpha as f32 / 255.0;
+        if color_alpha <= 0.0 {
+            return;
+        }
+        let kind = self
+            .profile
+            .source(&placement.source_id)
+            .map(|source| &source.kind);
+        let Some(rt) = self.sources.get(&placement.source_id) else {
+            return;
+        };
+        let Some(content) = placement_visible_content_rect(rt, placement, kind) else {
+            return;
+        };
+        if !(content.x.is_finite()
+            && content.y.is_finite()
+            && content.w.is_finite()
+            && content.h.is_finite()
+            && content.w > 0.0
+            && content.h > 0.0)
+        {
+            return;
+        }
+        let offset_x = if placement.drop_shadow_offset_x.is_finite() {
+            placement.drop_shadow_offset_x
+        } else {
+            0.0
+        };
+        let offset_y = if placement.drop_shadow_offset_y.is_finite() {
+            placement.drop_shadow_offset_y
+        } else {
+            0.0
+        };
+        let blur = if placement.drop_shadow_blur.is_finite() {
+            placement.drop_shadow_blur.clamp(0.0, 1000.0)
+        } else {
+            0.0
+        };
+        let blur_px = blur * scale;
+        let sigma = blur_px * 0.5;
+        let reach_px = if sigma < 0.25 {
+            1.0
+        } else {
+            16.0 * (sigma * 3.0 / 16.0).max(1.0) + 2.0
+        };
+        let fx0 = content.x * scale;
+        let fy0 = content.y * scale;
+        let fx1 = (content.x + content.w) * scale;
+        let fy1 = (content.y + content.h) * scale;
+        let ox = offset_x * scale;
+        let oy = offset_y * scale;
+        if !(fx0.is_finite()
+            && fy0.is_finite()
+            && fx1.is_finite()
+            && fy1.is_finite()
+            && ox.is_finite()
+            && oy.is_finite())
+        {
+            return;
+        }
+        let target_w = target.width as f32;
+        let target_h = target.height as f32;
+        let dx0 = (fx0 - reach_px + ox).floor().clamp(0.0, target_w);
+        let dy0 = (fy0 - reach_px + oy).floor().clamp(0.0, target_h);
+        let dx1 = (fx1 + reach_px + ox).ceil().clamp(0.0, target_w);
+        let dy1 = (fy1 + reach_px + oy).ceil().clamp(0.0, target_h);
+        if !(dx0.is_finite() && dy0.is_finite() && dx1.is_finite() && dy1.is_finite())
+            || dx1 <= dx0
+            || dy1 <= dy0
+        {
+            return;
+        }
+        let mx0 = ((dx0 - ox) - reach_px).floor();
+        let my0 = ((dy0 - oy) - reach_px).floor();
+        let mx1 = ((dx1 - ox) + reach_px).ceil();
+        let my1 = ((dy1 - oy) + reach_px).ceil();
+        let rw_f = mx1 - mx0;
+        let rh_f = my1 - my0;
+        if !(mx0.is_finite()
+            && my0.is_finite()
+            && rw_f.is_finite()
+            && rh_f.is_finite()
+            && rw_f >= 1.0
+            && rh_f >= 1.0)
+        {
+            return;
+        }
+        let rw = rw_f.ceil() as u32;
+        let rh = rh_f.ceil() as u32;
+        let mut scratch = self.drop_shadow_scratch.borrow_mut();
+        let Some((a, b)) = scratch.ensure(&self.gl, rw, rh) else {
+            return;
+        };
+        {
+            self.gl.bind_target(Some(a));
+            self.gl.clear(0.0, 0.0, 0.0, 0.0);
+        }
+        let origin_x = mx0 / scale;
+        let origin_y = my0 / scale;
+        // Draw the placed content with the identical geometry, filters and
+        // corner clipping as the real placement, then keep only its alpha mask.
+        self.draw_placement_content(placement, kind, rt, a, origin_x, origin_y, 1.0, scale);
+        self.gl.filter_tint_alpha(
+            b,
+            a,
+            red as f32 / 255.0,
+            green as f32 / 255.0,
+            blue as f32 / 255.0,
+            color_alpha,
+        );
+        if sigma >= 0.25 {
+            self.gl.filter_blur(a, b, blur_px, false);
+            self.gl.filter_blur(b, a, blur_px, true);
+        }
+        let dest_x = mx0 / scale + offset_x;
+        let dest_y = my0 / scale + offset_y;
+        let dest_w = rw as f32 / scale;
+        let dest_h = rh as f32 / scale;
+        self.gl.bind_target(Some(target));
+        self.gl.draw_target_ex(
+            target,
+            b,
+            dest_x,
+            dest_y,
+            dest_w,
+            dest_h,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            opacity,
+            FLAG_FLIP | FLAG_PREMULT,
+            scale,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_backdrop_filters(
         &self,
         target: &GlTarget,
@@ -882,6 +1226,7 @@ impl Engine {
             let silhouette = bounds::shadow_silhouette(placement, content_visible, kind);
             let shadow_radius =
                 silhouette.map(|rect| bounds::clamped_corner_radius(placement.corner_radius, rect));
+            self.draw_placement_drop_shadow(placement, target, scale);
             if let (Some(silhouette), Some(radius)) = (silhouette, shadow_radius) {
                 for shadow in &placement.shadows {
                     if shadow.kind == ShadowKind::Outer {
@@ -925,181 +1270,7 @@ impl Engine {
                 }
             }
             if let Some(rt) = self.sources.get(&placement.source_id) {
-                match &rt.texture {
-                    SourceTexture::None => {}
-                    SourceTexture::Texture {
-                        texture,
-                        width,
-                        height,
-                        flags,
-                    } => {
-                        if *texture != 0 {
-                            let runtime_dims = Some((*width as f32, *height as f32));
-                            let intrinsic = kind
-                                .and_then(|k| bounds::intrinsic_size(k, placement, runtime_dims));
-                            if let Some(geometry) = bounds::placement_geometry(placement, intrinsic)
-                            {
-                                let visible = geometry.visible;
-                                let radius =
-                                    bounds::clamped_corner_radius(placement.corner_radius, visible);
-                                // Solid Color is a uniform 1x1 texture; bounds geometry uses
-                                // the stored Auto size as its reference aspect, while the draw
-                                // samples the full 1x1 texture into the computed rectangle.
-                                let zero_crops = solid && placement.bounds_mode.is_active();
-                                let (crop_l, crop_t, crop_r, crop_b) = if zero_crops {
-                                    (0.0, 0.0, 0.0, 0.0)
-                                } else {
-                                    (
-                                        geometry.crop_left,
-                                        geometry.crop_top,
-                                        geometry.crop_right,
-                                        geometry.crop_bottom,
-                                    )
-                                };
-                                if self
-                                    .with_filtered_source(
-                                        *texture,
-                                        *flags,
-                                        *width,
-                                        *height,
-                                        &placement.filters,
-                                        |filtered| {
-                                            self.gl.bind_target(Some(target));
-                                            self.gl.draw_target_ex_filtered(
-                                                target,
-                                                filtered,
-                                                visible.x,
-                                                visible.y,
-                                                visible.w,
-                                                visible.h,
-                                                radius,
-                                                crop_l,
-                                                crop_t,
-                                                crop_r,
-                                                crop_b,
-                                                opacity,
-                                                FLAG_FLIP | FLAG_PREMULT,
-                                                scale,
-                                                placement.scale_filter,
-                                            );
-                                        },
-                                    )
-                                    .is_none()
-                                {
-                                    if zero_crops {
-                                        self.gl.draw_texture_filtered(
-                                            target,
-                                            *texture,
-                                            1.0,
-                                            1.0,
-                                            visible.x,
-                                            visible.y,
-                                            visible.w,
-                                            visible.h,
-                                            radius,
-                                            0.0,
-                                            0.0,
-                                            0.0,
-                                            0.0,
-                                            opacity,
-                                            *flags,
-                                            scale,
-                                            placement.scale_filter,
-                                        );
-                                    } else {
-                                        self.gl.draw_texture_filtered(
-                                            target,
-                                            *texture,
-                                            *width as f32,
-                                            *height as f32,
-                                            visible.x,
-                                            visible.y,
-                                            visible.w,
-                                            visible.h,
-                                            radius,
-                                            crop_l,
-                                            crop_t,
-                                            crop_r,
-                                            crop_b,
-                                            opacity,
-                                            *flags,
-                                            scale,
-                                            placement.scale_filter,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    SourceTexture::Browser => {
-                        if let Some(browser) = rt.browser.as_ref() {
-                            if let Ok(gpu) = browser.shared.try_borrow() {
-                                let runtime_dims =
-                                    Some((gpu.target.width as f32, gpu.target.height as f32));
-                                let intrinsic = kind.and_then(|k| {
-                                    bounds::intrinsic_size(k, placement, runtime_dims)
-                                });
-                                if let Some(geometry) =
-                                    bounds::placement_geometry(placement, intrinsic)
-                                {
-                                    let visible = geometry.visible;
-                                    let radius = bounds::clamped_corner_radius(
-                                        placement.corner_radius,
-                                        visible,
-                                    );
-                                    if self
-                                        .with_filtered_source(
-                                            gpu.target.texture_id(),
-                                            FLAG_FLIP | FLAG_PREMULT,
-                                            gpu.target.width,
-                                            gpu.target.height,
-                                            &placement.filters,
-                                            |filtered| {
-                                                self.gl.bind_target(Some(target));
-                                                self.gl.draw_target_ex_filtered(
-                                                    target,
-                                                    filtered,
-                                                    visible.x,
-                                                    visible.y,
-                                                    visible.w,
-                                                    visible.h,
-                                                    radius,
-                                                    geometry.crop_left,
-                                                    geometry.crop_top,
-                                                    geometry.crop_right,
-                                                    geometry.crop_bottom,
-                                                    opacity,
-                                                    FLAG_FLIP | FLAG_PREMULT,
-                                                    scale,
-                                                    placement.scale_filter,
-                                                );
-                                            },
-                                        )
-                                        .is_none()
-                                    {
-                                        self.gl.draw_target_ex_filtered(
-                                            target,
-                                            &gpu.target,
-                                            visible.x,
-                                            visible.y,
-                                            visible.w,
-                                            visible.h,
-                                            radius,
-                                            geometry.crop_left,
-                                            geometry.crop_top,
-                                            geometry.crop_right,
-                                            geometry.crop_bottom,
-                                            opacity,
-                                            FLAG_FLIP | FLAG_PREMULT,
-                                            scale,
-                                            placement.scale_filter,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                self.draw_placement_content(placement, kind, rt, target, 0.0, 0.0, opacity, scale);
             }
             if let (Some(silhouette), Some(radius)) = (silhouette, shadow_radius) {
                 for shadow in &placement.shadows {

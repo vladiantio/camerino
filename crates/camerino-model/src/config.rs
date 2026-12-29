@@ -587,6 +587,16 @@ pub struct SourcePlacement {
     #[serde(default)]
     pub corner_radius: f32,
     #[serde(default)]
+    pub drop_shadow_enabled: bool,
+    #[serde(default = "default_shadow_color")]
+    pub drop_shadow_color: String,
+    #[serde(default)]
+    pub drop_shadow_offset_x: f32,
+    #[serde(default = "default_shadow_offset_y")]
+    pub drop_shadow_offset_y: f32,
+    #[serde(default = "default_shadow_blur")]
+    pub drop_shadow_blur: f32,
+    #[serde(default)]
     pub shadows: Vec<ShadowConfig>,
     #[serde(default)]
     pub filters: Vec<VideoFilterConfig>,
@@ -652,6 +662,11 @@ impl SourcePlacement {
             stroke_width: default_stroke_width(),
             stroke_align: StrokeAlign::Inside,
             corner_radius: 0.0,
+            drop_shadow_enabled: false,
+            drop_shadow_color: default_shadow_color(),
+            drop_shadow_offset_x: 0.0,
+            drop_shadow_offset_y: default_shadow_offset_y(),
+            drop_shadow_blur: default_shadow_blur(),
             shadows: Vec::new(),
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
@@ -1894,7 +1909,7 @@ impl Serialize for PlacementSer<'_> {
         S: Serializer,
     {
         let placement = self.placement;
-        let field_count = if self.include_fill { 28 } else { 26 };
+        let field_count = if self.include_fill { 33 } else { 31 };
         let mut state = serializer.serialize_struct("SourcePlacement", field_count)?;
         state.serialize_field("source_id", &placement.source_id)?;
         state.serialize_field("visible", &placement.visible)?;
@@ -1924,6 +1939,11 @@ impl Serialize for PlacementSer<'_> {
         state.serialize_field("stroke_width", &placement.stroke_width)?;
         state.serialize_field("stroke_align", &placement.stroke_align)?;
         state.serialize_field("corner_radius", &placement.corner_radius)?;
+        state.serialize_field("drop_shadow_enabled", &placement.drop_shadow_enabled)?;
+        state.serialize_field("drop_shadow_color", &placement.drop_shadow_color)?;
+        state.serialize_field("drop_shadow_offset_x", &placement.drop_shadow_offset_x)?;
+        state.serialize_field("drop_shadow_offset_y", &placement.drop_shadow_offset_y)?;
+        state.serialize_field("drop_shadow_blur", &placement.drop_shadow_blur)?;
         state.serialize_field("shadows", &placement.shadows)?;
         state.serialize_field("filters", &placement.filters)?;
         state.end()
@@ -2069,6 +2089,11 @@ impl From<ProfileDe> for Profile {
                     stroke_width: default_stroke_width(),
                     stroke_align: StrokeAlign::Inside,
                     corner_radius: 0.0,
+                    drop_shadow_enabled: false,
+                    drop_shadow_color: default_shadow_color(),
+                    drop_shadow_offset_x: 0.0,
+                    drop_shadow_offset_y: default_shadow_offset_y(),
+                    drop_shadow_blur: default_shadow_blur(),
                     shadows: Vec::new(),
                     filters: Vec::new(),
                     backdrop_filters: Vec::new(),
@@ -3549,6 +3574,11 @@ mod tests {
         assert_eq!(placement.stroke_width, 4.0);
         assert_eq!(placement.stroke_align, StrokeAlign::Inside);
         assert_eq!(placement.corner_radius, 0.0);
+        assert!(!placement.drop_shadow_enabled);
+        assert_eq!(placement.drop_shadow_color, "#00000080");
+        assert_eq!(placement.drop_shadow_offset_x, 0.0);
+        assert_eq!(placement.drop_shadow_offset_y, 4.0);
+        assert_eq!(placement.drop_shadow_blur, 12.0);
         assert!(placement.shadows.is_empty());
         assert!(placement.filters.is_empty());
     }
@@ -3837,6 +3867,61 @@ radius = -4.0
         let text = toml::to_string(&placement).unwrap();
         let parsed: SourcePlacement = toml::from_str(&text).unwrap();
         assert_eq!(parsed, placement);
+    }
+
+    #[test]
+    fn placement_drop_shadow_serializes_defaults_and_roundtrip() {
+        let legacy = "source_id = \"src-1\"\n";
+        let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
+        assert!(!parsed.drop_shadow_enabled);
+        assert_eq!(parsed.drop_shadow_color, "#00000080");
+        assert_eq!(parsed.drop_shadow_offset_x, 0.0);
+        assert_eq!(parsed.drop_shadow_offset_y, 4.0);
+        assert_eq!(parsed.drop_shadow_blur, 12.0);
+
+        let partial = r##"
+source_id = "src-1"
+drop_shadow_enabled = true
+drop_shadow_color = "#112233"
+"##;
+        let parsed: SourcePlacement = toml::from_str(partial).unwrap();
+        assert!(parsed.drop_shadow_enabled);
+        assert_eq!(parsed.drop_shadow_color, "#112233");
+        assert_eq!(parsed.drop_shadow_offset_x, 0.0);
+        assert_eq!(parsed.drop_shadow_offset_y, 4.0);
+        assert_eq!(parsed.drop_shadow_blur, 12.0);
+
+        let kind = SourceKind::SolidColor {
+            color: "#112233".into(),
+        };
+        let mut placement = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        placement.drop_shadow_enabled = true;
+        placement.drop_shadow_color = "#01020340".into();
+        placement.drop_shadow_offset_x = -3.5;
+        placement.drop_shadow_offset_y = 8.0;
+        placement.drop_shadow_blur = 20.0;
+        let text = toml::to_string(&placement).unwrap();
+        assert!(text.contains("drop_shadow_enabled = true"));
+        assert!(text.contains("drop_shadow_color = \"#01020340\""));
+        assert!(text.contains("drop_shadow_offset_x = -3.5"));
+        assert!(text.contains("drop_shadow_offset_y = 8.0"));
+        assert!(text.contains("drop_shadow_blur = 20.0"));
+        let parsed: SourcePlacement = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, placement);
+
+        let mut profile = Profile::default();
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Solid", kind.clone()));
+        profile.scenes[0].placements.push(placement);
+        let profile_text = toml::to_string(&profile).unwrap();
+        let parsed: Profile = toml::from_str(&profile_text).unwrap();
+        let parsed_placement = &parsed.scenes[0].placements[0];
+        assert!(parsed_placement.drop_shadow_enabled);
+        assert_eq!(parsed_placement.drop_shadow_color, "#01020340");
+        assert_eq!(parsed_placement.drop_shadow_offset_x, -3.5);
+        assert_eq!(parsed_placement.drop_shadow_offset_y, 8.0);
+        assert_eq!(parsed_placement.drop_shadow_blur, 20.0);
     }
 
     #[test]

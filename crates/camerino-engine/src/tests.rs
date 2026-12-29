@@ -877,6 +877,206 @@ fn render_scene_blurs_outer_shadow_with_gaussian_falloff() {
 }
 
 #[test]
+fn render_scene_drop_shadow_follows_content_alpha_and_paints_behind_fill() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Cutout", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 40.0;
+    placement.y = 20.0;
+    placement.w = 80.0;
+    placement.h = 50.0;
+    placement.scale_filter = ScaleFilter::Nearest;
+    placement.drop_shadow_enabled = true;
+    placement.drop_shadow_color = "#0000ff".into();
+    placement.drop_shadow_offset_x = 50.0;
+    placement.drop_shadow_offset_y = 0.0;
+    placement.drop_shadow_blur = 0.0;
+    profile.scenes[0].placements.push(placement.clone());
+    let Ok(mut engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let pixels = [
+        0u8, 255, 0, 255, // opaque left half
+        0, 0, 0, 0, // transparent right half
+    ];
+    let texture = engine.gl.texture_create(2, 1, &pixels);
+    let rt = engine.sources.get_mut("src-1").unwrap();
+    rt.texture = SourceTexture::Texture {
+        texture,
+        width: 2,
+        height: 1,
+        flags: 0,
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    let read_pixel = |x: usize, y: usize| -> [u8; 4] {
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    engine.render_scene(&scene, &dst, 1.0);
+    let content = read_pixel(60, 45);
+    assert!(
+        content[1] > 240 && content[0] < 15 && content[2] < 15,
+        "opaque content missing {content:?}"
+    );
+    let cutout = read_pixel(100, 45);
+    assert!(
+        cutout[2] > 240 && cutout[0] < 15 && cutout[1] < 15,
+        "drop shadow should follow the opaque half through the transparent cutout {cutout:?}"
+    );
+    let outside = read_pixel(125, 45);
+    assert!(
+        outside[2] > 240 && outside[0] < 15 && outside[1] < 15,
+        "drop shadow should extend past the placement frame {outside:?}"
+    );
+    let above = read_pixel(60, 10);
+    assert!(
+        above[0] < 15 && above[1] < 15 && above[2] < 15,
+        "drop shadow should not appear above the content {above:?}"
+    );
+
+    let mut with_fill_scene = scene.clone();
+    with_fill_scene.placements[0].fill_enabled = true;
+    with_fill_scene.placements[0].fill_color = "#ff0000".into();
+    engine.render_scene(&with_fill_scene, &dst, 1.0);
+    let behind_fill = read_pixel(100, 45);
+    assert!(
+        behind_fill[0] > 240 && behind_fill[1] < 15 && behind_fill[2] < 15,
+        "Fill should cover the drop shadow inside the frame {behind_fill:?}"
+    );
+    let outside_fill = read_pixel(125, 45);
+    assert!(
+        outside_fill[2] > 240 && outside_fill[0] < 15 && outside_fill[1] < 15,
+        "drop shadow should stay visible outside the frame {outside_fill:?}"
+    );
+
+    let scaled = engine.gl.target_new(80, 45);
+    engine.render_scene(&scene, &scaled, 0.5);
+    let mut scaled_buf = vec![0u8; 80 * 45 * 4];
+    assert!(engine.gl.read_target(&scaled, &mut scaled_buf));
+    let scaled_pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 80 + x) * 4;
+        [
+            scaled_buf[i],
+            scaled_buf[i + 1],
+            scaled_buf[i + 2],
+            scaled_buf[i + 3],
+        ]
+    };
+    let scaled_content = scaled_pixel(30, 22);
+    assert!(
+        scaled_content[1] > 240 && scaled_content[2] < 15,
+        "scaled content missing {scaled_content:?}"
+    );
+    let scaled_shadow = scaled_pixel(62, 22);
+    assert!(
+        scaled_shadow[2] > 240 && scaled_shadow[0] < 15 && scaled_shadow[1] < 15,
+        "scaled drop shadow should follow the preview scale {scaled_shadow:?}"
+    );
+}
+
+#[test]
+fn render_scene_drop_shadow_uses_filtered_alpha_opacity_and_blur() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::SolidColor {
+        color: "#00ff00".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Green", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 40.0;
+    placement.y = 20.0;
+    placement.w = 30.0;
+    placement.h = 30.0;
+    placement.drop_shadow_enabled = true;
+    placement.drop_shadow_color = "#0000ff".into();
+    placement.drop_shadow_offset_x = 40.0;
+    placement.drop_shadow_offset_y = 0.0;
+    placement.drop_shadow_blur = 0.0;
+    placement.filters.push(VideoFilterConfig::new_chroma_key());
+    profile.scenes[0].placements.push(placement);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    let read_pixel = |x: usize, y: usize| -> [u8; 4] {
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    engine.render_scene(&scene, &dst, 1.0);
+    let keyed = read_pixel(95, 35);
+    assert!(
+        keyed[0] < 15 && keyed[1] < 15 && keyed[2] < 15,
+        "fully keyed content should cast no drop shadow {keyed:?}"
+    );
+
+    let mut plain = scene.clone();
+    plain.placements[0].filters[0].set_enabled(false);
+    engine.render_scene(&plain, &dst, 1.0);
+    let shadow = read_pixel(95, 35);
+    assert!(
+        shadow[2] > 240 && shadow[0] < 15 && shadow[1] < 15,
+        "enabled filter bypass should restore the drop shadow {shadow:?}"
+    );
+    let content = read_pixel(55, 35);
+    assert!(
+        content[1] > 240 && content[2] < 15,
+        "solid color content should stay green {content:?}"
+    );
+
+    let mut translucent = plain.clone();
+    translucent.placements[0].opacity = 0.5;
+    engine.render_scene(&translucent, &dst, 1.0);
+    let half = read_pixel(95, 35);
+    assert!(
+        half[2] > 110 && half[2] < 150 && half[0] < 15,
+        "placement opacity should multiply the drop shadow {half:?}"
+    );
+
+    let mut blurred_scene = scene.clone();
+    blurred_scene.placements[0].filters.clear();
+    blurred_scene.placements[0].drop_shadow_offset_x = 0.0;
+    blurred_scene.placements[0].drop_shadow_blur = 20.0;
+    engine.render_scene(&blurred_scene, &dst, 1.0);
+    let near = read_pixel(74, 35);
+    assert!(
+        near[2] > 20 && near[2] < 230 && near[0] < 15 && near[1] < 15,
+        "blurred drop shadow should have partial coverage near the edge {near:?}"
+    );
+    let far = read_pixel(115, 35);
+    assert!(
+        far[0] < 15 && far[1] < 15 && far[2] < 15,
+        "blurred drop shadow should fade out away from the content {far:?}"
+    );
+    let center = read_pixel(55, 35);
+    assert!(
+        center[1] > 240 && center[2] < 15,
+        "content should stay clean above a blurred drop shadow {center:?}"
+    );
+}
+
+#[test]
 fn gpu_yuv_conversion_preserves_orientation_and_color() {
     let _gl_guard = gl_test_lock();
     let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {

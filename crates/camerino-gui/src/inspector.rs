@@ -752,6 +752,109 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     }
     ui.inspector_box.append(&corners_grid);
 
+    // Drop Shadow
+    let drop_shadow_title = gtk4::Label::new(Some("Drop Shadow"));
+    drop_shadow_title.set_xalign(0.0);
+    drop_shadow_title.add_css_class("dim-label");
+    ui.inspector_box.append(&drop_shadow_title);
+    let drop_shadow_grid = helper_grid();
+    let drop_shadow_switch = gtk4::Switch::new();
+    drop_shadow_switch.set_active(placement.drop_shadow_enabled);
+    drop_shadow_switch.set_halign(gtk4::Align::Start);
+    drop_shadow_switch.set_tooltip_text(Some(
+        "Cast an alpha-derived shadow of the source content behind the placement",
+    ));
+    attach_row(&drop_shadow_grid, 0, "Enabled", &drop_shadow_switch);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        drop_shadow_switch.connect_state_set(move |_, active| {
+            let mut app = app_rc.borrow_mut();
+            if update_placement(&mut app, &id, |p| p.drop_shadow_enabled = active) {
+                app.commit_profile("Toggle Drop Shadow");
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    let drop_shadow_color_field = color_picker_field(
+        &placement.drop_shadow_color,
+        "Drop shadow color",
+        placement.drop_shadow_enabled,
+        app_rc,
+        {
+            let id = id.clone();
+            move |app, color, discrete| {
+                if update_placement(app, &id, |p| p.drop_shadow_color = color.to_string()) {
+                    let label = "Change Drop Shadow Color";
+                    if discrete {
+                        app.apply_live(label, None);
+                    } else {
+                        let key = format!("drop-shadow-color:{}:{id}", app.editor_scene_id());
+                        app.apply_live(label, Some(&key));
+                    }
+                }
+            }
+        },
+    );
+    attach_row(&drop_shadow_grid, 1, "Color", &drop_shadow_color_field);
+    let drop_shadow_offset_x_spin = spin_new(-2000.0, 2000.0, 1.0, 1);
+    drop_shadow_offset_x_spin.set_value(clamped_spin_value(
+        placement.drop_shadow_offset_x,
+        -2000.0,
+        2000.0,
+        0.0,
+    ));
+    drop_shadow_offset_x_spin.set_tooltip_text(Some("Horizontal offset in canvas pixels"));
+    let drop_shadow_offset_y_spin = spin_new(-2000.0, 2000.0, 1.0, 1);
+    drop_shadow_offset_y_spin.set_value(clamped_spin_value(
+        placement.drop_shadow_offset_y,
+        -2000.0,
+        2000.0,
+        4.0,
+    ));
+    drop_shadow_offset_y_spin.set_tooltip_text(Some("Vertical offset in canvas pixels"));
+    let drop_shadow_blur_spin = spin_new(0.0, 1000.0, 0.1, 1);
+    drop_shadow_blur_spin.set_value(clamped_spin_value(
+        placement.drop_shadow_blur,
+        0.0,
+        1000.0,
+        12.0,
+    ));
+    drop_shadow_blur_spin.set_tooltip_text(Some(
+        "Drop shadow blur radius in canvas pixels (0 is a hard edge)",
+    ));
+    for (spin, sensitive) in [
+        (&drop_shadow_offset_x_spin, placement.drop_shadow_enabled),
+        (&drop_shadow_offset_y_spin, placement.drop_shadow_enabled),
+        (&drop_shadow_blur_spin, placement.drop_shadow_enabled),
+    ] {
+        spin.set_sensitive(sensitive);
+    }
+    attach_row(&drop_shadow_grid, 2, "Offset X", &drop_shadow_offset_x_spin);
+    attach_row(&drop_shadow_grid, 3, "Offset Y", &drop_shadow_offset_y_spin);
+    attach_row(&drop_shadow_grid, 4, "Blur", &drop_shadow_blur_spin);
+    for (field, spin) in [
+        (0, drop_shadow_offset_x_spin),
+        (1, drop_shadow_offset_y_spin),
+        (2, drop_shadow_blur_spin),
+    ] {
+        break_coalesce_on_focus_leave(&spin, app_rc);
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        spin.connect_value_changed(move |s| {
+            let value = s.value() as f32;
+            let mut app = app_rc.borrow_mut();
+            update_placement(&mut app, &id, |p| match field {
+                0 => p.drop_shadow_offset_x = value,
+                1 => p.drop_shadow_offset_y = value,
+                _ => p.drop_shadow_blur = value,
+            });
+            let key = format!("drop-shadow-field:{field}:{}:{id}", app.editor_scene_id());
+            app.apply_live("Change Drop Shadow", Some(&key));
+        });
+    }
+    ui.inspector_box.append(&drop_shadow_grid);
+
     // Shadows
     let shadows_title = gtk4::Label::new(Some("Shadows"));
     shadows_title.set_xalign(0.0);
