@@ -129,4 +129,4 @@ Camerino is a Cargo workspace. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Third-party components, models, packages, libraries, and tools are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

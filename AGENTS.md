@@ -40,6 +40,7 @@ Read only what the task needs:
 - Format: `cargo fmt --check`
 - Lint: `cargo clippy --all-targets -- -D warnings`
 - Boundaries: `python3 scripts/check-boundaries.py`
+- Third-party licenses: `python3 tools/gen_third_party_licenses.py` (regenerate `THIRD_PARTY_LICENSES.md` after changing dependencies, embedded assets, or system dependencies; canonical texts live in `tools/licenses/`)
 
 System dependencies: Rust/Cargo, GTK4 + libadwaita, PipeWire, EGL/OpenGL ES, WPE WebKit 2.54 (`wpe-webkit-2.0` pkg-config), librnnoise, xkbcommon, `libfdk-aac` (`fdk-aac` pkg-config), `ffnvcodec` headers with `libnvidia-encode`/`libcuda`, `x264` headers/library (`pkg-config x264`), ONNX Runtime (`libonnxruntime` pkg-config/headers and `libonnxruntime.so`, loaded with `dlopen` at runtime for Background Removal), the system `ffmpeg` binary (media/stinger decoding, probes and test validation; no output path spawns it) and GIO TLS for RTMPS. Spawn `ffmpeg` at runtime only for those non-output paths; never link libav or depend on OBS code.
 
