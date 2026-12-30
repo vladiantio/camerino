@@ -129,6 +129,9 @@ impl Engine {
             filter_scratch: RefCell::new(FilterScratch::default()),
             backdrop_scratch: RefCell::new(FilterScratch::default()),
             drop_shadow_scratch: RefCell::new(FilterScratch::default()),
+            background_state: RefCell::new(HashMap::new()),
+            vision_session: None,
+            background_epoch: 1,
             gl,
         };
         engine.audio.refresh_defaults();
@@ -237,6 +240,7 @@ impl Engine {
         // Audio channels first so media sources get their rings.
         self.audio.sync_channels(profile);
         self.sync_sources(profile);
+        self.sync_background_removal(profile);
         self.update_audio_scene_mix(self.clock.now());
         self.apply_camera_controls(profile);
     }
@@ -509,6 +513,7 @@ impl Engine {
         }
         rt.capture = None;
         rt.media = None;
+        rt.background.stop(&self.gl);
         if let Some(browser) = rt.browser.take() {
             drop(browser.view);
             drop(browser.shared);
@@ -736,7 +741,14 @@ impl Engine {
                             )));
                         }
                     }
-                    match self.create_capture(target_id, &target_object, None, fixed_format) {
+                    let prefer_cpu = profile.uses_background_removal(&src.id);
+                    match self.create_capture(
+                        target_id,
+                        &target_object,
+                        None,
+                        fixed_format,
+                        prefer_cpu,
+                    ) {
                         Ok(capture) => {
                             rt.capture = Some(capture);
                             rt.capture_status = "Capturing".to_string();

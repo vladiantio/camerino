@@ -257,6 +257,40 @@ pub struct CameraFormat {
     pub fps: u32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BackgroundRemovalConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_background_feather")]
+    pub feather: f32,
+    #[serde(default = "default_background_smoothing")]
+    pub smoothing: f32,
+}
+
+impl Default for BackgroundRemovalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            feather: default_background_feather(),
+            smoothing: default_background_smoothing(),
+        }
+    }
+}
+
+impl BackgroundRemovalConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            feather: clamp_filter_value(self.feather, 0.0, 100.0, 20.0),
+            smoothing: clamp_filter_value(self.smoothing, 0.0, 100.0, 50.0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserMode {
@@ -334,6 +368,8 @@ pub enum SourceKind {
         format: Option<CameraFormat>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         controls: BTreeMap<String, i64>,
+        #[serde(default, skip_serializing_if = "BackgroundRemovalConfig::is_default")]
+        background_removal: BackgroundRemovalConfig,
     },
     AudioInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -755,6 +791,12 @@ fn default_chroma_smoothness() -> f32 {
 }
 fn default_video_blur_radius() -> f32 {
     10.0
+}
+fn default_background_feather() -> f32 {
+    20.0
+}
+fn default_background_smoothing() -> f32 {
+    50.0
 }
 
 fn clamp_filter_value(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -2153,6 +2195,19 @@ impl Profile {
         self.sources.iter_mut().find(|s| s.id == id)
     }
 
+    /// True when the Camera Source has Background Removal enabled.
+    pub fn uses_background_removal(&self, source_id: &str) -> bool {
+        self.source(source_id).is_some_and(|source| {
+            matches!(
+                &source.kind,
+                SourceKind::Camera {
+                    background_removal,
+                    ..
+                } if background_removal.enabled
+            )
+        })
+    }
+
     pub fn source_scene_count(&self, source_id: &str) -> usize {
         self.scenes
             .iter()
@@ -2313,6 +2368,14 @@ impl Profile {
         self.migrate_legacy_audio_channels();
         let mut seen_sources = HashSet::new();
         self.sources.retain(|s| seen_sources.insert(s.id.clone()));
+        for source in &mut self.sources {
+            if let SourceKind::Camera {
+                background_removal, ..
+            } = &mut source.kind
+            {
+                *background_removal = background_removal.sanitized();
+            }
+        }
         let source_ids: HashSet<String> = self.sources.iter().map(|s| s.id.clone()).collect();
         let solid_sources = solid_color_source_ids(&self.sources);
         for scene in &mut self.scenes {
@@ -2946,9 +3009,15 @@ mod tests {
                     fps: 60,
                 }),
                 controls,
+                background_removal: BackgroundRemovalConfig {
+                    enabled: true,
+                    feather: 25.0,
+                    smoothing: 75.0,
+                },
             },
         );
         let text = toml::to_string_pretty(&src).unwrap();
+        assert!(text.contains("background_removal"));
         let parsed: SourceConfig = toml::from_str(&text).unwrap();
         assert_eq!(src, parsed);
 
@@ -2960,11 +3029,13 @@ mod tests {
                 node_name: String::new(),
                 format: None,
                 controls: BTreeMap::new(),
+                background_removal: BackgroundRemovalConfig::default(),
             },
         );
         let text = toml::to_string_pretty(&auto).unwrap();
         assert!(!text.contains("format"));
         assert!(!text.contains("controls"));
+        assert!(!text.contains("background_removal"));
         let parsed: SourceConfig = toml::from_str(&text).unwrap();
         assert_eq!(auto, parsed);
 
@@ -2972,8 +3043,8 @@ mod tests {
             toml::from_str("id = \"cam\"\nname = \"Camera\"\ntype = \"camera\"\n").unwrap();
         assert!(matches!(
             legacy.kind,
-            SourceKind::Camera { node_id: 0, ref node_name, format: None, ref controls }
-                if node_name.is_empty() && controls.is_empty()
+            SourceKind::Camera { node_id: 0, ref node_name, format: None, ref controls, ref background_removal }
+                if node_name.is_empty() && controls.is_empty() && *background_removal == BackgroundRemovalConfig::default()
         ));
     }
 
@@ -3714,6 +3785,54 @@ radius = -4.0
                 radius: 0.0,
             }
         );
+    }
+
+    #[test]
+    fn camera_background_removal_defaults_roundtrip_clamp_and_profile_query() {
+        let defaults = BackgroundRemovalConfig::default();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.feather, 20.0);
+        assert_eq!(defaults.smoothing, 50.0);
+        assert!(defaults.is_default());
+
+        let text = r#"
+[[sources]]
+id = "cam-1"
+name = "Camera"
+type = "camera"
+background_removal = { enabled = true, feather = 999.0, smoothing = -50.0 }
+
+[[scenes]]
+id = "scene-1"
+name = "Scene 1"
+
+[[scenes.placements]]
+source_id = "cam-1"
+"#;
+        let mut profile: Profile = toml::from_str(text).unwrap();
+        let SourceKind::Camera {
+            background_removal, ..
+        } = &profile.sources[0].kind
+        else {
+            panic!("expected camera source");
+        };
+        assert_eq!(
+            background_removal,
+            &BackgroundRemovalConfig {
+                enabled: true,
+                feather: 100.0,
+                smoothing: 0.0,
+            }
+        );
+        assert!(profile.uses_background_removal("cam-1"));
+        assert!(!profile.uses_background_removal("other"));
+        if let SourceKind::Camera {
+            background_removal, ..
+        } = &mut profile.sources[0].kind
+        {
+            background_removal.enabled = false;
+        }
+        assert!(!profile.uses_background_removal("cam-1"));
     }
 
     #[test]

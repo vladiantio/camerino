@@ -1308,6 +1308,7 @@ fn add_source_type_icon(idx: usize) -> &'static str {
             node_name: String::new(),
             format: None,
             controls: BTreeMap::new(),
+            background_removal: BackgroundRemovalConfig::default(),
         },
         3 => SourceKind::Image {
             path: String::new(),

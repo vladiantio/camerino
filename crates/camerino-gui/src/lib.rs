@@ -29,11 +29,12 @@ use camerino_host::ipc::Response;
 use camerino_host::secrets;
 use camerino_model::bounds;
 use camerino_model::config::{
-    self, lookahead_bounds, max_b_frames, AudioChannelKind, BackdropFilterConfig, BoundsMode,
-    BrowserMode, CameraFormat, ColorRange, ColorSpace, EncoderAq, EncoderCodec, EncoderConfig,
-    EncoderMultipass, EncoderOutput, EncoderPreset, EncoderProfile, EncoderTune, FilterConfig,
-    GlobalConfig, HorizontalAlign, ScaleFilter, ShadowConfig, ShadowKind, SourceKind,
-    SourcePlacement, StrokeAlign, VerticalAlign, VideoFilterConfig, WindowClose, MAX_X264_THREADS,
+    self, lookahead_bounds, max_b_frames, AudioChannelKind, BackdropFilterConfig,
+    BackgroundRemovalConfig, BoundsMode, BrowserMode, CameraFormat, ColorRange, ColorSpace,
+    EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput, EncoderPreset,
+    EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign, ScaleFilter,
+    ShadowConfig, ShadowKind, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign,
+    VideoFilterConfig, WindowClose, MAX_X264_THREADS,
 };
 use camerino_model::snapping::ResizeHandle;
 use gtk4::prelude::*;
@@ -258,6 +259,7 @@ pub struct Ui {
     dmabuf_formats: Option<gtk4::gdk::DmabufFormats>,
     drag_state: Rc<RefCell<DragState>>,
     inspector_status: Rc<RefCell<Option<(String, gtk4::Label)>>>,
+    inspector_background_status: Rc<RefCell<Option<(String, gtk4::Label)>>>,
     last_rev: u64,
     last_preview_scene: String,
     last_program_scene: String,
@@ -1214,6 +1216,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         dmabuf_formats: None,
         drag_state: Rc::new(RefCell::new(DragState::default())),
         inspector_status: Rc::new(RefCell::new(None)),
+        inspector_background_status: Rc::new(RefCell::new(None)),
         last_rev: u64::MAX,
         last_preview_scene: String::new(),
         last_program_scene: String::new(),
@@ -2174,6 +2177,7 @@ fn add_source_by_index(app_rc: &Rc<RefCell<App>>, idx: usize) -> Result<(), Stri
                         node_name: nname.clone(),
                         format: None,
                         controls: BTreeMap::new(),
+                        background_removal: BackgroundRemovalConfig::default(),
                     },
                     format!("Camera: {}", truncate_chars(desc, 20)),
                 )
@@ -2184,6 +2188,7 @@ fn add_source_by_index(app_rc: &Rc<RefCell<App>>, idx: usize) -> Result<(), Stri
                         node_name: String::new(),
                         format: None,
                         controls: BTreeMap::new(),
+                        background_removal: BackgroundRemovalConfig::default(),
                     },
                     "Camera".to_string(),
                 )

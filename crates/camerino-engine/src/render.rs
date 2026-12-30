@@ -179,7 +179,7 @@ impl Engine {
     }
 
     pub(crate) fn upload_pending_frames(&mut self) -> bool {
-        let mut uploaded_any = false;
+        let mut uploaded_any = self.upload_background_frames_and_masks();
         // Upload media / capture frames.
         let source_ids: Vec<String> = self.sources.keys().cloned().collect();
         for id in &source_ids {
@@ -345,7 +345,7 @@ impl Engine {
                 }
             }
         }
-        false
+        self.background_pending()
     }
 
     pub(crate) fn update_stinger_texture(&mut self) {
@@ -652,22 +652,32 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_filtered_source<R>(
         &self,
+        source_id: &str,
+        filters: &[VideoFilterConfig],
+        background: Option<BackgroundFilterInput>,
         texture: u32,
         flags: c_int,
         width: u32,
         height: u32,
-        filters: &[VideoFilterConfig],
         draw: impl FnOnce(&GlTarget) -> R,
     ) -> Option<R> {
-        if !filters.iter().any(|filter| filter.is_enabled()) {
+        let has_filters = filters.iter().any(|filter| filter.is_enabled());
+        if !has_filters && background.is_none() {
             return None;
         }
         let mut scratch = self.filter_scratch.borrow_mut();
         let (a, b) = scratch.ensure(&self.gl, width, height)?;
         self.gl.filter_normalize(a, texture, flags);
         let mut current_is_a = true;
+        if let Some(background) = background {
+            let (src, dst) = if current_is_a { (a, b) } else { (b, a) };
+            if self.apply_background_mask(source_id, background, src, dst) {
+                current_is_a = !current_is_a;
+            }
+        }
         for filter in filters {
             if !filter.is_enabled() {
                 continue;
@@ -742,6 +752,7 @@ impl Engine {
         scale: f32,
     ) {
         let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
+        let background = self.background_filter_input(&placement.source_id);
         match &rt.texture {
             SourceTexture::None => {}
             SourceTexture::Texture {
@@ -776,11 +787,13 @@ impl Engine {
                         let y = visible.y - offset_y;
                         if self
                             .with_filtered_source(
+                                &placement.source_id,
+                                &placement.filters,
+                                background,
                                 *texture,
                                 *flags,
                                 *width,
                                 *height,
-                                &placement.filters,
                                 |filtered| {
                                     self.gl.bind_target(Some(target));
                                     self.gl.draw_target_ex_filtered(
@@ -865,11 +878,13 @@ impl Engine {
                             let y = visible.y - offset_y;
                             if self
                                 .with_filtered_source(
+                                    &placement.source_id,
+                                    &placement.filters,
+                                    background,
                                     gpu.target.texture_id(),
                                     FLAG_FLIP | FLAG_PREMULT,
                                     gpu.target.width,
                                     gpu.target.height,
-                                    &placement.filters,
                                     |filtered| {
                                         self.gl.bind_target(Some(target));
                                         self.gl.draw_target_ex_filtered(

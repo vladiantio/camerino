@@ -1255,6 +1255,23 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         }
     }
 
+    // Background Removal error label in the Camera Inspector section
+    {
+        let status_info = ui.inspector_background_status.borrow().clone();
+        if let Some((sid, label)) = status_info {
+            let status = app_rc.borrow().engine.background_removal_status(&sid);
+            match status {
+                Some(err) => {
+                    if label.text().as_str() != err {
+                        label.set_text(&err);
+                    }
+                    label.set_visible(true);
+                }
+                None => label.set_visible(false),
+            }
+        }
+    }
+
     // VU meters (~10 fps)
     if visible_now && now.duration_since(ui.last_meter_tick) >= Duration::from_millis(50) {
         ui.last_meter_tick = now;

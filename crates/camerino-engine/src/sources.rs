@@ -40,6 +40,7 @@ impl Engine {
         target_object: &str,
         remote_fd: Option<i32>,
         fixed_format: Option<(u32, u32, u32)>,
+        prefer_cpu: bool,
     ) -> Result<CaptureRuntime, String> {
         let latest = Arc::new(Mutex::new(CaptureLatest {
             data: Vec::new(),
@@ -53,7 +54,11 @@ impl Engine {
         let hint_h = self.profile.canvas.height.max(360);
         let cb_latest = latest.clone();
         let dma_latest = latest.clone();
-        let modifiers = self.gl.dmabuf_modifiers(0x34325258); // DRM_FORMAT_XRGB8888 (SPA BGRx)
+        let modifiers = if prefer_cpu {
+            Vec::new()
+        } else {
+            self.gl.dmabuf_modifiers(0x34325258) // DRM_FORMAT_XRGB8888 (SPA BGRx)
+        };
         let capture = self.capture.start_capture(
             camerino_contracts::capture::CaptureRequest {
                 remote_fd,
@@ -72,7 +77,62 @@ impl Engine {
             _capture: capture,
             uploaded_generation: 0,
             import_error_logged: false,
+            prefer_cpu,
+            target_id,
+            target_object: target_object.to_string(),
+            fixed_format,
         })
+    }
+
+    /// Reconnects a camera capture with or without DMA-BUF modifiers. Portal
+    /// captures are never restarted this way.
+    pub(crate) fn restart_source_capture(
+        &mut self,
+        source_id: &str,
+        prefer_cpu: bool,
+    ) -> Result<(), String> {
+        let Some(rt) = self.sources.get(source_id) else {
+            return Ok(());
+        };
+        let Some(cap) = rt.capture.as_ref() else {
+            return Ok(());
+        };
+        if cap.prefer_cpu == prefer_cpu {
+            return Ok(());
+        }
+        let target_id = cap.target_id;
+        let target_object = cap.target_object.clone();
+        let fixed_format = cap.fixed_format;
+        let old_prefer_cpu = cap.prefer_cpu;
+        if let Some(rt) = self.sources.get_mut(source_id) {
+            rt.capture = None;
+        }
+        match self.create_capture(target_id, &target_object, None, fixed_format, prefer_cpu) {
+            Ok(capture) => {
+                if let Some(rt) = self.sources.get_mut(source_id) {
+                    rt.capture = Some(capture);
+                    rt.capture_status = "Capturing".to_string();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Ok(restored) = self.create_capture(
+                    target_id,
+                    &target_object,
+                    None,
+                    fixed_format,
+                    old_prefer_cpu,
+                ) {
+                    if let Some(rt) = self.sources.get_mut(source_id) {
+                        rt.capture = Some(restored);
+                        rt.capture_status = "Capturing".to_string();
+                    }
+                } else if let Some(rt) = self.sources.get_mut(source_id) {
+                    rt.capture_status = format!("Capture error: {e}");
+                }
+                Err(e)
+            }
+        }
     }
 
     pub(crate) fn start_capture_for(
@@ -82,7 +142,7 @@ impl Engine {
         target_object: &str,
         remote_fd: Option<i32>,
     ) {
-        match self.create_capture(target_id, target_object, remote_fd, None) {
+        match self.create_capture(target_id, target_object, remote_fd, None, false) {
             Ok(capture) => {
                 if let Some(rt) = self.sources.get_mut(&src.id) {
                     rt.capture = Some(capture);

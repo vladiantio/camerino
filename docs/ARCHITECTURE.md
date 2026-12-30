@@ -25,6 +25,9 @@ crates/
   camerino-output/             encoders (NVENC/x264/AAC), MP4, RTMP, output sinks
                                (video_encoder_shim.c)
   camerino-web/                WPE WebKit platform shim (wpe_platform.c)
+  camerino-vision/             person segmentation inference (ONNX Runtime C shim
+                               loaded dynamically via dlopen, embedded MediaPipe
+                               Selfie Segmentation model)
   camerino-engine/             scene graph runtime, transitions, media/stinger
                                playback, output sessions and tick scheduling;
                                lib.rs facade + lifecycle/sources/transitions/
@@ -62,6 +65,7 @@ The binary name stays `camerino`; only the package location changes (`cargo inst
 | `camerino-audio` | Audio capture/monitoring, mixer thread, gate/compressor/RNNoise filters | Video, scenes, profile storage |
 | `camerino-output` | Video/audio encoders, FLV/MP4 muxing, RTMP transport, recording/stream sinks | UI, scenes, capture, profile storage |
 | `camerino-web` | WPE WebKit platform shim: Browser frame delivery, input/IME events, WPEClipboard bridge, native page-dialog signals and persistent shared WebKit network session | Engine orchestration, outputs, GTK widgets |
+| `camerino-vision` | Dynamic ONNX Runtime C shim and person segmentation session (`Session::segment_rgb`) with the embedded MediaPipe Selfie Segmentation landscape model | GL, profiles, UI, capture protocols, output encoding |
 | `camerino-engine` | Scene graph runtime, transitions, media/stinger playback, tick scheduling, output session orchestration | GTK widgets, host state, IPC/CLI, profile persistence policy |
 | `camerino-host` | `App` state and profile actions, IPC server, tray, metrics/status formatting, secrets adapter, notifications, `GuiBridge` trait | GTK/GLib/libadwaita types, concrete GUI widgets; it talks to the GUI only through `GuiBridge` |
 | `camerino-log` | `log::Log` implementation: file sink with size rotation, `CAMERINO_LOG` filter parsing, UTC line formatting and redaction helpers | GTK/GLib, profiles, engine state; only `camerino-app` depends on it |
@@ -73,7 +77,7 @@ Internal dependency rules:
 - `camerino-model` has no internal dependencies; `camerino-contracts` may depend on `camerino-model` (it must not depend on any other workspace crate). Their external dependencies are limited to serialization crates (`serde`, `serde_json`, `toml`) and the `log` facade; they contain no `unsafe`, no build script and no FFI.
 - `camerino-log` has no internal dependencies and is depended on only by `camerino-app`, which installs the logger in server processes. Other crates emit through the `log` facade directly and never depend on the logging implementation (`camerino-model`, `camerino-contracts` and `camerino-testkit` emit nothing).
 - `camerino-host` must not depend on GTK/GLib crates (`gtk4`, `libadwaita`, `gio`, `glib`, `gdk4`); those stay in `camerino-gui`.
-- Platform service crates (`camerino-render`, `camerino-capture`, `camerino-audio`, `camerino-output`, `camerino-web`) depend internally only on `camerino-model` and `camerino-contracts`, never on each other.
+- Platform service crates (`camerino-render`, `camerino-capture`, `camerino-audio`, `camerino-output`, `camerino-web`, `camerino-vision`) depend internally only on `camerino-model` and `camerino-contracts`, never on each other.
 - `camerino-engine` is the orchestration layer: it may depend on the platform service crates plus `camerino-model` and `camerino-contracts`. Engine state machines use `OutputBackend`/`CaptureBackend`/`Clock` trait objects (defaulting to `RealOutputBackend` and `PipeWireCaptureBackend`) and keep pure session handles (`RecordingHandle`, `StreamHandle`, transition timing) testable without GPU. It does not depend on host, GUI or app.
 - `camerino-testkit` is a dev-only helper crate for `camerino-engine` tests and must not be depended on by production code.
 - `camerino-host` depends on `camerino-model`, `camerino-contracts`, `camerino-engine` and the platform crates it manages. It has no GTK/GLib dependencies and never depends on `camerino-gui`; UI actions cross through the `GuiBridge` trait.
@@ -99,3 +103,4 @@ Example: switching profile or applying an edit.
 - Pure rules (validation, geometry, history) live in `camerino-model` and are tested without GTK, GL or hardware libraries.
 - Orchestration state machines (reconnection, adaptive bitrate, transition pacing, output lifecycle) are tested with test doubles for backends and an injectable clock.
 - Platform crates keep integration tests in `tests/`; hardware-independent scenarios spawn the `camerino` binary.
+- `camerino-vision` tests load the system ONNX Runtime library and run the embedded MediaPipe Selfie Segmentation model on synthetic RGB frames; when `CAMERINO_ORT_LIB` names a missing library, session creation reports an error without crashing.

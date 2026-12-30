@@ -27,6 +27,7 @@ SERVICE_CRATES = {
     "camerino-audio",
     "camerino-output",
     "camerino-web",
+    "camerino-vision",
 }
 INTERNAL_DEPS = {
     "camerino-model": set(),
@@ -36,6 +37,7 @@ INTERNAL_DEPS = {
     "camerino-audio": {"camerino-model", "camerino-contracts"},
     "camerino-output": {"camerino-model", "camerino-contracts"},
     "camerino-web": {"camerino-model", "camerino-contracts"},
+    "camerino-vision": set(),
     "camerino-engine": SERVICE_CRATES | {"camerino-model", "camerino-contracts", "camerino-testkit"},
     "camerino-host": {
         "camerino-model",

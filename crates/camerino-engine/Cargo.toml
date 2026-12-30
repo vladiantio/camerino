@@ -12,6 +12,7 @@ camerino-contracts = { path = "../camerino-contracts" }
 camerino-model = { path = "../camerino-model" }
 camerino-output = { path = "../camerino-output" }
 camerino-render = { path = "../camerino-render" }
+camerino-vision = { path = "../camerino-vision" }
 camerino-web = { path = "../camerino-web" }
 libc = "0.2"
 log = "0.4"

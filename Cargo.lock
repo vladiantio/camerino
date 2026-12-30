@@ -190,6 +190,7 @@ dependencies = [
  "camerino-output",
  "camerino-render",
  "camerino-testkit",
+ "camerino-vision",
  "camerino-web",
  "libc",
  "log",
@@ -279,6 +280,14 @@ version = "0.1.0"
 dependencies = [
  "camerino-contracts",
  "camerino-model",
+]
+
+[[package]]
+name = "camerino-vision"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]

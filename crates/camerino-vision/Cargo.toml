@@ -1,0 +1,10 @@
+[package]
+name = "camerino-vision"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Person segmentation inference for Camerino background removal"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

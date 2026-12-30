@@ -25,6 +25,7 @@ fn scale_filter_code(filter: ScaleFilter) -> c_int {
 /// Exported as an X-like DRM format (no alpha) so `GtkGraphicsOffload` can
 /// hand it to the compositor directly instead of sampling it through GSK.
 pub const TARGET_RGB8: c_int = 3;
+pub const TARGET_R8: c_int = 1;
 
 #[repr(C)]
 pub struct CamerinoGL {
@@ -225,6 +226,35 @@ extern "C" {
         src: *mut CamerinoTarget,
         radius: f32,
         vertical: c_int,
+    );
+    fn camerino_gl_filter_mask_ema(
+        gl: *mut CamerinoGL,
+        dst: *mut CamerinoTarget,
+        src: *mut CamerinoTarget,
+        raw_mask: u32,
+        prev_mask: u32,
+        k: f32,
+        reset: c_int,
+    );
+    fn camerino_gl_filter_apply_mask(
+        gl: *mut CamerinoGL,
+        dst: *mut CamerinoTarget,
+        src: *mut CamerinoTarget,
+        mask_texture: u32,
+        feather: f32,
+    );
+    fn camerino_gl_texture_create_r8(
+        gl: *mut CamerinoGL,
+        w: c_int,
+        h: c_int,
+        pixels: *const c_void,
+    ) -> u32;
+    fn camerino_gl_texture_update_r8(
+        gl: *mut CamerinoGL,
+        texture: u32,
+        w: c_int,
+        h: c_int,
+        pixels: *const c_void,
     );
     fn camerino_gl_filter_tint_alpha(
         gl: *mut CamerinoGL,
@@ -872,6 +902,72 @@ impl GlEngine {
     pub fn filter_blur(&self, dst: &GlTarget, src: &GlTarget, radius: f32, vertical: bool) {
         unsafe {
             camerino_gl_filter_blur(self.ptr, dst.ptr, src.ptr, radius, vertical as c_int);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn filter_mask_ema(
+        &self,
+        dst: &GlTarget,
+        src: &GlTarget,
+        raw_mask: u32,
+        prev_mask: u32,
+        k: f32,
+        reset: bool,
+    ) {
+        unsafe {
+            camerino_gl_filter_mask_ema(
+                self.ptr,
+                dst.ptr,
+                src.ptr,
+                raw_mask,
+                prev_mask,
+                k,
+                if reset { 1 } else { 0 },
+            );
+        }
+    }
+
+    pub fn filter_apply_mask(
+        &self,
+        dst: &GlTarget,
+        src: &GlTarget,
+        mask_texture: u32,
+        feather: f32,
+    ) {
+        unsafe {
+            camerino_gl_filter_apply_mask(self.ptr, dst.ptr, src.ptr, mask_texture, feather);
+        }
+    }
+
+    pub fn texture_create_r8(&self, w: u32, h: u32, pixels: &[u8]) -> u32 {
+        unsafe {
+            camerino_gl_texture_create_r8(
+                self.ptr,
+                w as c_int,
+                h as c_int,
+                if pixels.is_empty() {
+                    ptr::null()
+                } else {
+                    pixels.as_ptr() as *const c_void
+                },
+            )
+        }
+    }
+
+    pub fn texture_update_r8(&self, texture: u32, w: u32, h: u32, pixels: &[u8]) {
+        unsafe {
+            camerino_gl_texture_update_r8(
+                self.ptr,
+                texture,
+                w as c_int,
+                h as c_int,
+                if pixels.is_empty() {
+                    ptr::null()
+                } else {
+                    pixels.as_ptr() as *const c_void
+                },
+            );
         }
     }
 

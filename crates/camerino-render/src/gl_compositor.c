@@ -117,6 +117,8 @@ struct CamerinoGL {
     GLuint filter_prog;
     GLint filter_a_pos;
     GLint filter_u_tex;
+    GLint filter_u_tex2;
+    GLint filter_u_tex3;
     GLint filter_u_size;
     GLint filter_u_mode;
     GLint filter_u_flip;
@@ -560,6 +562,8 @@ static int init_filter_shader(CamerinoGL *gl)
     static const char *fs =
         "precision highp float;\n"
         "uniform sampler2D u_tex;\n"
+        "uniform sampler2D u_tex2;\n"
+        "uniform sampler2D u_tex3;\n"
         "uniform vec2 u_size;\n"
         "uniform float u_mode;\n"
         "uniform float u_flip;\n"
@@ -572,6 +576,12 @@ static int init_filter_shader(CamerinoGL *gl)
         "uniform float u_p3;\n"
         "uniform float u_p4;\n"
         "uniform float u_p5;\n"
+        "float filter_luma(vec3 c) {\n"
+        "  return dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+        "}\n"
+        "float raw_mask_tap(vec2 uv) {\n"
+        "  return texture2D(u_tex2, vec2(uv.x, 1.0 - uv.y)).r;\n"
+        "}\n"
         "void main() {\n"
         "  vec2 uv = gl_FragCoord.xy / u_size;\n"
         "  if (u_flip > 0.5) uv.y = 1.0 - uv.y;\n"
@@ -636,6 +646,39 @@ static int init_filter_shader(CamerinoGL *gl)
         "    gl_FragColor = vec4(rgb * out_a, out_a);\n"
         "    return;\n"
         "  }\n"
+        "  if (u_mode > 7.5) {\n"
+        "    vec2 uv = gl_FragCoord.xy / u_size;\n"
+        "    vec4 c = texture2D(u_tex, uv);\n"
+        "    float m = texture2D(u_tex2, uv).r;\n"
+        "    float soft = u_p0 / 100.0 * 0.5;\n"
+        "    m = soft <= 0.0 ? step(0.5, m) : smoothstep(0.5 - soft, 0.5 + soft, m);\n"
+        "    gl_FragColor = vec4(c.rgb * m, c.a * m);\n"
+        "    return;\n"
+        "  }\n"
+        "  if (u_mode > 6.5) {\n"
+        "    vec2 uv = gl_FragCoord.xy / u_size;\n"
+        "    vec2 off = 1.0 / u_size;\n"
+        "    float lc = filter_luma(texture2D(u_tex, uv).rgb);\n"
+        "    float sum = raw_mask_tap(uv);\n"
+        "    float wsum = 1.0;\n"
+        "    for (int i = 0; i < 4; i++) {\n"
+        "      vec2 d = vec2(0.0);\n"
+        "      if (i == 0) d = vec2(off.x, 0.0);\n"
+        "      else if (i == 1) d = vec2(-off.x, 0.0);\n"
+        "      else if (i == 2) d = vec2(0.0, off.y);\n"
+        "      else d = vec2(0.0, -off.y);\n"
+        "      vec2 q = uv + d;\n"
+        "      float dl = filter_luma(texture2D(u_tex, q).rgb) - lc;\n"
+        "      float w = exp(-(dl * dl) / 0.0064);\n"
+        "      sum += raw_mask_tap(q) * w;\n"
+        "      wsum += w;\n"
+        "    }\n"
+        "    float guided = sum / wsum;\n"
+        "    float prev = texture2D(u_tex3, uv).r;\n"
+        "    float m = u_p1 > 0.5 ? guided : mix(prev, guided, clamp(u_p0, 0.0, 1.0));\n"
+        "    gl_FragColor = vec4(m, 0.0, 0.0, 1.0);\n"
+        "    return;\n"
+        "  }\n"
         "  if (u_mode > 5.5) {\n"
         "    float a = texture2D(u_tex, uv).a * u_p3;\n"
         "    gl_FragColor = vec4(u_p0 * a, u_p1 * a, u_p2 * a, a);\n"
@@ -692,6 +735,8 @@ static int init_filter_shader(CamerinoGL *gl)
     }
     gl->filter_a_pos = glGetAttribLocation(gl->filter_prog, "a_pos");
     gl->filter_u_tex = glGetUniformLocation(gl->filter_prog, "u_tex");
+    gl->filter_u_tex2 = glGetUniformLocation(gl->filter_prog, "u_tex2");
+    gl->filter_u_tex3 = glGetUniformLocation(gl->filter_prog, "u_tex3");
     gl->filter_u_size = glGetUniformLocation(gl->filter_prog, "u_size");
     gl->filter_u_mode = glGetUniformLocation(gl->filter_prog, "u_mode");
     gl->filter_u_flip = glGetUniformLocation(gl->filter_prog, "u_flip");
@@ -1442,9 +1487,10 @@ void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, Camerino
                                         CAM_SCALE_BILINEAR);
 }
 
-static void filter_pass(CamerinoGL *gl, CamerinoTarget *dst, uint32_t texture,
-                        float mode, float flip, float swizzle, float premult, float opaque,
-                        float p0, float p1, float p2, float p3, float p4, float p5)
+static void filter_pass_ex(CamerinoGL *gl, CamerinoTarget *dst, uint32_t texture,
+                           uint32_t texture2, uint32_t texture3,
+                           float mode, float flip, float swizzle, float premult, float opaque,
+                           float p0, float p1, float p2, float p3, float p4, float p5)
 {
     if (!gl || !gl->filter_prog || !dst || dst->w <= 0 || dst->h <= 0 || texture == 0)
         return;
@@ -1461,13 +1507,19 @@ static void filter_pass(CamerinoGL *gl, CamerinoTarget *dst, uint32_t texture,
     glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
     glEnableVertexAttribArray((GLuint)gl->filter_a_pos);
     glVertexAttribPointer((GLuint)gl->filter_a_pos, 2, GL_FLOAT, GL_FALSE, 0, (void *)0);
+    uint32_t textures[3] = {texture, texture2 ? texture2 : texture, texture3 ? texture3 : texture};
+    for (int i = 0; i < 3; i++) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, textures[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glUniform1i(gl->filter_u_tex, 0);
+    glUniform1i(gl->filter_u_tex2, 1);
+    glUniform1i(gl->filter_u_tex3, 2);
     glUniform2f(gl->filter_u_size, (float)dst->w, (float)dst->h);
     glUniform1f(gl->filter_u_mode, mode);
     glUniform1f(gl->filter_u_flip, flip);
@@ -1482,6 +1534,14 @@ static void filter_pass(CamerinoGL *gl, CamerinoTarget *dst, uint32_t texture,
     glUniform1f(gl->filter_u_p5, p5);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray((GLuint)gl->filter_a_pos);
+}
+
+static void filter_pass(CamerinoGL *gl, CamerinoTarget *dst, uint32_t texture,
+                        float mode, float flip, float swizzle, float premult, float opaque,
+                        float p0, float p1, float p2, float p3, float p4, float p5)
+{
+    filter_pass_ex(gl, dst, texture, texture, texture, mode, flip, swizzle, premult, opaque,
+                   p0, p1, p2, p3, p4, p5);
 }
 
 void camerino_gl_filter_normalize(CamerinoGL *gl, CamerinoTarget *dst,
@@ -1544,6 +1604,28 @@ void camerino_gl_filter_tint_alpha(CamerinoGL *gl, CamerinoTarget *dst,
                 r, g, b, a, 0.0f, 0.0f);
 }
 
+void camerino_gl_filter_mask_ema(CamerinoGL *gl, CamerinoTarget *dst,
+                                 CamerinoTarget *src,
+                                 uint32_t raw_mask, uint32_t prev_mask,
+                                 float k, int reset)
+{
+    if (!gl || !dst || !src || raw_mask == 0 || prev_mask == 0)
+        return;
+    filter_pass_ex(gl, dst, src->tex, raw_mask, prev_mask, 7.0f,
+                   0.0f, 0.0f, 0.0f, 0.0f, k, reset ? 1.0f : 0.0f,
+                   0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+void camerino_gl_filter_apply_mask(CamerinoGL *gl, CamerinoTarget *dst,
+                                   CamerinoTarget *src, uint32_t mask_texture,
+                                   float feather)
+{
+    if (!gl || !dst || !src || mask_texture == 0)
+        return;
+    filter_pass_ex(gl, dst, src->tex, mask_texture, mask_texture, 8.0f,
+                   0.0f, 0.0f, 0.0f, 0.0f, feather, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
 uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pixels)
 {
     (void)gl;
@@ -1563,6 +1645,30 @@ void camerino_gl_texture_update(CamerinoGL *gl, uint32_t texture, int w, int h, 
     (void)gl;
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+
+uint32_t camerino_gl_texture_create_r8(CamerinoGL *gl, int w, int h, const void *pixels)
+{
+    (void)gl;
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, pixels);
+    return tex;
+}
+
+void camerino_gl_texture_update_r8(CamerinoGL *gl, uint32_t texture, int w, int h,
+                                   const void *pixels)
+{
+    (void)gl;
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, pixels);
 }
 
 void camerino_gl_texture_destroy(CamerinoGL *gl, uint32_t texture)

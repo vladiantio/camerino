@@ -98,9 +98,15 @@ void camerino_gl_filter_blur(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget
                              float radius, int vertical);
 void camerino_gl_filter_tint_alpha(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
                                    float r, float g, float b, float a);
+void camerino_gl_filter_mask_ema(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
+                                 uint32_t raw_mask, uint32_t prev_mask, float k, int reset);
+void camerino_gl_filter_apply_mask(CamerinoGL *gl, CamerinoTarget *dst, CamerinoTarget *src,
+                                   uint32_t mask_texture, float feather);
 
 uint32_t camerino_gl_texture_create(CamerinoGL *gl, int w, int h, const void *pixels);
 void camerino_gl_texture_update(CamerinoGL *gl, uint32_t texture, int w, int h, const void *pixels);
+uint32_t camerino_gl_texture_create_r8(CamerinoGL *gl, int w, int h, const void *pixels);
+void camerino_gl_texture_update_r8(CamerinoGL *gl, uint32_t texture, int w, int h, const void *pixels);
 void camerino_gl_texture_destroy(CamerinoGL *gl, uint32_t texture);
 int camerino_gl_texture_bind_egl_image(CamerinoGL *gl, uint32_t texture, void *egl_image);
 int camerino_gl_texture_update_dmabuf(CamerinoGL *gl, uint32_t texture, int w, int h,

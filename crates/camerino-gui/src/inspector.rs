@@ -1,8 +1,112 @@
 use super::*;
 
+fn update_background_removal(
+    app: &mut App,
+    source_id: &str,
+    edit: impl FnOnce(&mut BackgroundRemovalConfig),
+) -> bool {
+    let Some(source) = app.profile.source_mut(source_id) else {
+        return false;
+    };
+    if let SourceKind::Camera {
+        background_removal, ..
+    } = &mut source.kind
+    {
+        edit(background_removal);
+        true
+    } else {
+        false
+    }
+}
+
+fn attach_background_removal_slider(
+    grid: &gtk4::Grid,
+    row: i32,
+    label: &str,
+    initial: f32,
+    app_rc: &Rc<RefCell<App>>,
+    source_id: &str,
+    field: usize,
+) -> (gtk4::Scale, gtk4::SpinButton) {
+    let lbl = gtk4::Label::new(Some(label));
+    lbl.set_xalign(0.0);
+    lbl.add_css_class("dim-label");
+    grid.attach(&lbl, 0, row, 1, 1);
+    let value = clamped_spin_value(initial, 0.0, 100.0, 20.0);
+    let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 100.0, 1.0);
+    scale.set_draw_value(false);
+    scale.set_hexpand(true);
+    scale.set_valign(gtk4::Align::Center);
+    scale.set_value(value);
+    let spin = spin_new(0.0, 100.0, 1.0, 1);
+    spin.set_width_chars(8);
+    spin.set_halign(gtk4::Align::End);
+    spin.set_valign(gtk4::Align::Center);
+    spin.set_value(value);
+    grid.attach(&scale, 1, row, 1, 1);
+    grid.attach(&spin, 2, row, 1, 1);
+    break_coalesce_on_focus_leave(&scale, app_rc);
+    break_coalesce_on_focus_leave(&spin, app_rc);
+    let updating = Rc::new(Cell::new(false));
+    {
+        let app_rc = app_rc.clone();
+        let source_id = source_id.to_string();
+        let updating = updating.clone();
+        let spin_sync = spin.clone();
+        scale.connect_value_changed(move |s| {
+            if updating.get() {
+                return;
+            }
+            let value = s.value() as f32;
+            updating.set(true);
+            spin_sync.set_value(s.value());
+            updating.set(false);
+            let mut app = app_rc.borrow_mut();
+            if update_background_removal(&mut app, &source_id, |cfg| {
+                if field == 0 {
+                    cfg.feather = value;
+                } else {
+                    cfg.smoothing = value;
+                }
+            }) {
+                let key = format!("background-removal:{source_id}:{field}");
+                app.apply_live("Edit Background Removal", Some(&key));
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let source_id = source_id.to_string();
+        let updating = updating.clone();
+        let scale_sync = scale.clone();
+        spin.connect_value_changed(move |s| {
+            if updating.get() {
+                return;
+            }
+            let value = s.value() as f32;
+            updating.set(true);
+            scale_sync.set_value(s.value());
+            updating.set(false);
+            let mut app = app_rc.borrow_mut();
+            if update_background_removal(&mut app, &source_id, |cfg| {
+                if field == 0 {
+                    cfg.feather = value;
+                } else {
+                    cfg.smoothing = value;
+                }
+            }) {
+                let key = format!("background-removal:{source_id}:{field}");
+                app.apply_live("Edit Background Removal", Some(&key));
+            }
+        });
+    }
+    (scale, spin)
+}
+
 pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     clear_box(&ui.inspector_box);
     *ui.inspector_status.borrow_mut() = None;
+    *ui.inspector_background_status.borrow_mut() = None;
     let (source, placement, canvas_w, canvas_h, cameras, used_count) = {
         let app = app_rc.borrow();
         let scene_id = app.editor_scene_id();
@@ -1657,6 +1761,7 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             node_name,
             format,
             controls,
+            background_removal,
         } => {
             let status = gtk4::Label::new(Some("No camera selected"));
             status.set_xalign(0.0);
@@ -1700,6 +1805,7 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                                 node_name: nname,
                                 format,
                                 controls,
+                                ..
                             } = &mut src.kind
                             {
                                 if *nid != node_id || *nname != node_name {
@@ -1795,6 +1901,66 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                     ui.inspector_box.append(&missing);
                 }
             }
+
+            let bg_title = gtk4::Label::new(Some("Background Removal"));
+            bg_title.set_xalign(0.0);
+            bg_title.add_css_class("dim-label");
+            ui.inspector_box.append(&bg_title);
+            let bg_grid = helper_grid();
+            let bg_switch = gtk4::Switch::new();
+            bg_switch.set_active(background_removal.enabled);
+            bg_switch.set_halign(gtk4::Align::Start);
+            attach_row(&bg_grid, 0, "Enabled", &bg_switch);
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                bg_switch.connect_state_set(move |_, active| {
+                    let mut app = app_rc.borrow_mut();
+                    if update_background_removal(&mut app, &id, |cfg| cfg.enabled = active) {
+                        app.commit_profile("Toggle Background Removal");
+                    }
+                    glib::Propagation::Proceed
+                });
+            }
+            let (feather_scale, feather_spin) = attach_background_removal_slider(
+                &bg_grid,
+                1,
+                "Edge feather",
+                background_removal.feather,
+                app_rc,
+                &id,
+                0,
+            );
+            let (smoothing_scale, smoothing_spin) = attach_background_removal_slider(
+                &bg_grid,
+                2,
+                "Temporal smoothing",
+                background_removal.smoothing,
+                app_rc,
+                &id,
+                1,
+            );
+            for widget in [
+                feather_scale.upcast_ref::<gtk4::Widget>(),
+                feather_spin.upcast_ref::<gtk4::Widget>(),
+                smoothing_scale.upcast_ref::<gtk4::Widget>(),
+                smoothing_spin.upcast_ref::<gtk4::Widget>(),
+            ] {
+                widget.set_sensitive(background_removal.enabled);
+            }
+            ui.inspector_box.append(&bg_grid);
+            let bg_error = gtk4::Label::new(None);
+            bg_error.set_xalign(0.0);
+            bg_error.set_wrap(true);
+            bg_error.add_css_class("error");
+            if let Some(err) = app_rc.borrow().engine.background_removal_status(&id) {
+                bg_error.set_text(&err);
+                bg_error.set_visible(true);
+            } else {
+                bg_error.set_visible(false);
+            }
+            *ui.inspector_background_status.borrow_mut() = Some((id.clone(), bg_error.clone()));
+            ui.inspector_box.append(&bg_error);
         }
         SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } => {}
     }

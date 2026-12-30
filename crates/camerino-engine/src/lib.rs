@@ -1,3 +1,4 @@
+mod background;
 mod browser;
 mod fps;
 mod lifecycle;
@@ -18,6 +19,7 @@ pub use browser::{
     BROWSER_POINTER_ENTER, BROWSER_POINTER_LEAVE, BROWSER_POINTER_MOVE,
 };
 
+use crate::background::{BackgroundFilterInput, BackgroundMaskState, BackgroundState};
 use crate::media::MediaRuntime;
 use crate::stinger::StingerRuntime;
 use camerino_audio::filter::SAMPLE_RATE;
@@ -39,7 +41,7 @@ use camerino_model::config::{
 use camerino_output::backend::RealOutputBackend;
 use camerino_render::gl::{
     GlEngine, GlTarget, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE, FLAG_PREMULT,
-    FLAG_SWIZZLE, TARGET_RGB8,
+    FLAG_SWIZZLE, TARGET_R8, TARGET_RGB8,
 };
 use camerino_render::render_util::{color_to_rgb, load_image, render_text};
 use camerino_web::{WebEngine, WebView};
@@ -223,6 +225,10 @@ struct CaptureRuntime {
     _capture: Box<dyn CaptureStream>,
     uploaded_generation: u64,
     import_error_logged: bool,
+    prefer_cpu: bool,
+    target_id: Option<u32>,
+    target_object: String,
+    fixed_format: Option<(u32, u32, u32)>,
 }
 
 struct SourceRuntime {
@@ -238,6 +244,7 @@ struct SourceRuntime {
     camera_defaults: HashMap<String, i64>,
     camera_applied_controls: BTreeMap<String, i64>,
     camera_apply_error: Option<String>,
+    background: BackgroundState,
 }
 
 impl SourceRuntime {
@@ -255,6 +262,7 @@ impl SourceRuntime {
             camera_defaults: HashMap::new(),
             camera_applied_controls: BTreeMap::new(),
             camera_apply_error: None,
+            background: BackgroundState::default(),
         }
     }
 }
@@ -757,6 +765,9 @@ pub struct Engine {
     filter_scratch: RefCell<FilterScratch>,
     backdrop_scratch: RefCell<FilterScratch>,
     drop_shadow_scratch: RefCell<FilterScratch>,
+    background_state: RefCell<HashMap<String, BackgroundMaskState>>,
+    vision_session: Option<Arc<Mutex<camerino_vision::Session>>>,
+    background_epoch: u64,
     gl: Rc<GlEngine>,
 }
 
@@ -1042,6 +1053,7 @@ impl Engine {
         self.poll_portal();
         self.poll_stream(now);
         self.audio.poll_devices();
+        self.check_background_errors();
         let outputs_active = self.has_active_outputs();
 
         if outputs_active {

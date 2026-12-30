@@ -2,8 +2,8 @@ use super::*;
 use camerino_contracts::clock::ManualClock;
 use camerino_contracts::output::OutputBackend;
 use camerino_model::config::{
-    BackdropFilterConfig, BoundsMode, ColorRange, ColorSpace, ScaleFilter, ShadowConfig,
-    ShadowKind, SourcePlacement, StrokeAlign, TransitionsConfig, VideoFilterConfig,
+    BackdropFilterConfig, BackgroundRemovalConfig, BoundsMode, ColorRange, ColorSpace, ScaleFilter,
+    ShadowConfig, ShadowKind, SourcePlacement, StrokeAlign, TransitionsConfig, VideoFilterConfig,
 };
 use camerino_model::history::{History, COALESCE_WINDOW};
 
@@ -2116,4 +2116,227 @@ fn gl_blur_filter_softens_hard_edge() {
         right[2] > 150 && right[0] > 30,
         "right edge of blur should mix red into blue {right:?}"
     );
+}
+
+#[test]
+fn downscale_to_model_rgb_resizes_respects_channel_order_and_average_luma() {
+    let rgba_red = [255u8, 0, 0, 255, 255, 0, 0, 255];
+    let (rgb, luma) = background::downscale_to_model_rgb(&rgba_red, 2, 1, false).unwrap();
+    assert_eq!(rgb.len(), camerino_vision::RGB_BYTES);
+    assert!(rgb[0] > 250 && rgb[1] < 5 && rgb[2] < 5);
+    assert!(luma > 0.2 && luma < 0.23, "luma was {luma}");
+
+    let bgra_red = [0u8, 0, 255, 255, 0, 0, 255, 255];
+    let (rgb, _) = background::downscale_to_model_rgb(&bgra_red, 2, 1, true).unwrap();
+    assert!(rgb[0] > 250 && rgb[1] < 5 && rgb[2] < 5);
+
+    let width = 512u32;
+    let height = 288u32;
+    let mut split = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let i = (y * width as usize + x) * 4;
+            let v = if x < 256 { 255 } else { 0 };
+            split[i] = v;
+            split[i + 1] = v;
+            split[i + 2] = v;
+            split[i + 3] = 255;
+        }
+    }
+    let (rgb, luma) = background::downscale_to_model_rgb(&split, width, height, false).unwrap();
+    let out_w = camerino_vision::INPUT_WIDTH as usize;
+    let out_h = camerino_vision::INPUT_HEIGHT as usize;
+    let left = (out_h / 2 * out_w + out_w / 4) * 3;
+    let right = (out_h / 2 * out_w + out_w * 3 / 4) * 3;
+    assert!(rgb[left] > 240 && rgb[right] < 15);
+    assert!(luma > 0.47 && luma < 0.53, "luma was {luma}");
+}
+
+#[test]
+fn gl_background_removal_mask_shader_aligns_and_emaps() {
+    let _gl_guard = gl_test_lock();
+    let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
+        "/dev/dri/renderD129"
+    } else {
+        "/dev/dri/renderD128"
+    };
+    let Ok(gl) = GlEngine::new(render_node) else {
+        return;
+    };
+    gl.make_current();
+    let src_tex = gl.texture_create(1, 2, &[255, 0, 0, 255, 0, 0, 255, 255]);
+    let src = gl.target_new(1, 2);
+    gl.filter_normalize(&src, src_tex, 0);
+    let dst = gl.target_new(1, 2);
+    let mask_w = camerino_vision::MASK_WIDTH;
+    let mask_h = camerino_vision::MASK_HEIGHT;
+    let mut raw = vec![0u8; (mask_w * mask_h) as usize];
+    let half = (mask_h / 2) as usize;
+    for y in half..mask_h as usize {
+        for x in 0..mask_w as usize {
+            raw[y * mask_w as usize + x] = 255;
+        }
+    }
+    let raw_mask = gl.texture_create_r8(mask_w, mask_h, &raw);
+    let mask_a = gl.target_new_format(mask_w, mask_h, TARGET_R8).unwrap();
+    let mask_b = gl.target_new_format(mask_w, mask_h, TARGET_R8).unwrap();
+    gl.filter_mask_ema(&mask_a, &src, raw_mask, mask_b.texture_id(), 1.0, true);
+    gl.filter_apply_mask(&dst, &src, mask_a.texture_id(), 0.0);
+    let mut buf = vec![0u8; 2 * 4];
+    assert!(gl.read_target(&dst, &mut buf));
+    assert!(
+        buf[3] < 10,
+        "top row (raw mask top = background) should be transparent {buf:?}"
+    );
+    assert!(
+        buf[7] > 240,
+        "bottom row (raw mask bottom = foreground) should stay opaque {buf:?}"
+    );
+
+    let all_fg = vec![255u8; (mask_w * mask_h) as usize];
+    let raw_all = gl.texture_create_r8(mask_w, mask_h, &all_fg);
+    gl.filter_mask_ema(&mask_b, &src, raw_all, mask_a.texture_id(), 0.5, false);
+    gl.filter_apply_mask(&dst, &src, mask_b.texture_id(), 100.0);
+    assert!(gl.read_target(&dst, &mut buf));
+    assert!(
+        buf[3] > 100 && buf[3] < 160,
+        "EMA should blend previous background toward new foreground {buf:?}"
+    );
+    assert!(buf[7] > 240, "EMA bottom should remain foreground {buf:?}");
+
+    gl.texture_destroy(raw_all);
+    gl.texture_destroy(raw_mask);
+    gl.texture_destroy(src_tex);
+}
+
+#[test]
+fn background_removal_camera_cuts_out_person_and_uses_cpu_capture() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    profile.studio_mode = false;
+    let bg_kind = SourceKind::SolidColor {
+        color: "#ff00ff".into(),
+    };
+    let cam_kind = SourceKind::Camera {
+        node_id: 1,
+        node_name: "fake-camera".into(),
+        format: None,
+        controls: Default::default(),
+        background_removal: BackgroundRemovalConfig {
+            enabled: true,
+            feather: 0.0,
+            smoothing: 0.0,
+        },
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("bg", "BG", bg_kind.clone()));
+    profile
+        .sources
+        .push(SourceConfig::new("cam", "Camera", cam_kind.clone()));
+    let mut bg = SourcePlacement::new("bg", &bg_kind, 160, 90);
+    bg.x = 0.0;
+    bg.y = 0.0;
+    bg.w = 160.0;
+    bg.h = 90.0;
+    let mut cam = SourcePlacement::new("cam", &cam_kind, 160, 90);
+    cam.x = 0.0;
+    cam.y = 0.0;
+    cam.w = 160.0;
+    cam.h = 90.0;
+    profile.scenes[0].placements.push(bg);
+    profile.scenes[0].placements.push(cam);
+
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        clock,
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture.clone(),
+    ) else {
+        return;
+    };
+    let request = capture.last_request().expect("camera capture request");
+    assert!(
+        request.modifiers.is_empty(),
+        "background removal should negotiate CPU capture formats"
+    );
+    assert_eq!(capture.starts(), 1);
+
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/person_256x144.png");
+    let image = camerino_render::render_util::load_image(path).expect("test image");
+    capture.emit_cpu_frame(
+        &image.rgba,
+        image.width,
+        image.height,
+        (image.width * 4) as i32,
+        1,
+    );
+    engine.gl.make_current();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        engine.upload_pending_frames();
+        let ready = engine
+            .sources
+            .get("cam")
+            .is_some_and(|rt| rt.background.mask_texture != 0);
+        if ready {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!(
+                "mask was not produced; status={:?}",
+                engine.background_removal_status("cam")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = engine.has_pending_frames();
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let corner = pixel(2, 2);
+    assert!(
+        corner[0] > 200 && corner[2] > 200 && corner[1] < 60,
+        "background corner should reveal the magenta placement {corner:?}"
+    );
+    let center = pixel(80, 45);
+    assert!(
+        !(center[0] > 200 && center[2] > 200 && center[1] < 60),
+        "person center should remain visible over the background {center:?}"
+    );
+
+    // Disabling the Camera setting stops the worker and restores DMA-BUF negotiation.
+    let mut disabled = engine.profile.clone();
+    if let Some(source) = disabled
+        .sources
+        .iter_mut()
+        .find(|source| source.id == "cam")
+    {
+        if let SourceKind::Camera {
+            background_removal, ..
+        } = &mut source.kind
+        {
+            background_removal.enabled = false;
+        }
+    }
+    engine.apply_profile(&disabled);
+    let restored = capture.last_request().expect("restored capture request");
+    assert!(
+        !restored.modifiers.is_empty(),
+        "disabling background removal should restore DMA-BUF capture"
+    );
+    assert_eq!(engine.background_removal_status("cam"), None);
 }
