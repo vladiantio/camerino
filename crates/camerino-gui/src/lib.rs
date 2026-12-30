@@ -15,9 +15,7 @@ use editing::*;
 use inspector::*;
 use lists::*;
 use preview::*;
-pub use preview::{
-    preview_frame_interval, preview_period, sync_transition_preview_driver, tick_preview, tick_ui,
-};
+pub use preview::{sync_preview_frame_clock, tick_ui};
 
 use crate::preview_snap::{PreviewRect, SnappedPreview};
 use camerino_capture::v4l2 as camera_v4l2;
@@ -71,15 +69,6 @@ fn take_ui() -> Option<Ui> {
 
 fn put_ui(ui: Ui) {
     UI.with(|cell| *cell.borrow_mut() = Some(ui));
-}
-
-fn ui_monitor_refresh_mhz() -> i32 {
-    UI.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|ui| ui.monitor_refresh_mhz)
-            .unwrap_or(0)
-    })
 }
 
 fn ui_window() -> Option<adw::ApplicationWindow> {
@@ -260,7 +249,12 @@ pub struct Ui {
     syncing_toggle: Rc<Cell<bool>>,
     syncing_preview_toggle: Rc<Cell<bool>>,
     syncing_transition: Rc<Cell<bool>>,
-    transition_tick_active: Rc<Cell<bool>>,
+    preview_tick_id: Option<gtk4::TickCallbackId>,
+    preview_busy_retry: bool,
+    program_busy_retry: bool,
+    pending_preview_texture: Option<gtk4::gdk::Texture>,
+    pending_program_texture: Option<gtk4::gdk::Texture>,
+    dmabuf_formats: Option<gtk4::gdk::DmabufFormats>,
     drag_state: Rc<RefCell<DragState>>,
     inspector_status: Rc<RefCell<Option<(String, gtk4::Label)>>>,
     last_rev: u64,
@@ -274,11 +268,9 @@ pub struct Ui {
     last_studio: bool,
     last_preview_enabled: bool,
     last_transition_active: bool,
-    monitor_refresh_mhz: i32,
     dmabuf_disabled: bool,
     dmabuf_warned: bool,
     last_meter_tick: Instant,
-    last_slow_tick: Instant,
     last_metrics_tick: Instant,
     last_stream_icon_class: &'static str,
     last_primary_status_mode: &'static str,
@@ -862,12 +854,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     preview_picture.set_hexpand(true);
     preview_picture.set_vexpand(true);
     preview_picture.set_size_request(300, 170);
-    let preview_offload = gtk4::GraphicsOffload::new(Some(&preview_picture));
     let preview_rect = Rc::new(Cell::new(PreviewRect::default()));
     let preview_snapped = SnappedPreview::new();
     preview_snapped.set_aspect(initial_canvas_width, initial_canvas_height);
     preview_snapped.set_rect_sink(preview_rect.clone());
-    preview_snapped.set_child(&preview_offload);
+    preview_snapped.set_child(&preview_picture);
     preview_snapped.set_hexpand(true);
     preview_snapped.set_vexpand(true);
     let editor_overlay = gtk4::DrawingArea::new();
@@ -901,10 +892,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     program_picture.set_hexpand(true);
     program_picture.set_vexpand(true);
     program_picture.set_size_request(300, 170);
-    let program_offload = gtk4::GraphicsOffload::new(Some(&program_picture));
     let program_snapped = SnappedPreview::new();
     program_snapped.set_aspect(initial_canvas_width, initial_canvas_height);
-    program_snapped.set_child(&program_offload);
+    program_snapped.set_child(&program_picture);
     program_snapped.set_hexpand(true);
     program_snapped.set_vexpand(true);
     let program_backdrop = preview_disabled_backdrop();
@@ -1209,7 +1199,12 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         syncing_toggle: Rc::new(Cell::new(false)),
         syncing_preview_toggle: Rc::new(Cell::new(false)),
         syncing_transition: Rc::new(Cell::new(false)),
-        transition_tick_active: Rc::new(Cell::new(false)),
+        preview_tick_id: None,
+        preview_busy_retry: false,
+        program_busy_retry: false,
+        pending_preview_texture: None,
+        pending_program_texture: None,
+        dmabuf_formats: None,
         drag_state: Rc::new(RefCell::new(DragState::default())),
         inspector_status: Rc::new(RefCell::new(None)),
         last_rev: u64::MAX,
@@ -1223,7 +1218,6 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         last_studio: !initial_studio,
         last_preview_enabled: initial_preview_enabled,
         last_transition_active: false,
-        monitor_refresh_mhz: 0,
         dmabuf_disabled: std::env::var("GSK_RENDERER")
             .map(|r| r.eq_ignore_ascii_case("cairo"))
             .unwrap_or(false),
@@ -1231,7 +1225,6 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             .map(|r| r.eq_ignore_ascii_case("cairo"))
             .unwrap_or(false),
         last_meter_tick: Instant::now() - Duration::from_secs(1),
-        last_slow_tick: Instant::now() - Duration::from_secs(1),
         last_metrics_tick: Instant::now() - Duration::from_secs(1),
         last_stream_icon_class: "streaming",
         last_primary_status_mode: "idle",
@@ -2421,10 +2414,6 @@ pub fn gui_bridge(application: adw::Application, main_loop: glib::MainLoop) -> R
 mod tests {
     use super::*;
 
-    fn approx_ms(d: Duration, expected: f64) {
-        assert!((d.as_secs_f64() * 1000.0 - expected).abs() < 0.01);
-    }
-
     #[test]
     fn hex_color_parse_and_canonical_format_roundtrip() {
         assert!(parse_hex_color_rgba("").is_none());
@@ -2441,22 +2430,6 @@ mod tests {
         assert_eq!(format_hex_color(&translucent), "#11223380");
         let opaque_alpha = parse_hex_color_rgba("#112233ff").unwrap();
         assert_eq!(format_hex_color(&opaque_alpha), "#112233");
-    }
-
-    #[test]
-    fn preview_period_respects_configured_rate_and_monitor_refresh() {
-        approx_ms(preview_period(30, 60_000), 1000.0 / 30.0);
-        approx_ms(preview_period(60, 60_000), 1000.0 / 60.0);
-        approx_ms(preview_period(60, 59_940), 1000.0 / 59.94);
-        approx_ms(preview_period(120, 144_000), 1000.0 / 120.0);
-        approx_ms(preview_period(144, 144_000), 1000.0 / 144.0);
-    }
-
-    #[test]
-    fn preview_period_falls_back_to_60hz_when_refresh_is_unknown() {
-        approx_ms(preview_period(30, 0), 1000.0 / 30.0);
-        approx_ms(preview_period(120, 0), 1000.0 / 60.0);
-        approx_ms(preview_period(1, 0), 1000.0);
     }
 
     #[test]

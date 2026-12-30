@@ -1,8 +1,6 @@
 use camerino_host::app::App;
 use gio::prelude::*;
 use libadwaita as adw;
-use std::cell::Cell;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Single composition point: builds the application, installs the real GUI
@@ -48,57 +46,61 @@ pub fn run_server(show_gui: bool, started_headless: bool) -> i32 {
             App::show_window(&app_rc_idle);
         });
     }
-    let app_rc_timer = app_rc.clone();
-    let main_loop_timer = main_loop.clone();
-    let next_tick = Rc::new(Cell::new(Instant::now()));
-    let next_preview = Rc::new(Cell::new(Instant::now()));
-    let mut last_ui = Instant::now() - Duration::from_secs(1);
-    let mut last_tray = Instant::now() - Duration::from_secs(1);
+    // Control requests and preview scheduling stay on the default priority so
+    // CLI/IPC work remains responsive while GTK paints. Engine work runs below
+    // redraw so a due preview frame is exported before Output conversion and
+    // readback are queued in the same EGL context.
+    let app_rc_control = app_rc.clone();
+    let main_loop_control = main_loop.clone();
     glib::timeout_add_local(Duration::from_millis(4), move || {
-        camerino_host::app::process_control_requests(&app_rc_timer);
-        camerino_host::app::handle_tray_actions(&app_rc_timer);
-        let now = Instant::now();
-        // Publish the preview before the engine queues Output conversion and
-        // readback in this iteration, so preview presentation never waits on
-        // Output GPU work.
-        let transition_driven = camerino_gui::sync_transition_preview_driver(&app_rc_timer);
-        if !transition_driven && now >= next_preview.get() {
-            let period = camerino_gui::preview_frame_interval(&app_rc_timer);
-            let mut next = next_preview.get() + period;
-            if next + period < now {
-                next = now + period;
-            }
-            next_preview.set(next);
-            camerino_gui::tick_preview(&app_rc_timer);
-        }
-        camerino_gui::tick_browser(&app_rc_timer);
-        if now >= next_tick.get() {
-            let fps = { app_rc_timer.borrow().profile.canvas.fps.max(1) };
-            let period = Duration::from_secs_f64(1.0 / fps as f64);
-            let mut next = next_tick.get() + period;
-            if next + period < now {
-                next = now + period;
-            }
-            next_tick.set(next);
-            let mut app = app_rc_timer.borrow_mut();
-            app.engine.tick(now);
-            app.handle_engine_events();
-        }
-        if now.duration_since(last_tray) >= Duration::from_millis(250) {
-            last_tray = now;
-            app_rc_timer.borrow_mut().update_tray();
-        }
-        if now.duration_since(last_ui) >= Duration::from_millis(30) {
-            last_ui = now;
-            camerino_gui::tick_ui(&app_rc_timer, now);
-        }
-        let quitting = app_rc_timer.borrow().quitting;
-        if quitting {
-            main_loop_timer.quit();
+        camerino_host::app::process_control_requests(&app_rc_control);
+        camerino_host::app::handle_tray_actions(&app_rc_control);
+        camerino_gui::sync_preview_frame_clock(&app_rc_control);
+        if app_rc_control.borrow().quitting {
+            main_loop_control.quit();
             return glib::ControlFlow::Break;
         }
         glib::ControlFlow::Continue
     });
+
+    let app_rc_work = app_rc.clone();
+    let main_loop_work = main_loop.clone();
+    let mut next_tick = Instant::now();
+    let mut last_ui = Instant::now() - Duration::from_secs(1);
+    let mut last_tray = Instant::now() - Duration::from_secs(1);
+    glib::timeout_add_local_full(
+        Duration::from_millis(4),
+        glib::Priority::DEFAULT_IDLE,
+        move || {
+            let now = Instant::now();
+            camerino_gui::tick_browser(&app_rc_work);
+            if now >= next_tick {
+                let fps = { app_rc_work.borrow().profile.canvas.fps.max(1) };
+                let period = Duration::from_secs_f64(1.0 / fps as f64);
+                let mut next = next_tick + period;
+                if next + period < now {
+                    next = now + period;
+                }
+                next_tick = next;
+                let mut app = app_rc_work.borrow_mut();
+                app.engine.tick(now);
+                app.handle_engine_events();
+            }
+            if now.duration_since(last_tray) >= Duration::from_millis(250) {
+                last_tray = now;
+                app_rc_work.borrow_mut().update_tray();
+            }
+            if now.duration_since(last_ui) >= Duration::from_millis(30) {
+                last_ui = now;
+                camerino_gui::tick_ui(&app_rc_work, now);
+            }
+            if app_rc_work.borrow().quitting {
+                main_loop_work.quit();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        },
+    );
     main_loop.run();
     drop(app_rc);
     0

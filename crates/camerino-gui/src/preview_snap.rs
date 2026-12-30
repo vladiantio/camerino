@@ -13,9 +13,9 @@ pub struct PreviewRect {
 }
 
 /// Number of logical pixels that span an integer number of device pixels at
-/// `scale`. GTK's graphics offload requires both the logical and the scaled
-/// destination rectangles to be integral; allocating on multiples of this
-/// grid guarantees the scaled one is integral too.
+/// `scale`. Allocating the preview rectangle on multiples of this grid keeps
+/// both the logical and scaled device rectangles pixel-aligned for crisp
+/// presentation and overlay hit testing.
 pub fn device_grid_for_scale(scale: f64) -> i32 {
     if !scale.is_finite() || scale <= 0.0 {
         return 1;
@@ -46,8 +46,7 @@ fn align_center_offset(first_grid: i32, grid: i32, slack: i32) -> i32 {
 /// `avail_w` x `avail_h` logical pixels whose surface-absolute origin is
 /// `(origin_x, origin_y)`. The rectangle preserves `aspect_w:aspect_h` as
 /// closely as the device pixel grid allows, is centered, and has both its
-/// local and its temporary device coordinates integral so GtkGraphicsOffload
-/// can attach it as a subsurface.
+/// local and its temporary device coordinates integral.
 pub fn aligned_preview_rect(
     avail_w: i32,
     avail_h: i32,

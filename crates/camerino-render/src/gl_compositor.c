@@ -1675,10 +1675,10 @@ int camerino_gl_target_export_dmabuf(CamerinoGL *gl, CamerinoTarget *target,
         set_error("eglMakeCurrent failed before dmabuf export: 0x%x", eglGetError());
         return 0;
     }
-    // Queue all pending draws into the target before sharing its backing
-    // buffer with another GPU context. DMA-BUF implicit synchronization orders
-    // later samples after these writes without stalling the main loop.
-    glFlush();
+    // Finish pending draws into the target before sharing its backing buffer
+    // with another GPU context. The GUI renders steady Preview frames earlier
+    // in the period, so this synchronization no longer sits on the commit path.
+    glFinish();
     EGLint image_attrs[] = {
         EGL_GL_TEXTURE_LEVEL_KHR, 0,
         EGL_NONE

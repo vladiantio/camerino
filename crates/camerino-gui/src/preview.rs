@@ -19,55 +19,411 @@ pub(crate) fn max_configurable_preview_fps(monitor_refresh_mhz: i32) -> u32 {
     }
 }
 
-pub fn preview_period(configured_fps: u32, monitor_refresh_mhz: i32) -> Duration {
-    let configured = configured_fps.max(1) as f64;
-    let refresh_hz = if monitor_refresh_mhz > 0 {
-        monitor_refresh_mhz as f64 / 1000.0
-    } else {
-        60.0
-    };
-    let effective = configured.min(refresh_hz).max(1.0);
-    Duration::from_secs_f64(1.0 / effective)
+pub(crate) fn preview_period(configured_fps: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / configured_fps.max(1) as f64)
 }
 
-pub fn preview_frame_interval(app_rc: &Rc<RefCell<App>>) -> Duration {
-    let fps = app_rc.borrow().global.preview.clamped().fps;
-    preview_period(fps, ui_monitor_refresh_mhz())
+fn preview_period_us(fps: u32, refresh_interval_us: u64) -> f64 {
+    (preview_period(fps).as_secs_f64() * 1_000_000.0).max(refresh_interval_us as f64)
 }
 
-/// While a Transition is active, drives `tick_preview()` from GTK's frame
-/// clock (one presentation per compositor frame) instead of the normal
-/// low-rate preview timer. Returns true when the frame-clock driver owns
-/// preview presentation in this main-loop iteration.
-pub fn sync_transition_preview_driver(app_rc: &Rc<RefCell<App>>) -> bool {
-    let Some((window, flag)) = UI.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|ui| (ui.window.clone(), ui.transition_tick_active.clone()))
-    }) else {
-        return false;
-    };
-    let active = app_rc.borrow().engine.transition_active();
-    if !active {
-        return false;
+fn advance_deadline(
+    previous_deadline_us: f64,
+    presentation_us: u64,
+    last_presentation_us: Option<u64>,
+    period_us: f64,
+    refresh_interval_us: f64,
+) -> f64 {
+    if last_presentation_us.is_none() {
+        return presentation_us as f64 + period_us - refresh_interval_us + 5_000.0;
     }
-    if !flag.get() {
-        flag.set(true);
-        let app_rc_tick = app_rc.clone();
-        let flag_tick = flag.clone();
-        window.add_tick_callback(move |_widget, _frame_clock| {
-            let active = app_rc_tick.borrow().engine.transition_active();
-            if active {
-                tick_preview(&app_rc_tick);
-                glib::ControlFlow::Continue
+    previous_deadline_us + period_us
+}
+
+fn mono_us() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
+}
+
+struct AwaitingPresentation {
+    threshold_us: u64,
+    requested_deadline_us: f64,
+}
+
+struct PreviewSched {
+    next_render_us: Option<f64>,
+    render_ready: bool,
+    next_submit_us: Option<f64>,
+    awaiting: Option<AwaitingPresentation>,
+    last_presentation_us: Option<u64>,
+    pending_tick: Option<gtk4::TickCallbackId>,
+    deadline_source: Option<glib::SourceId>,
+    in_transition: bool,
+}
+
+impl PreviewSched {
+    const fn new() -> Self {
+        Self {
+            next_render_us: None,
+            render_ready: false,
+            next_submit_us: None,
+            awaiting: None,
+            last_presentation_us: None,
+            pending_tick: None,
+            deadline_source: None,
+            in_transition: false,
+        }
+    }
+}
+
+thread_local! {
+    static PREVIEW_SCHED: RefCell<PreviewSched> =
+        const { RefCell::new(PreviewSched::new()) };
+}
+
+fn cancel_deadline_source(state: &mut PreviewSched) {
+    if let Some(source) = state.deadline_source.take() {
+        source.remove();
+    }
+}
+
+fn reset_steady_preview() {
+    let (pending, deadline) = PREVIEW_SCHED.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let old = std::mem::replace(&mut *state, PreviewSched::new());
+        (old.pending_tick, old.deadline_source)
+    });
+    if let Some(id) = pending {
+        id.remove();
+    }
+    if let Some(source) = deadline {
+        source.remove();
+    }
+}
+
+fn resolve_awaiting_presentation(
+    state: &mut PreviewSched,
+    window: &adw::ApplicationWindow,
+    period_us: f64,
+    refresh_interval_us: u64,
+) {
+    let Some(awaiting) = state.awaiting.as_ref() else {
+        return;
+    };
+    let Some(clock) = window.frame_clock() else {
+        return;
+    };
+    let counter = clock.frame_counter().max(0);
+    let max_back = counter.min(32);
+    let mut earliest: Option<u64> = None;
+    for back in 0..=max_back {
+        let Some(timings) = clock.timings(counter - back) else {
+            continue;
+        };
+        if !timings.is_complete() || timings.result() != gtk4::gdk::FrameResult::Presented {
+            continue;
+        }
+        let presentation_time = timings.presentation_time();
+        if presentation_time <= 0 {
+            continue;
+        }
+        let presentation_time = presentation_time as u64;
+        if presentation_time >= awaiting.threshold_us
+            && presentation_time < awaiting.threshold_us + 200_000
+        {
+            earliest = Some(earliest.map_or(presentation_time, |old| old.min(presentation_time)));
+        }
+    }
+    let Some(presentation_time) = earliest else {
+        return;
+    };
+    let next_submit = advance_deadline(
+        awaiting.requested_deadline_us,
+        presentation_time,
+        state.last_presentation_us,
+        period_us,
+        refresh_interval_us as f64,
+    );
+    state.last_presentation_us = Some(presentation_time);
+    state.next_submit_us = Some(next_submit);
+    state.awaiting = None;
+    cancel_deadline_source(state);
+}
+
+fn request_presentation_tick(app_rc: &Rc<RefCell<App>>, period_us: f64, deadline_us: Option<f64>) {
+    let Some(window) = UI.with(|cell| cell.borrow().as_ref().map(|ui| ui.window.clone())) else {
+        return;
+    };
+    let app_rc_tick = app_rc.clone();
+    let id = window.add_tick_callback(move |_widget, _clock| {
+        PREVIEW_SCHED.with(|cell| {
+            cell.borrow_mut().pending_tick = None;
+        });
+        let (active, transition) = {
+            let app = app_rc_tick.borrow();
+            (
+                !app.quitting && app.window_visible && app.global.preview.enabled,
+                app.engine.transition_active(),
+            )
+        };
+        if !active || transition {
+            return glib::ControlFlow::Break;
+        }
+        let presented = present_pending_previews(&app_rc_tick);
+        let after = mono_us();
+        PREVIEW_SCHED.with(|cell| {
+            let mut state = cell.borrow_mut();
+            if presented {
+                state.awaiting = Some(AwaitingPresentation {
+                    threshold_us: after,
+                    requested_deadline_us: deadline_us.unwrap_or(after as f64),
+                });
+                let guard_us = 16_000f64.min(period_us * 0.25);
+                state.next_render_us = Some(after as f64 + guard_us);
             } else {
-                flag_tick.set(false);
-                tick_preview(&app_rc_tick);
-                glib::ControlFlow::Break
+                state.awaiting = None;
+                state.render_ready = false;
+                state.last_presentation_us = None;
+                state.next_submit_us = None;
+                state.next_render_us = Some(after as f64 + period_us);
             }
         });
+        glib::ControlFlow::Break
+    });
+    PREVIEW_SCHED.with(|cell| {
+        cell.borrow_mut().pending_tick = Some(id);
+    });
+}
+
+fn schedule_deadline_wakeup(app_rc: &Rc<RefCell<App>>, deadline_us: f64) {
+    let has_source = PREVIEW_SCHED.with(|cell| cell.borrow().deadline_source.is_some());
+    if has_source {
+        return;
     }
-    true
+    let now_us = mono_us() as f64;
+    let delay_us = (deadline_us - now_us).max(0.0);
+    let delay_ms = (delay_us / 1000.0).ceil().max(1.0) as u64;
+    let app_rc_timer = app_rc.clone();
+    let source = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+        PREVIEW_SCHED.with(|cell| {
+            cell.borrow_mut().deadline_source = None;
+        });
+        sync_preview_frame_clock(&app_rc_timer);
+    });
+    PREVIEW_SCHED.with(|cell| {
+        cell.borrow_mut().deadline_source = Some(source);
+    });
+}
+
+fn ensure_transition_preview_tick(app_rc: &Rc<RefCell<App>>) {
+    UI.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let Some(ui) = cell.as_mut() else {
+            return;
+        };
+        if ui.preview_tick_id.is_some() {
+            return;
+        }
+        let app_rc_tick = app_rc.clone();
+        let id = ui.window.add_tick_callback(move |_widget, _clock| {
+            let active = {
+                let app = app_rc_tick.borrow();
+                !app.quitting
+                    && app.window_visible
+                    && app.global.preview.enabled
+                    && app.engine.transition_active()
+            };
+            if active {
+                tick_preview(&app_rc_tick, true);
+            }
+            glib::ControlFlow::Continue
+        });
+        ui.preview_tick_id = Some(id);
+    });
+}
+
+/// Steady-state Preview and Program frames are rendered ahead of their
+/// presentation deadline and then published from a lightweight one-shot
+/// frame-clock tick, so composition and DMA-BUF export never consume the
+/// commit budget of the refresh they are meant for. The deadline grid advances
+/// by the configured period and shifts only after a late presentation, while
+/// Transitions present immediately on every compositor frame.
+pub fn sync_preview_frame_clock(app_rc: &Rc<RefCell<App>>) {
+    let (desired, transition, fps) = {
+        let app = app_rc.borrow();
+        (
+            !app.quitting && app.window_visible && app.global.preview.enabled,
+            app.engine.transition_active(),
+            app.global.preview.clamped().fps,
+        )
+    };
+    if !desired {
+        reset_steady_preview();
+        UI.with(|cell| {
+            if let Some(ui) = cell.borrow_mut().as_mut() {
+                if let Some(id) = ui.preview_tick_id.take() {
+                    id.remove();
+                }
+                ui.pending_preview_texture = None;
+                ui.pending_program_texture = None;
+                ui.preview_busy_retry = false;
+                ui.program_busy_retry = false;
+            }
+        });
+        return;
+    }
+    if transition {
+        let (pending, deadline) = PREVIEW_SCHED.with(|cell| {
+            let mut state = cell.borrow_mut();
+            cancel_deadline_source(&mut state);
+            state.next_render_us = None;
+            state.render_ready = false;
+            state.next_submit_us = None;
+            state.awaiting = None;
+            state.last_presentation_us = None;
+            state.in_transition = true;
+            (state.pending_tick.take(), None::<glib::SourceId>)
+        });
+        if let Some(id) = pending {
+            id.remove();
+        }
+        if let Some(source) = deadline {
+            source.remove();
+        }
+        UI.with(|cell| {
+            if let Some(ui) = cell.borrow_mut().as_mut() {
+                ui.pending_preview_texture = None;
+                ui.pending_program_texture = None;
+            }
+        });
+        ensure_transition_preview_tick(app_rc);
+        return;
+    }
+    PREVIEW_SCHED.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.in_transition {
+            state.in_transition = false;
+            state.next_render_us = None;
+            state.render_ready = false;
+            state.next_submit_us = None;
+            state.awaiting = None;
+            state.last_presentation_us = None;
+            cancel_deadline_source(&mut state);
+        }
+    });
+    UI.with(|cell| {
+        if let Some(ui) = cell.borrow_mut().as_mut() {
+            if let Some(id) = ui.preview_tick_id.take() {
+                id.remove();
+            }
+        }
+    });
+    let Some(window) = UI.with(|cell| cell.borrow().as_ref().map(|ui| ui.window.clone())) else {
+        return;
+    };
+    let clock = window.frame_clock();
+    let refresh_interval_us = clock
+        .as_ref()
+        .map(|c| c.refresh_info(0).0)
+        .filter(|&v| v > 0)
+        .unwrap_or(16_667) as u64;
+    let period_us = preview_period_us(fps, refresh_interval_us);
+    let now_us = mono_us();
+    PREVIEW_SCHED.with(|cell| {
+        let mut state = cell.borrow_mut();
+        resolve_awaiting_presentation(&mut state, &window, period_us, refresh_interval_us);
+        if let Some(awaiting) = state.awaiting.as_ref() {
+            if now_us > awaiting.threshold_us + 200_000 {
+                state.awaiting = None;
+                state.last_presentation_us = None;
+                state.next_submit_us = None;
+                state.next_render_us = Some(now_us as f64);
+            }
+        }
+        if state.next_render_us.is_none()
+            && !state.render_ready
+            && state.next_submit_us.is_none()
+            && state.awaiting.is_none()
+            && !state.in_transition
+        {
+            state.next_render_us = Some(now_us as f64);
+        }
+    });
+
+    let render_due = PREVIEW_SCHED.with(|cell| {
+        let state = cell.borrow();
+        !state.render_ready
+            && state.pending_tick.is_none()
+            && state
+                .next_render_us
+                .is_some_and(|deadline| now_us as f64 >= deadline)
+    });
+    if render_due {
+        let deadline_hint = PREVIEW_SCHED.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.next_render_us = None;
+            state.next_submit_us
+        });
+        let outcome = render_preview_textures(app_rc);
+        match outcome {
+            PreviewRenderOutcome::Ready => {
+                PREVIEW_SCHED.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    state.render_ready = true;
+                    state.next_render_us = None;
+                    if state.next_submit_us.is_none() && state.awaiting.is_none() {
+                        state.next_submit_us = Some(deadline_hint.unwrap_or(now_us as f64));
+                    }
+                });
+            }
+            PreviewRenderOutcome::NoChange => {
+                PREVIEW_SCHED.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    state.render_ready = false;
+                    state.next_render_us = Some(now_us as f64 + period_us);
+                    state.next_submit_us = None;
+                    state.last_presentation_us = None;
+                    state.awaiting = None;
+                });
+            }
+            PreviewRenderOutcome::Retry => {
+                PREVIEW_SCHED.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    state.next_render_us = Some(now_us as f64 + 4_000.0);
+                });
+            }
+        }
+    }
+
+    let (pending, ready, due, deadline) = PREVIEW_SCHED.with(|cell| {
+        let state = cell.borrow();
+        (
+            state.pending_tick.is_some() || state.awaiting.is_some(),
+            state.render_ready && state.next_render_us.is_none(),
+            state
+                .next_submit_us
+                .is_some_and(|deadline| now_us as f64 >= deadline),
+            state.next_submit_us,
+        )
+    });
+    if pending || !ready {
+        return;
+    }
+    if due {
+        let deadline_us = deadline.unwrap_or(now_us as f64);
+        PREVIEW_SCHED.with(|cell| {
+            let mut state = cell.borrow_mut();
+            cancel_deadline_source(&mut state);
+            state.next_submit_us = None;
+            state.render_ready = false;
+        });
+        request_presentation_tick(app_rc, period_us, Some(deadline_us));
+    } else if let Some(deadline) = deadline {
+        schedule_deadline_wakeup(app_rc, deadline);
+    }
 }
 
 pub(crate) struct DmabufRelease {
@@ -87,12 +443,11 @@ impl DmabufRelease {
     }
 }
 
-pub(crate) fn present_dmabuf_picture(
+fn build_dmabuf_texture(
     display: &gtk4::gdk::Display,
     formats: &gtk4::gdk::DmabufFormats,
-    picture: &gtk4::Picture,
     export: ExportedPreview,
-) -> Result<(), ()> {
+) -> Result<gtk4::gdk::Texture, ()> {
     if !formats.contains(export.fourcc(), export.modifier()) {
         return Err(());
     }
@@ -116,12 +471,8 @@ pub(crate) fn present_dmabuf_picture(
     // the ring slot when GTK drops the texture, and is idempotent on failure.
     let builder = unsafe { builder.set_fd(0, parts.fd) };
     let release_for_texture = release.clone();
-    let texture = unsafe { builder.build_with_release_func(move || release_for_texture.release()) };
-    match texture {
-        Ok(texture) => {
-            picture.set_paintable(Some(&texture));
-            Ok(())
-        }
+    match unsafe { builder.build_with_release_func(move || release_for_texture.release()) } {
+        Ok(texture) => Ok(texture.upcast()),
         Err(_) => {
             release.release();
             Err(())
@@ -129,7 +480,18 @@ pub(crate) fn present_dmabuf_picture(
     }
 }
 
-pub(crate) fn set_memory_picture(picture: &gtk4::Picture, data: Vec<u8>, w: u32, h: u32) {
+pub(crate) fn present_dmabuf_picture(
+    display: &gtk4::gdk::Display,
+    formats: &gtk4::gdk::DmabufFormats,
+    picture: &gtk4::Picture,
+    export: ExportedPreview,
+) -> Result<(), ()> {
+    let texture = build_dmabuf_texture(display, formats, export)?;
+    picture.set_paintable(Some(&texture));
+    Ok(())
+}
+
+fn build_memory_texture(data: Vec<u8>, w: u32, h: u32) -> gtk4::gdk::Texture {
     let bytes = glib::Bytes::from_owned(data);
     let tex = gtk4::gdk::MemoryTexture::new(
         w as i32,
@@ -138,13 +500,217 @@ pub(crate) fn set_memory_picture(picture: &gtk4::Picture, data: Vec<u8>, w: u32,
         &bytes,
         (w * 4) as usize,
     );
+    tex.upcast()
+}
+
+pub(crate) fn set_memory_picture(picture: &gtk4::Picture, data: Vec<u8>, w: u32, h: u32) {
+    let tex = build_memory_texture(data, w, h);
     picture.set_paintable(Some(&tex));
 }
 
-pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
+enum PreviewRenderOutcome {
+    Ready,
+    NoChange,
+    Retry,
+}
+
+/// Renders the next steady-state Preview/Program frame and keeps the resulting
+/// textures until the presentation deadline. Rendering early leaves enough
+/// slack between compositor refreshes for scene composition and DMA-BUF export
+/// to finish before the short presentation callback taxes the frame budget.
+fn render_preview_textures(app_rc: &Rc<RefCell<App>>) -> PreviewRenderOutcome {
     let ui_opt = take_ui();
     let Some(mut ui) = ui_opt else {
-        return;
+        return PreviewRenderOutcome::NoChange;
+    };
+    let (visible, enabled, studio) = {
+        let app = app_rc.borrow();
+        (
+            app.window_visible,
+            app.global.preview.enabled,
+            app.profile.studio_mode,
+        )
+    };
+    if !visible || !enabled {
+        ui.pending_preview_texture = None;
+        ui.pending_program_texture = None;
+        put_ui(ui);
+        return PreviewRenderOutcome::NoChange;
+    }
+    if !studio {
+        ui.program_busy_retry = false;
+        ui.pending_program_texture = None;
+    }
+    let changed = {
+        let mut app = app_rc.borrow_mut();
+        app.engine.render_previews(studio)
+    };
+    if !changed && !ui.preview_busy_retry && !(studio && ui.program_busy_retry) {
+        ui.pending_preview_texture = None;
+        ui.pending_program_texture = None;
+        put_ui(ui);
+        return PreviewRenderOutcome::NoChange;
+    }
+
+    let present_preview = ui.preview_busy_retry || changed;
+    let present_program = studio && (ui.program_busy_retry || changed);
+
+    let display = gtk4::prelude::WidgetExt::display(&ui.window);
+    if !ui.dmabuf_disabled && ui.dmabuf_formats.is_none() {
+        ui.dmabuf_formats = Some(display.dmabuf_formats());
+    }
+    let mut dmabuf_failed = false;
+    let mut preview_ready = false;
+    let mut program_ready = false;
+    let mut fallback_preview = ui.dmabuf_disabled && present_preview;
+    let mut fallback_program = ui.dmabuf_disabled && present_program;
+    let mut retry = false;
+
+    if !ui.dmabuf_disabled && (present_preview || present_program) {
+        let formats = ui
+            .dmabuf_formats
+            .as_ref()
+            .expect("dmabuf formats cached above")
+            .clone();
+        let mut app = app_rc.borrow_mut();
+        if present_preview {
+            match app.engine.export_preview_dmabuf() {
+                Ok(export) => match build_dmabuf_texture(&display, &formats, export) {
+                    Ok(texture) => {
+                        ui.pending_preview_texture = Some(texture);
+                        ui.preview_busy_retry = false;
+                        preview_ready = true;
+                    }
+                    Err(()) => {
+                        dmabuf_failed = true;
+                        fallback_preview = true;
+                        ui.preview_busy_retry = false;
+                    }
+                },
+                Err(PreviewExportError::Busy) => {
+                    ui.preview_busy_retry = true;
+                    retry = true;
+                }
+                Err(PreviewExportError::Unavailable) => {
+                    dmabuf_failed = true;
+                    fallback_preview = true;
+                    ui.preview_busy_retry = false;
+                }
+            }
+        }
+        if present_program {
+            match app.engine.export_program_preview_dmabuf() {
+                Ok(export) => match build_dmabuf_texture(&display, &formats, export) {
+                    Ok(texture) => {
+                        ui.pending_program_texture = Some(texture);
+                        ui.program_busy_retry = false;
+                        program_ready = true;
+                    }
+                    Err(()) => {
+                        dmabuf_failed = true;
+                        fallback_program = true;
+                        ui.program_busy_retry = false;
+                    }
+                },
+                Err(PreviewExportError::Busy) => {
+                    ui.program_busy_retry = true;
+                    retry = true;
+                }
+                Err(PreviewExportError::Unavailable) => {
+                    dmabuf_failed = true;
+                    fallback_program = true;
+                    ui.program_busy_retry = false;
+                }
+            }
+        }
+    }
+    if dmabuf_failed {
+        ui.dmabuf_disabled = true;
+        ui.preview_busy_retry = false;
+        ui.program_busy_retry = false;
+        if present_preview && !preview_ready {
+            fallback_preview = true;
+        }
+        if present_program && !program_ready {
+            fallback_program = true;
+        }
+        if !ui.dmabuf_warned {
+            ui.dmabuf_warned = true;
+            log::warn!("DMA-BUF preview presentation unavailable; falling back to CPU readback");
+        }
+    }
+    if fallback_preview || fallback_program {
+        let mut app = app_rc.borrow_mut();
+        if fallback_preview {
+            if let Some((data, w, h)) = app.engine.read_preview() {
+                ui.pending_preview_texture = Some(build_memory_texture(data, w, h));
+                preview_ready = true;
+            }
+        }
+        if fallback_program {
+            if let Some((data, w, h)) = app.engine.read_program_preview() {
+                ui.pending_program_texture = Some(build_memory_texture(data, w, h));
+                program_ready = true;
+            }
+        }
+    }
+    if retry && !preview_ready && !program_ready {
+        ui.pending_preview_texture = None;
+        ui.pending_program_texture = None;
+        put_ui(ui);
+        return PreviewRenderOutcome::Retry;
+    }
+    let ready = (present_preview && preview_ready) || (present_program && program_ready);
+    put_ui(ui);
+    if ready {
+        PreviewRenderOutcome::Ready
+    } else {
+        PreviewRenderOutcome::NoChange
+    }
+}
+
+fn present_pending_previews(app_rc: &Rc<RefCell<App>>) -> bool {
+    let ui_opt = take_ui();
+    let Some(mut ui) = ui_opt else {
+        return false;
+    };
+    let (visible, enabled, studio) = {
+        let app = app_rc.borrow();
+        (
+            app.window_visible,
+            app.global.preview.enabled,
+            app.profile.studio_mode,
+        )
+    };
+    if !visible || !enabled {
+        ui.pending_preview_texture = None;
+        ui.pending_program_texture = None;
+        put_ui(ui);
+        return false;
+    }
+    let preview = ui.pending_preview_texture.take();
+    let program = ui.pending_program_texture.take();
+    if preview.is_none() && (!studio || program.is_none()) {
+        put_ui(ui);
+        return false;
+    }
+    if let Some(texture) = preview {
+        ui.preview_picture.set_paintable(Some(&texture));
+    }
+    if studio {
+        if let Some(texture) = program {
+            ui.program_picture.set_paintable(Some(&texture));
+        }
+    }
+    ui.window.queue_draw();
+    put_ui(ui);
+    true
+}
+
+fn tick_preview(app_rc: &Rc<RefCell<App>>, render: bool) -> bool {
+    let ui_opt = take_ui();
+    let Some(mut ui) = ui_opt else {
+        return false;
     };
     let (visible, enabled, studio) = {
         let app = app_rc.borrow();
@@ -156,59 +722,99 @@ pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
     };
     if !visible || !enabled {
         put_ui(ui);
-        return;
+        return false;
     }
-    let changed = {
+    if !studio {
+        ui.program_busy_retry = false;
+    }
+    let changed = if render {
         let mut app = app_rc.borrow_mut();
         app.engine.render_previews(studio)
+    } else {
+        false
     };
-    if !changed {
+    if !changed && !ui.preview_busy_retry && !(studio && ui.program_busy_retry) {
         put_ui(ui);
-        return;
+        return false;
     }
 
-    let display = gtk4::prelude::WidgetExt::display(&ui.window);
-    let formats = display.dmabuf_formats();
-    let mut dmabuf_failed = false;
-    let mut fallback_preview = ui.dmabuf_disabled;
-    let mut fallback_program = ui.dmabuf_disabled && studio;
+    let present_preview = ui.preview_busy_retry || changed;
+    let present_program = studio && (ui.program_busy_retry || changed);
 
-    if !ui.dmabuf_disabled {
+    let display = gtk4::prelude::WidgetExt::display(&ui.window);
+    if !ui.dmabuf_disabled && ui.dmabuf_formats.is_none() {
+        ui.dmabuf_formats = Some(display.dmabuf_formats());
+    }
+    let mut dmabuf_failed = false;
+    let mut preview_presented = false;
+    let mut program_presented = false;
+    let mut fallback_preview = ui.dmabuf_disabled && present_preview;
+    let mut fallback_program = ui.dmabuf_disabled && present_program;
+
+    if !ui.dmabuf_disabled && (present_preview || present_program) {
+        let formats = ui
+            .dmabuf_formats
+            .as_ref()
+            .expect("dmabuf formats cached above")
+            .clone();
         let mut app = app_rc.borrow_mut();
-        match app.engine.export_preview_dmabuf() {
-            Ok(export) => {
-                if present_dmabuf_picture(&display, &formats, &ui.preview_picture, export).is_err()
-                {
-                    dmabuf_failed = true;
-                    fallback_preview = true;
-                }
-            }
-            Err(PreviewExportError::Busy) => fallback_preview = true,
-            Err(PreviewExportError::Unavailable) => {
-                dmabuf_failed = true;
-                fallback_preview = true;
-            }
-        }
-        if studio {
-            match app.engine.export_program_preview_dmabuf() {
+        if present_preview {
+            match app.engine.export_preview_dmabuf() {
                 Ok(export) => {
-                    if present_dmabuf_picture(&display, &formats, &ui.program_picture, export)
-                        .is_err()
-                    {
-                        dmabuf_failed = true;
-                        fallback_program = true;
+                    match present_dmabuf_picture(&display, &formats, &ui.preview_picture, export) {
+                        Ok(()) => {
+                            ui.preview_busy_retry = false;
+                            preview_presented = true;
+                        }
+                        Err(()) => {
+                            dmabuf_failed = true;
+                            fallback_preview = true;
+                            ui.preview_busy_retry = false;
+                        }
                     }
                 }
-                Err(PreviewExportError::Busy) => fallback_program = true,
+                Err(PreviewExportError::Busy) => ui.preview_busy_retry = true,
+                Err(PreviewExportError::Unavailable) => {
+                    dmabuf_failed = true;
+                    fallback_preview = true;
+                    ui.preview_busy_retry = false;
+                }
+            }
+        }
+        if present_program {
+            match app.engine.export_program_preview_dmabuf() {
+                Ok(export) => {
+                    match present_dmabuf_picture(&display, &formats, &ui.program_picture, export) {
+                        Ok(()) => {
+                            ui.program_busy_retry = false;
+                            program_presented = true;
+                        }
+                        Err(()) => {
+                            dmabuf_failed = true;
+                            fallback_program = true;
+                            ui.program_busy_retry = false;
+                        }
+                    }
+                }
+                Err(PreviewExportError::Busy) => ui.program_busy_retry = true,
                 Err(PreviewExportError::Unavailable) => {
                     dmabuf_failed = true;
                     fallback_program = true;
+                    ui.program_busy_retry = false;
                 }
             }
         }
     }
     if dmabuf_failed {
         ui.dmabuf_disabled = true;
+        ui.preview_busy_retry = false;
+        ui.program_busy_retry = false;
+        if present_preview && !preview_presented {
+            fallback_preview = true;
+        }
+        if present_program && !program_presented {
+            fallback_program = true;
+        }
         if !ui.dmabuf_warned {
             ui.dmabuf_warned = true;
             log::warn!("DMA-BUF preview presentation unavailable; falling back to CPU readback");
@@ -227,7 +833,12 @@ pub fn tick_preview(app_rc: &Rc<RefCell<App>>) {
             }
         }
     }
+    // Keep the main window frame cycle painting the new picture so GTK
+    // commits it in the same compositor frame instead of occasionally
+    // deferring the paint by an extra refresh.
+    ui.window.queue_draw();
     put_ui(ui);
+    true
 }
 
 pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
@@ -448,29 +1059,43 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     let rec_active = rec_paused.is_some();
     let stream_active = stream_reconnecting.is_some();
     if rec_active {
-        ui.record_button.set_label("Stop");
+        if ui.record_button.label().as_deref() != Some("Stop") {
+            ui.record_button.set_label("Stop");
+        }
         if !ui.record_button.has_css_class("destructive-action") {
             ui.record_button.add_css_class("destructive-action");
         }
-        ui.pause_button.set_visible(true);
-        ui.pause_button
-            .set_icon_name(if rec_paused.unwrap_or(false) {
-                "media-playback-start-symbolic"
-            } else {
-                "media-playback-pause-symbolic"
-            });
+        if !ui.pause_button.is_visible() {
+            ui.pause_button.set_visible(true);
+        }
+        let pause_icon = if rec_paused.unwrap_or(false) {
+            "media-playback-start-symbolic"
+        } else {
+            "media-playback-pause-symbolic"
+        };
+        if ui.pause_button.icon_name().as_deref() != Some(pause_icon) {
+            ui.pause_button.set_icon_name(pause_icon);
+        }
     } else {
-        ui.record_button.set_label("Record");
+        if ui.record_button.label().as_deref() != Some("Record") {
+            ui.record_button.set_label("Record");
+        }
         ui.record_button.remove_css_class("destructive-action");
-        ui.pause_button.set_visible(false);
+        if ui.pause_button.is_visible() {
+            ui.pause_button.set_visible(false);
+        }
     }
     if stream_active {
-        ui.stream_button.set_label("Stop Stream");
+        if ui.stream_button.label().as_deref() != Some("Stop Stream") {
+            ui.stream_button.set_label("Stop Stream");
+        }
         if !ui.stream_button.has_css_class("destructive-action") {
             ui.stream_button.add_css_class("destructive-action");
         }
     } else {
-        ui.stream_button.set_label("Stream");
+        if ui.stream_button.label().as_deref() != Some("Stream") {
+            ui.stream_button.set_label("Stream");
+        }
         ui.stream_button.remove_css_class("destructive-action");
     }
     let primary_mode = if rec_active {
@@ -503,7 +1128,9 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
                 rec_elapsed,
             ));
     }
-    ui.status_streaming.set_visible(stream_active);
+    if ui.status_streaming.root.is_visible() != stream_active {
+        ui.status_streaming.set_visible(stream_active);
+    }
     if let Some(reconnecting) = stream_reconnecting {
         ui.status_streaming.set_icon(if reconnecting {
             "network-offline-symbolic"
@@ -643,12 +1270,6 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         }
     }
 
-    // Slow tick: window title etc.
-    if now.duration_since(ui.last_slow_tick) >= Duration::from_millis(500) {
-        ui.last_slow_tick = now;
-        ui.monitor_refresh_mhz = monitor_refresh_rate_mhz(&ui.window);
-    }
-
     put_ui(ui);
 }
 
@@ -668,5 +1289,42 @@ pub(crate) fn redraw_mixer_vus(ui: &Ui) {
             }
             child = widget.next_sibling();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_ms(d: Duration, expected: f64) {
+        assert!((d.as_secs_f64() * 1000.0 - expected).abs() < 0.01);
+    }
+
+    #[test]
+    fn preview_period_uses_configured_fps() {
+        approx_ms(preview_period(30), 1000.0 / 30.0);
+        approx_ms(preview_period(60), 1000.0 / 60.0);
+        approx_ms(preview_period(120), 1000.0 / 120.0);
+        approx_ms(preview_period(240), 1000.0 / 240.0);
+        approx_ms(preview_period(0), 1000.0);
+    }
+
+    #[test]
+    fn preview_period_is_capped_to_refresh_interval() {
+        assert!((preview_period_us(15, 16_667) - 66_666.666).abs() < 1.0);
+        assert!((preview_period_us(30, 16_667) - 33_333.333).abs() < 1.0);
+        assert_eq!(preview_period_us(240, 16_667), 16_667.0);
+        assert_eq!(preview_period_us(240, 6_944), 6_944.0);
+    }
+
+    #[test]
+    fn advance_deadline_preserves_configured_period() {
+        let refresh = 16_667.0;
+        let period = preview_period_us(15, 16_667);
+        let deadline = 1_000_000.0;
+        let first = advance_deadline(deadline, 2_000_000, None, period, refresh);
+        assert!((first - (2_000_000.0 + period - refresh + 5_000.0)).abs() < 0.01);
+        let next = advance_deadline(deadline, 2_000_000, Some(2_000_000), period, refresh);
+        assert!((next - (deadline + period)).abs() < 0.01);
     }
 }

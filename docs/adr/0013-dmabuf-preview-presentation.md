@@ -7,3 +7,5 @@ This amends ADR 0004. Considered alternatives were keeping the Cairo renderer wi
 Amended by ADR 0025: export flushes the EGL context with `glFlush` instead of blocking on `glFinish`, relying on DMA-BUF implicit synchronization, and the preview ring has six targets.
 
 Amended by ADR 0026: preview targets export as opaque `XB24/RGBX8` and are presented through `GtkGraphicsOffload` with device-pixel-aligned geometry so GTK can bypass GSK sampling; GSK and CPU readback remain automatic fallbacks.
+
+Amended by ADR 0042: steady-state frames are rendered and exported into `GdkTexture` handles ahead of a phase-locked presentation tick, `glFinish()` guarantees each DMA-BUF ring copy completes before GSK samples it, Preview/Program panes are plain `GtkPicture` widgets sampled through GSK GL (no `GtkGraphicsOffload`), Transitions present every compositor frame, a transient `Busy` ring export keeps the previous frame and retries without CPU readback, DMA-BUF formats are cached per session, and audio device polling runs on a background thread so it cannot stall preview updates.

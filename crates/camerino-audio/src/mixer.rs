@@ -6,7 +6,7 @@ use camerino_model::config::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -128,13 +128,22 @@ struct CaptureSpec {
     explicit: Option<String>,
 }
 
+struct DeviceSnapshot {
+    default_sink: Option<String>,
+    default_source: Option<String>,
+    source_names: Option<Vec<String>>,
+}
+
 pub struct AudioEngine {
     pub shared: Arc<MixerShared>,
     rings: HashMap<String, Arc<AudioRing>>,
     recorders: HashMap<String, (String, PulseRecorder)>,
     capture_specs: HashMap<String, CaptureSpec>,
     device_statuses: HashMap<String, String>,
-    last_device_poll: Option<Instant>,
+    device_poll_rx: Receiver<DeviceSnapshot>,
+    device_poll_wanted: Arc<AtomicBool>,
+    device_poll_stop: Arc<AtomicBool>,
+    device_poll_thread: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     pub real_default_sink: Option<String>,
@@ -157,13 +166,27 @@ impl AudioEngine {
             .name("camerino-mixer".to_string())
             .spawn(move || mixer_loop(thread_shared, thread_stop))
             .ok();
+        let (device_poll_tx, device_poll_rx) = mpsc::channel();
+        let device_poll_wanted = Arc::new(AtomicBool::new(false));
+        let device_poll_stop = Arc::new(AtomicBool::new(false));
+        let poll_thread = thread::Builder::new()
+            .name("camerino-audio-devices".to_string())
+            .spawn({
+                let wanted = Arc::clone(&device_poll_wanted);
+                let stop = Arc::clone(&device_poll_stop);
+                move || device_poll_loop(device_poll_tx, wanted, stop)
+            })
+            .ok();
         Self {
             shared,
             rings: HashMap::new(),
             recorders: HashMap::new(),
             capture_specs: HashMap::new(),
             device_statuses: HashMap::new(),
-            last_device_poll: None,
+            device_poll_rx,
+            device_poll_wanted,
+            device_poll_stop,
+            device_poll_thread: poll_thread,
             stop,
             thread: handle,
             real_default_sink: devices::default_sink(),
@@ -236,6 +259,8 @@ impl AudioEngine {
         }
 
         self.capture_specs = wanted_specs;
+        self.device_poll_wanted
+            .store(!self.capture_specs.is_empty(), Ordering::Relaxed);
 
         // Stop removed recorders and drop removed rings.
         let removed: Vec<String> = self
@@ -292,21 +317,23 @@ impl AudioEngine {
         self.device_statuses.get(channel_id).cloned()
     }
 
-    /// Re-resolves dynamic default devices and retries captures whose device
-    /// was unavailable. Throttled to run at most every two seconds.
+    /// Applies the latest device snapshot from the background poller and
+    /// retries captures whose device was unavailable. Never shells out on the
+    /// GTK main thread.
     pub fn poll_devices(&mut self) {
+        let mut latest = None;
+        while let Ok(snapshot) = self.device_poll_rx.try_recv() {
+            latest = Some(snapshot);
+        }
+        let Some(snapshot) = latest else {
+            return;
+        };
         if self.capture_specs.is_empty() {
             return;
         }
-        if self
-            .last_device_poll
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
-        {
-            return;
-        }
-        self.last_device_poll = Some(Instant::now());
-        self.refresh_defaults();
-        let available = devices::list_source_names();
+        self.real_default_sink = snapshot.default_sink;
+        self.real_default_source = snapshot.default_source;
+        let available = snapshot.source_names;
         let ids: Vec<String> = self.capture_specs.keys().cloned().collect();
         for id in ids {
             let Some(spec) = self.capture_specs.get(&id).cloned() else {
@@ -401,11 +428,20 @@ impl AudioEngine {
         self.shared.peaks.lock().unwrap().clone()
     }
 
+    fn stop_device_poller(&mut self) {
+        self.device_poll_stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.device_poll_thread.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        self.stop_device_poller();
         for (_, (_, rec)) in self.recorders.drain() {
             rec.stop();
         }
@@ -418,6 +454,27 @@ impl Drop for AudioEngine {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+        self.stop_device_poller();
+    }
+}
+
+fn device_poll_loop(tx: Sender<DeviceSnapshot>, wanted: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Acquire) {
+        thread::park_timeout(Duration::from_secs(2));
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if !wanted.load(Ordering::Relaxed) {
+            continue;
+        }
+        let snapshot = DeviceSnapshot {
+            default_sink: devices::default_sink(),
+            default_source: devices::default_source(),
+            source_names: devices::list_source_names(),
+        };
+        if tx.send(snapshot).is_err() {
+            break;
         }
     }
 }
