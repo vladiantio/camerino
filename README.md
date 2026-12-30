@@ -87,6 +87,7 @@ See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for every global and profile 
 Control the running instance over `$XDG_RUNTIME_DIR/camerino.sock`:
 
 - `camerino` — open or show the window.
+- `camerino service start|stop|status|restart|run` — manage the background service.
 - `camerino record [start|stop|toggle|pause|resume]`
 - `camerino stream [start|stop|toggle]`
 - `camerino scene <name|next|prev> [--cut]`

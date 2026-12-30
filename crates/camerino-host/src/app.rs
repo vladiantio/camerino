@@ -833,6 +833,7 @@ impl App {
             self.global.tray.headless,
         );
         serde_json::json!({
+            "pid": std::process::id(),
             "instance": if self.has_window && self.window_visible { "gui" } else { "background" },
             "started_headless": self.started_headless,
             "profile": self.profile_name,

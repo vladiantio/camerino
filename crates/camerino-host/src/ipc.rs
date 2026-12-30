@@ -124,11 +124,11 @@ pub fn is_running() -> bool {
     UnixStream::connect(socket_path()).is_ok()
 }
 
-pub fn spawn_headless_server() -> Result<(), String> {
+pub fn spawn_headless_server() -> Result<u32, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot locate executable: {e}"))?;
     let log_path = log_file_path();
     let mut cmd = Command::new(exe);
-    cmd.arg("__serve").arg("--headless");
+    cmd.arg("service").arg("run");
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
@@ -138,12 +138,14 @@ pub fn spawn_headless_server() -> Result<(), String> {
             Ok(())
         });
     }
-    cmd.spawn()
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to start Camerino background instance: {e}"))?;
+    let pid = child.id();
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         if is_running() {
-            return Ok(());
+            return Ok(pid);
         }
         thread::sleep(Duration::from_millis(40));
     }
@@ -151,6 +153,56 @@ pub fn spawn_headless_server() -> Result<(), String> {
         "Camerino background instance did not start (see {})",
         log_path.display()
     ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceStatus {
+    Running { pid: Option<u32> },
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceStart {
+    AlreadyRunning { pid: Option<u32> },
+    Started { pid: Option<u32> },
+}
+
+/// Current service state, based on a `status` request over the socket.
+pub fn service_status() -> ServiceStatus {
+    match send_request(&Request::Status) {
+        Ok(resp) if resp.ok => {
+            let pid = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("pid"))
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u32::try_from(p).ok());
+            ServiceStatus::Running { pid }
+        }
+        Ok(_) => {
+            if is_running() {
+                ServiceStatus::Running { pid: None }
+            } else {
+                ServiceStatus::Stopped
+            }
+        }
+        Err(_) => {
+            if is_running() {
+                ServiceStatus::Running { pid: None }
+            } else {
+                ServiceStatus::Stopped
+            }
+        }
+    }
+}
+
+/// Starts the headless background service if it is not running yet.
+pub fn start_service() -> Result<ServiceStart, String> {
+    if let ServiceStatus::Running { pid } = service_status() {
+        return Ok(ServiceStart::AlreadyRunning { pid });
+    }
+    let pid = spawn_headless_server()?;
+    Ok(ServiceStart::Started { pid: Some(pid) })
 }
 
 fn log_file_path() -> PathBuf {

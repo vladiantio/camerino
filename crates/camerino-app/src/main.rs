@@ -4,11 +4,24 @@ use camerino_host::ipc::{self, Request, Response};
 use camerino_model::config;
 use std::io::{IsTerminal, Write};
 
+const SERVICE_HELP: &str = "\
+Manage the Camerino service.
+
+Usage:
+  camerino service start              Start the service in the background
+  camerino service stop [--force]     Stop the service
+  camerino service status             Show whether the service is running
+  camerino service restart [--force]  Restart the service (reloads the configuration)
+  camerino service run                Run the service in the foreground
+  camerino service --help             Show this help
+";
+
 fn print_usage() {
     println!(
         "Camerino — lightweight capture, recording and streaming\n\n\
          Usage:\n  \
          camerino                         Open or show the Camerino window\n  \
+         camerino service <command>       start | stop | status | restart | run\n  \
          camerino record [action]         start | stop | toggle | pause | resume (default: toggle)\n  \
          camerino stream [action]         start | stop | toggle (default: toggle)\n  \
          camerino scene <name|next|prev> [--cut]\n  \
@@ -64,6 +77,7 @@ fn real_main() -> i32 {
             let headless = args.iter().any(|a| a == "--headless");
             wiring::run_server(!headless, headless)
         }
+        "service" => handle_service(&args[1..]),
         "show" => {
             if ipc::is_running() {
                 match ipc::send_request(&Request::Show) {
@@ -268,6 +282,150 @@ fn real_main() -> i32 {
     }
 }
 
+fn handle_service(args: &[String]) -> i32 {
+    let parts: Vec<&str> = args.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        [] => {
+            eprint!("{SERVICE_HELP}");
+            2
+        }
+        ["--help"] | ["-h"] => {
+            print!("{SERVICE_HELP}");
+            0
+        }
+        ["run"] => wiring::run_server(false, true),
+        ["start"] => cmd_service_start(),
+        ["stop"] => cmd_service_stop(false),
+        ["stop", "--force"] => cmd_service_stop(true),
+        ["status"] => cmd_service_status(),
+        ["restart"] => cmd_service_restart(false),
+        ["restart", "--force"] => cmd_service_restart(true),
+        ["stop", ..] => {
+            eprintln!("Usage: camerino service stop [--force]");
+            2
+        }
+        ["restart", ..] => {
+            eprintln!("Usage: camerino service restart [--force]");
+            2
+        }
+        ["start", ..] => {
+            eprintln!("Usage: camerino service start");
+            2
+        }
+        ["status", ..] => {
+            eprintln!("Usage: camerino service status");
+            2
+        }
+        ["run", ..] => {
+            eprintln!("Usage: camerino service run");
+            2
+        }
+        [other, ..] => {
+            eprintln!("Unknown service command '{other}'\n");
+            eprint!("{SERVICE_HELP}");
+            2
+        }
+    }
+}
+
+fn pid_suffix(pid: Option<u32>) -> String {
+    match pid {
+        Some(pid) => format!(" (pid {pid})"),
+        None => String::new(),
+    }
+}
+
+fn cmd_service_start() -> i32 {
+    match ipc::start_service() {
+        Ok(ipc::ServiceStart::AlreadyRunning { pid }) => {
+            println!("Camerino service is already running{}", pid_suffix(pid));
+            0
+        }
+        Ok(ipc::ServiceStart::Started { pid }) => {
+            println!("Camerino service started{}", pid_suffix(pid));
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn cmd_service_stop(force: bool) -> i32 {
+    if !ipc::is_running() {
+        println!("Camerino service is not running");
+        return 0;
+    }
+    match quit_flow(force) {
+        Ok(_) => {
+            if wait_for_stop() {
+                println!("Camerino service stopped");
+                0
+            } else {
+                eprintln!("Camerino service did not stop");
+                1
+            }
+        }
+        Err(code) => code,
+    }
+}
+
+fn cmd_service_status() -> i32 {
+    match ipc::service_status() {
+        ipc::ServiceStatus::Running { pid } => {
+            println!("running{}", pid_suffix(pid));
+            0
+        }
+        ipc::ServiceStatus::Stopped => {
+            println!("stopped");
+            1
+        }
+    }
+}
+
+fn cmd_service_restart(force: bool) -> i32 {
+    let was_running = ipc::is_running();
+    if was_running {
+        if let Err(code) = quit_flow(force) {
+            return code;
+        }
+        if !wait_for_stop() {
+            eprintln!("Camerino service did not stop");
+            return 1;
+        }
+    }
+    match ipc::start_service() {
+        Ok(ipc::ServiceStart::Started { pid }) => {
+            if was_running {
+                println!("Camerino service restarted{}", pid_suffix(pid));
+            } else {
+                println!("Camerino service started{}", pid_suffix(pid));
+            }
+            0
+        }
+        Ok(ipc::ServiceStart::AlreadyRunning { pid }) => {
+            println!("Camerino service is already running{}", pid_suffix(pid));
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn wait_for_stop() -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if !ipc::is_running() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    !ipc::is_running()
+}
+
 fn command_with_background(req: Request) -> i32 {
     match ipc::send_or_spawn(&req) {
         Ok(resp) => print_response(resp, false),
@@ -278,23 +436,28 @@ fn command_with_background(req: Request) -> i32 {
     }
 }
 
-fn quit_command(force: bool) -> i32 {
+/// Runs the quit flow, handling the terminal fallback prompt when the GUI
+/// window is unavailable. Returns the final successful response.
+fn quit_flow(force: bool) -> Result<Response, i32> {
     let first = match ipc::send_request(&Request::Quit { confirmed: force }) {
         Ok(resp) => resp,
         Err(e) => {
             eprintln!("{e}");
-            return 1;
+            return Err(1);
         }
     };
-    if first.ok || force {
-        return print_response(first, false);
+    if first.ok {
+        return Ok(first);
     }
-    if first.message.as_deref() != Some(camerino_host::app::WINDOW_UNAVAILABLE_ERROR) {
-        return print_response(first, false);
+    if force || first.message.as_deref() != Some(camerino_host::app::WINDOW_UNAVAILABLE_ERROR) {
+        if let Some(m) = first.message {
+            eprintln!("{m}");
+        }
+        return Err(1);
     }
     if !std::io::stdin().is_terminal() {
         eprintln!("Quit cancelled");
-        return 1;
+        return Err(1);
     }
     let data = first.data.as_ref();
     let recording = data
@@ -315,13 +478,26 @@ fn quit_command(force: bool) -> i32 {
         && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
     if !confirmed {
         eprintln!("Quit cancelled");
-        return 1;
+        return Err(1);
     }
     match ipc::send_request(&Request::Quit { confirmed: true }) {
-        Ok(resp) => print_response(resp, false),
+        Ok(resp) if resp.ok => Ok(resp),
+        Ok(resp) => {
+            if let Some(m) = resp.message {
+                eprintln!("{m}");
+            }
+            Err(1)
+        }
         Err(e) => {
             eprintln!("{e}");
-            1
+            Err(1)
         }
+    }
+}
+
+fn quit_command(force: bool) -> i32 {
+    match quit_flow(force) {
+        Ok(resp) => print_response(resp, false),
+        Err(code) => code,
     }
 }

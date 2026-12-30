@@ -228,3 +228,96 @@ fn quit_force_bypasses_confirmation() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("Camerino stopped"));
 }
+
+#[test]
+fn service_help_and_usage_errors() {
+    let env = TestEnv::new("service-help");
+    let output = env.run(&["service", "--help"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("camerino service start"));
+    assert!(stderr(&output).is_empty());
+
+    let output = env.run(&["service"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stdout(&output).is_empty());
+    assert!(stderr(&output).contains("Manage the Camerino service."));
+
+    let output = env.run(&["service", "bogus"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("Unknown service command 'bogus'"));
+
+    let output = env.run(&["service", "stop", "--bogus"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("Usage: camerino service stop [--force]"));
+
+    let output = env.run(&["service", "restart", "--bogus"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("Usage: camerino service restart [--force]"));
+}
+
+#[test]
+fn service_status_reports_stopped_and_running_with_pid() {
+    let env = TestEnv::new("service-status-stopped");
+    let output = env.run(&["service", "status"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "stopped\n");
+
+    let env = TestEnv::new("service-status-running");
+    let handle = spawn_fake_server(&env, |_| {
+        r#"{"ok":true,"message":"ok","data":{"pid":4242}}"#.to_string()
+    });
+    let output = env.run(&["service", "status"]);
+    let request = handle.join().unwrap();
+    assert_eq!(request, r#"{"cmd":"status"}"#);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "running (pid 4242)\n");
+}
+
+#[test]
+fn service_start_reports_already_running() {
+    let env = TestEnv::new("service-start-running");
+    let handle = spawn_fake_server(&env, |_| {
+        r#"{"ok":true,"message":"ok","data":{"pid":4242}}"#.to_string()
+    });
+    let output = env.run(&["service", "start"]);
+    let request = handle.join().unwrap();
+    assert_eq!(request, r#"{"cmd":"status"}"#);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "Camerino service is already running (pid 4242)\n"
+    );
+}
+
+#[test]
+fn service_stop_handles_not_running_and_force() {
+    let env = TestEnv::new("service-stop-not-running");
+    let output = env.run(&["service", "stop"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "Camerino service is not running\n");
+
+    let env = TestEnv::new("service-stop-force");
+    let handle = spawn_fake_server(&env, |_| {
+        r#"{"ok":true,"message":"Camerino stopped"}"#.to_string()
+    });
+    let output = env.run(&["service", "stop", "--force"]);
+    let request = handle.join().unwrap();
+    assert_eq!(request, r#"{"cmd":"quit","confirmed":true}"#);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "Camerino service stopped\n");
+}
+
+#[test]
+fn service_stop_and_restart_respect_cancelled_quit() {
+    for args in [&["service", "stop"][..], &["service", "restart"][..]] {
+        let env = TestEnv::new("service-stop-cancelled");
+        let handle = spawn_fake_server(&env, |_| {
+            r#"{"ok":false,"message":"Quit cancelled"}"#.to_string()
+        });
+        let output = env.run(args);
+        let request = handle.join().unwrap();
+        assert_eq!(request, r#"{"cmd":"quit","confirmed":false}"#);
+        assert_eq!(output.status.code(), Some(1), "args {args:?}");
+        assert!(stderr(&output).contains("Quit cancelled"));
+    }
+}
