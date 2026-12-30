@@ -316,23 +316,10 @@ fn collect_descendants(table: &[ProcEntry], root: u32) -> HashSet<u32> {
     descendants
 }
 
-fn is_browser_child(comm: &str) -> bool {
-    comm.starts_with("WPE") || comm.starts_with("WebKit")
-}
-
-fn is_measured_child(comm: &str) -> bool {
-    comm == "ffmpeg" || is_browser_child(comm)
-}
-
 fn measured_process_pids(table: &[ProcEntry]) -> HashSet<u32> {
     let self_pid = std::process::id();
-    let descendants = collect_descendants(table, self_pid);
-    let mut pids = HashSet::from([self_pid]);
-    for entry in table {
-        if descendants.contains(&entry.pid) && is_measured_child(&entry.comm) {
-            pids.insert(entry.pid);
-        }
-    }
+    let mut pids = collect_descendants(table, self_pid);
+    pids.insert(self_pid);
     pids
 }
 
@@ -342,7 +329,7 @@ fn cpu_ticks_from_table(table: &[ProcEntry]) -> Option<u64> {
     let descendants = collect_descendants(table, self_pid);
     let mut total = self_entry.ticks;
     for entry in table {
-        if descendants.contains(&entry.pid) && is_measured_child(&entry.comm) {
+        if descendants.contains(&entry.pid) {
             total = total.saturating_add(entry.ticks);
         }
     }
@@ -372,7 +359,7 @@ fn total_pss_mb_from_table(table: &[ProcEntry]) -> Option<u64> {
     let mut total_kb = read_process_pss_kb(self_pid)?;
     let descendants = collect_descendants(table, self_pid);
     for entry in table {
-        if descendants.contains(&entry.pid) && is_measured_child(&entry.comm) {
+        if descendants.contains(&entry.pid) {
             if let Some(kb) = read_process_pss_kb(entry.pid) {
                 total_kb = total_kb.saturating_add(kb);
             }
@@ -854,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn descendant_tree_and_child_classification_for_metrics() {
+    fn descendant_tree_collects_all_children_recursively() {
         let table = vec![
             ProcEntry {
                 pid: 10,
@@ -906,16 +893,10 @@ mod tests {
         assert!(descendants.contains(&14));
         assert!(descendants.contains(&15));
         assert!(!descendants.contains(&16));
-        assert!(is_measured_child("ffmpeg"));
-        assert!(is_measured_child("WPEWebProcess"));
-        assert!(is_measured_child("WPENetworkProce"));
-        assert!(is_measured_child("WebKitWebProces"));
-        assert!(!is_measured_child("pactl"));
-        assert!(!is_measured_child("camerino"));
     }
 
     #[test]
-    fn measured_process_pids_include_only_self_ffmpeg_and_browser_descendants() {
+    fn measured_process_pids_include_self_and_all_descendants() {
         let self_pid = std::process::id();
         let table = vec![
             ProcEntry {
@@ -956,7 +937,7 @@ mod tests {
             },
         ];
         let pids = measured_process_pids(&table);
-        assert_eq!(pids, HashSet::from([self_pid, 11, 12, 13]));
+        assert_eq!(pids, HashSet::from([self_pid, 11, 12, 13, 14]));
     }
 
     #[test]
@@ -1040,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_ticks_include_ffmpeg_and_browser_children_only() {
+    fn cpu_ticks_include_all_descendants() {
         let table = vec![
             ProcEntry {
                 pid: std::process::id(),
@@ -1072,8 +1053,14 @@ mod tests {
                 comm: "pactl".to_string(),
                 ticks: 7,
             },
+            ProcEntry {
+                pid: 15,
+                ppid: 999,
+                comm: "ffmpeg".to_string(),
+                ticks: 99,
+            },
         ];
-        assert_eq!(cpu_ticks_from_table(&table), Some(50 + 20 + 30 + 10));
+        assert_eq!(cpu_ticks_from_table(&table), Some(50 + 20 + 30 + 10 + 7));
     }
 
     #[test]

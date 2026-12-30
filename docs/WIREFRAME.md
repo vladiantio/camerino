@@ -298,7 +298,7 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   side when both Outputs are active; the primary slot keeps its width so Streaming never shifts.
 - Right: `FPS 59.9/60.0` (measured frames for active Outputs versus configured Canvas FPS;
   `FPS —/60.0` while idle), `GPU 3%` (NVML per-process SM utilization summed for Camerino plus
-  its `ffmpeg` and WPE WebKit children; hidden without a gap when unavailable), `VRAM 420 MB`
+  all its descendant processes; hidden without a gap when unavailable), `VRAM 420 MB`
   (NVML per-process dedicated GPU memory summed for those same processes; hidden without a gap
   when unavailable, `VRAM —` while pending), `CPU 3.4%` and `RAM 70 MB` (same processes);
   sampled at 1 Hz only while the window is visible.
