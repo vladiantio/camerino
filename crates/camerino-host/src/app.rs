@@ -1182,7 +1182,7 @@ impl App {
                     .unwrap_or(false);
                 let recording = self.engine.recording.is_some();
                 let streaming = self.engine.stream.is_some();
-                if confirmed || (!recording && !streaming) {
+                if confirmed {
                     self.shutdown();
                     Ok("Camerino stopped".to_string())
                 } else {

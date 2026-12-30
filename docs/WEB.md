@@ -30,7 +30,10 @@ The web interface uses plain HTTP; TLS termination is out of scope and can be pr
 
 - When `bind` is a loopback address (`127.0.0.0/8` or `::1`), no authentication is required.
 - When `bind` is non-loopback, API calls and `/preview.mjpeg` require a session. The token is stored in `~/.config/camerino/web-token` with `0600` permissions and generated automatically when needed; it is compared in constant time.
-- `POST /api/login` accepts `{"token":"..."}` as JSON and sets an in-memory session cookie (`HttpOnly`, `SameSite=Strict`, `Path=/`, 24 h lifetime, cleared on restart, logout or token regeneration). It is not marked `Secure` because the server is HTTP. Five failed attempts per minute per IP return `429`.
+- `POST /api/login` accepts `{"token":"...","remember":true|false}` as JSON (`remember` defaults to `false`). The login form shows a **Remember this session** checkbox, checked by default, and sends its value. It is not marked `Secure` because the server is HTTP. Five failed attempts per minute per IP return `429`.
+  - **Remembered session**: the random session id is persisted in `~/.config/camerino/web-sessions` (`0600`, atomic writes) so it survives Camerino restarts, and the cookie is `HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000` (~400 days). On authenticated use after 30 days without refresh, the session lifetime and cookie are renewed automatically; it stays valid until logout, token regeneration or ~400 days without use, and expired entries are pruned. The file is tied to a fingerprint of the web token, so changing the token externally also discards remembered sessions.
+  - **Unchecked**: an in-memory session with a 24 h server lifetime and a browser session cookie (no `Max-Age`, discarded when the browser closes); it is not written to disk and does not survive Camerino restarts.
+  - **Logout** removes only the current session (memory and persisted file if remembered) and clears the cookie; **Preferences → Web → Regenerate** changes the token and invalidates all sessions, remembered or not.
 - Every mutating POST requires `Content-Type: application/json`, `X-Camerino-Client: web` and, when present, a same-host `Origin`.
 
 The static SPA assets are public; they contain no secrets.
@@ -46,7 +49,7 @@ The SPA is served in English, is responsive/mobile-first and follows the system 
 - **Profile**: select and switch profiles (disabled and explained while Recording or Streaming is active).
 - **Show window**, **Quit Camerino** and, when authentication is required, **Logout**.
 
-Confirmations happen in-page: starting/stopping a Stream follows `confirm_stream_start`/`confirm_stream_stop` and Quit asks for confirmation while a Recording or Stream is active. Confirmed actions are sent directly and never open GTK dialogs or wait on them; a GTK confirmation already open makes the request fail with `A confirmation dialog is already open`. Volume/mute changes use the same live-apply, autosave and Undo behaviour as the GUI mixer; toggling Studio Mode persists in the Profile without an Undo Step like the header toggle; scene and Studio preview/Take/Cut actions are runtime navigation.
+Confirmations happen in-page: starting/stopping a Stream follows `confirm_stream_start`/`confirm_stream_stop` and **Quit Camerino** always asks for confirmation (mentioning active Recording/Stream consequences when applicable). Confirmed actions are sent directly and never open GTK dialogs or wait on them; a GTK confirmation already open makes the request fail with `A confirmation dialog is already open`. Volume/mute changes use the same live-apply, autosave and Undo behaviour as the GUI mixer; toggling Studio Mode persists in the Profile without an Undo Step like the header toggle; scene and Studio preview/Take/Cut actions are runtime navigation.
 
 ## Program preview pipeline
 
@@ -63,7 +66,7 @@ State is polled from `GET /api/state` about every 500 ms; mutations are JSON POS
 | `GET /` and `/assets/{app.js,app.css}` | Embedded Svelte SPA |
 | `GET /api/state` | Full state snapshot |
 | `GET /preview.mjpeg` | Program MJPEG stream |
-| `POST /api/login` | `{"token":"..."}` → session cookie |
+| `POST /api/login` | `{"token":"...","remember":false}` → session or 400-day remembered cookie |
 | `POST /api/logout` | Clear session cookie |
 | `POST /api/record` | `{"action":"start\|stop\|toggle\|pause\|resume"}` |
 | `POST /api/stream` | `{"action":"start\|stop\|toggle"}` (confirmed actions) |
@@ -75,7 +78,7 @@ State is polled from `GET /api/state` about every 500 ms; mutations are JSON POS
 | `POST /api/profile` | `{"name":"<profile>"}` |
 | `POST /api/audio/channel` | `{"id":"...","muted":true}` or `{"id":"...","volume":0.0-1.0}` |
 | `POST /api/show` | Present the GUI window |
-| `POST /api/quit` | `{"confirmed":true}`; without it returns `Quit confirmation required` while outputs are active |
+| `POST /api/quit` | `{"confirmed":true}`; without it always returns `Quit confirmation required` |
 
 Action responses use `{"ok":bool,"message":"...","data":...}` with HTTP 200 on success and 400 on action errors; 401/403/429 handle authentication and CSRF, and 503 means the viewer limit was reached.
 

@@ -2601,6 +2601,10 @@ pub fn web_token_path() -> PathBuf {
     config_dir().join("web-token")
 }
 
+pub fn web_sessions_path() -> PathBuf {
+    config_dir().join("web-sessions")
+}
+
 /// Persistent user data directory for the shared Browser session (cookies,
 /// localStorage, IndexedDB, service workers, cache).
 pub fn browser_data_dir() -> PathBuf {

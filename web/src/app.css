@@ -506,6 +506,26 @@ input[type='range'] {
   color: var(--muted);
 }
 
+.login-card label.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--text);
+  font-size: 0.92rem;
+  cursor: pointer;
+}
+
+.login-card label.checkbox input {
+  width: 1.05rem;
+  height: 1.05rem;
+  accent-color: var(--accent);
+}
+
+.login-card .hint {
+  margin-top: -0.3rem;
+  font-size: 0.8rem;
+}
+
 @media (max-width: 480px) {
   .shell {
     padding: 0.5rem;

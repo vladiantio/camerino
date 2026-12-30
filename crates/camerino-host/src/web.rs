@@ -1,5 +1,6 @@
 use crate::config::{self, WebConfig};
 use crate::ipc::Response;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -7,13 +8,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Request, Response as HttpResponse, Server, StatusCode};
 
 const INDEX_HTML: &[u8] = include_bytes!("../../../web/dist/index.html");
@@ -22,6 +23,9 @@ const APP_CSS: &[u8] = include_bytes!("../../../web/dist/assets/app.css");
 
 const SESSION_COOKIE: &str = "camerino_session";
 const SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const REMEMBER_TTL_SECS: u64 = 400 * 24 * 60 * 60;
+const REMEMBER_COOKIE_MAX_AGE: u64 = 400 * 24 * 60 * 60;
+const REMEMBER_REFRESH_SECS: u64 = 30 * 24 * 60 * 60;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_MAX_FAILURES: usize = 5;
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -94,10 +98,36 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[derive(Clone, Debug)]
+struct Session {
+    remembered: bool,
+    expires_at: u64,
+    last_refresh: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSession {
+    id: String,
+    expires_at: u64,
+    last_refresh: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSessions {
+    token_fingerprint: String,
+    sessions: Vec<StoredSession>,
+}
+
+enum SessionCheck {
+    Invalid,
+    Valid { refresh_cookie: Option<String> },
+}
+
 pub struct WebAuth {
     auth_required: bool,
     token: Mutex<String>,
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<String, Session>>,
+    store_path: Option<PathBuf>,
     failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
 }
 
@@ -107,12 +137,109 @@ enum LoginOutcome {
     RateLimited,
 }
 
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn token_fingerprint(token: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in token.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn session_cookie(session: &str, remember: bool) -> String {
+    if remember {
+        format!(
+            "{SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={REMEMBER_COOKIE_MAX_AGE}"
+        )
+    } else {
+        format!("{SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/")
+    }
+}
+
+fn clear_session_cookie() -> String {
+    format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+}
+
+fn write_sessions_file(path: &Path, payload: &StoredSessions) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    let data = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+        file.write_all(&data)
+            .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+        let _ = file.sync_all();
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, path).map_err(|e| format!("Cannot replace {}: {e}", path.display()))
+}
+
 impl WebAuth {
+    #[cfg(test)]
     fn new(auth_required: bool, token: String) -> Self {
         Self {
             auth_required,
             token: Mutex::new(token),
             sessions: Mutex::new(HashMap::new()),
+            store_path: None,
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn with_store(auth_required: bool, token: String, store_path: PathBuf) -> Self {
+        let mut sessions = HashMap::new();
+        match fs::read_to_string(&store_path) {
+            Ok(text) => match serde_json::from_str::<StoredSessions>(&text) {
+                Ok(stored) if stored.token_fingerprint == token_fingerprint(&token) => {
+                    let now = unix_secs();
+                    for entry in stored.sessions {
+                        if !entry.id.is_empty() && entry.expires_at > now {
+                            sessions.insert(
+                                entry.id,
+                                Session {
+                                    remembered: true,
+                                    expires_at: entry.expires_at,
+                                    last_refresh: entry.last_refresh,
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {
+                    log::info!("web sessions file does not match the current token; ignoring it")
+                }
+                Err(e) => log::warn!(
+                    "ignoring invalid web sessions file {}: {e}",
+                    store_path.display()
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!(
+                "cannot read web sessions file {}: {e}",
+                store_path.display()
+            ),
+        }
+        Self {
+            auth_required,
+            token: Mutex::new(token),
+            sessions: Mutex::new(sessions),
+            store_path: Some(store_path),
             failures: Mutex::new(HashMap::new()),
         }
     }
@@ -128,8 +255,35 @@ impl WebAuth {
     pub fn regenerate(&self) -> Result<String, String> {
         let token = regenerate_token_file()?;
         *self.token.lock().unwrap() = token.clone();
-        self.sessions.lock().unwrap().clear();
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.clear();
+            self.persist(&sessions);
+        }
         Ok(token)
+    }
+
+    fn persist(&self, sessions: &HashMap<String, Session>) {
+        let Some(path) = self.store_path.as_deref() else {
+            return;
+        };
+        let now = unix_secs();
+        let stored = sessions
+            .iter()
+            .filter(|(_, session)| session.remembered && session.expires_at > now)
+            .map(|(id, session)| StoredSession {
+                id: id.clone(),
+                expires_at: session.expires_at,
+                last_refresh: session.last_refresh,
+            })
+            .collect();
+        let payload = StoredSessions {
+            token_fingerprint: token_fingerprint(&self.token.lock().unwrap()),
+            sessions: stored,
+        };
+        if let Err(e) = write_sessions_file(path, &payload) {
+            log::warn!("cannot persist web sessions: {e}");
+        }
     }
 
     fn check_token(&self, candidate: &str) -> bool {
@@ -137,7 +291,7 @@ impl WebAuth {
         constant_time_eq(candidate.as_bytes(), token.as_bytes())
     }
 
-    fn login(&self, ip: IpAddr, candidate: &str) -> LoginOutcome {
+    fn login(&self, ip: IpAddr, candidate: &str, remember: bool) -> LoginOutcome {
         let now = Instant::now();
         {
             let mut failures = self.failures.lock().unwrap();
@@ -152,10 +306,27 @@ impl WebAuth {
             let Ok(session) = random_hex(32) else {
                 return LoginOutcome::Invalid;
             };
-            self.sessions
-                .lock()
-                .unwrap()
-                .insert(session.clone(), now + SESSION_TTL);
+            let now_secs = unix_secs();
+            let entry = if remember {
+                Session {
+                    remembered: true,
+                    expires_at: now_secs.saturating_add(REMEMBER_TTL_SECS),
+                    last_refresh: now_secs,
+                }
+            } else {
+                Session {
+                    remembered: false,
+                    expires_at: now_secs.saturating_add(SESSION_TTL.as_secs()),
+                    last_refresh: now_secs,
+                }
+            };
+            {
+                let mut sessions = self.sessions.lock().unwrap();
+                sessions.insert(session.clone(), entry);
+                if remember {
+                    self.persist(&sessions);
+                }
+            }
             LoginOutcome::LoggedIn(session)
         } else {
             let mut failures = self.failures.lock().unwrap();
@@ -165,21 +336,56 @@ impl WebAuth {
         }
     }
 
-    fn validate_session(&self, session: &str) -> bool {
-        let now = Instant::now();
+    fn validate_session(&self, session: &str) -> SessionCheck {
+        let now = unix_secs();
         let mut sessions = self.sessions.lock().unwrap();
-        sessions.retain(|_, expires| *expires > now);
-        sessions.contains_key(session)
+        let expired: Vec<String> = sessions
+            .iter()
+            .filter(|(_, entry)| entry.expires_at <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut removed_remembered = false;
+        for id in expired {
+            if sessions.remove(&id).is_some_and(|entry| entry.remembered) {
+                removed_remembered = true;
+            }
+        }
+        if removed_remembered {
+            self.persist(&sessions);
+        }
+        let Some(entry) = sessions.get_mut(session) else {
+            return SessionCheck::Invalid;
+        };
+        if entry.remembered && now >= entry.last_refresh.saturating_add(REMEMBER_REFRESH_SECS) {
+            entry.last_refresh = now;
+            entry.expires_at = now.saturating_add(REMEMBER_TTL_SECS);
+            self.persist(&sessions);
+            return SessionCheck::Valid {
+                refresh_cookie: Some(session_cookie(session, true)),
+            };
+        }
+        SessionCheck::Valid {
+            refresh_cookie: None,
+        }
     }
 
     fn logout(&self, session: &str) {
-        self.sessions.lock().unwrap().remove(session);
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(entry) = sessions.remove(session) {
+            if entry.remembered {
+                self.persist(&sessions);
+            }
+        }
     }
 }
 
 fn new_auth(config: &WebConfig) -> Result<Arc<WebAuth>, String> {
     let token = ensure_web_token()?;
-    Ok(Arc::new(WebAuth::new(!config.is_loopback(), token)))
+    Ok(Arc::new(WebAuth::with_store(
+        !config.is_loopback(),
+        token,
+        config::web_sessions_path(),
+    )))
 }
 
 #[derive(Clone)]
@@ -731,23 +937,32 @@ fn cookie_value(req: &Request, name: &str) -> Option<String> {
     None
 }
 
-fn auth_error(shared: &WebShared, req: &Request) -> Option<HttpResponse<Cursor<Vec<u8>>>> {
+fn auth_check(
+    shared: &WebShared,
+    req: &Request,
+) -> Result<Option<String>, HttpResponse<Cursor<Vec<u8>>>> {
     if !shared.auth.auth_required() {
-        return None;
+        return Ok(None);
     }
     let Some(session) = cookie_value(req, SESSION_COOKIE) else {
-        return Some(status_json(
+        return Err(status_json(
             401,
             &json!({"ok": false, "message": "Authentication required"}),
         ));
     };
-    if !shared.auth.validate_session(&session) {
-        return Some(status_json(
+    match shared.auth.validate_session(&session) {
+        SessionCheck::Valid { refresh_cookie } => Ok(refresh_cookie),
+        SessionCheck::Invalid => Err(status_json(
             401,
             &json!({"ok": false, "message": "Authentication required"}),
-        ));
+        )),
     }
-    None
+}
+
+fn add_cookie_header(response: &mut HttpResponse<Cursor<Vec<u8>>>, cookie: Option<&str>) {
+    if let Some(cookie) = cookie {
+        response.add_header(Header::from_bytes("Set-Cookie", cookie).unwrap());
+    }
 }
 
 fn validate_post_headers(req: &Request) -> Result<(), HttpResponse<Cursor<Vec<u8>>>> {
@@ -861,25 +1076,24 @@ fn handle_http(mut req: Request, shared: Arc<WebShared>) {
                     let _ = req.respond(HttpResponse::empty(StatusCode(204)));
                 }
                 "/api/state" => {
-                    if let Some(resp) = auth_error(&shared, &req) {
-                        let _ = req.respond(resp);
-                        return;
-                    }
-                    match send_command(&shared, WebCommand::State) {
-                        Ok(resp) if resp.ok => {
-                            let value = resp.data.unwrap_or_else(|| json!({}));
-                            let _ = req.respond(status_json(200, &value));
+                    let refresh_cookie = match auth_check(&shared, &req) {
+                        Ok(cookie) => cookie,
+                        Err(resp) => {
+                            let _ = req.respond(resp);
+                            return;
                         }
-                        Ok(resp) => {
-                            let value = serde_json::to_value(&resp)
-                                .unwrap_or_else(|_| json!({"ok": false}));
-                            let _ = req.respond(status_json(500, &value));
-                        }
-                        Err(e) => {
-                            let _ =
-                                req.respond(status_json(504, &json!({"ok": false, "message": e})));
-                        }
-                    }
+                    };
+                    let (status, value) = match send_command(&shared, WebCommand::State) {
+                        Ok(resp) if resp.ok => (200, resp.data.unwrap_or_else(|| json!({}))),
+                        Ok(resp) => (
+                            500,
+                            serde_json::to_value(&resp).unwrap_or_else(|_| json!({"ok": false})),
+                        ),
+                        Err(e) => (504, json!({"ok": false, "message": e})),
+                    };
+                    let mut response = status_json(status, &value);
+                    add_cookie_header(&mut response, refresh_cookie.as_deref());
+                    let _ = req.respond(response);
                 }
                 "/preview.mjpeg" => handle_mjpeg(req, shared),
                 _ => {
@@ -910,14 +1124,19 @@ fn handle_http(mut req: Request, shared: Arc<WebShared>) {
                     let _ = req.respond(resp);
                     return;
                 }
-                if let Some(resp) = auth_error(&shared, &req) {
-                    let _ = req.respond(resp);
-                    return;
-                }
+                let refresh_cookie = match auth_check(&shared, &req) {
+                    Ok(cookie) => cookie,
+                    Err(resp) => {
+                        let _ = req.respond(resp);
+                        return;
+                    }
+                };
                 let body = match read_body(&mut req) {
                     Ok(body) => body,
                     Err(e) => {
-                        let _ = req.respond(status_json(400, &json!({"ok": false, "message": e})));
+                        let mut response = status_json(400, &json!({"ok": false, "message": e}));
+                        add_cookie_header(&mut response, refresh_cookie.as_deref());
+                        let _ = req.respond(response);
                         return;
                     }
                 };
@@ -925,17 +1144,18 @@ fn handle_http(mut req: Request, shared: Arc<WebShared>) {
                     endpoint: path,
                     body,
                 };
-                match send_command(&shared, command) {
+                let (status, value) = match send_command(&shared, command) {
                     Ok(resp) => {
                         let status = if resp.ok { 200 } else { 400 };
                         let value =
                             serde_json::to_value(&resp).unwrap_or_else(|_| json!({"ok": false}));
-                        let _ = req.respond(status_json(status, &value));
+                        (status, value)
                     }
-                    Err(e) => {
-                        let _ = req.respond(status_json(504, &json!({"ok": false, "message": e})));
-                    }
-                }
+                    Err(e) => (504, json!({"ok": false, "message": e})),
+                };
+                let mut response = status_json(status, &value);
+                add_cookie_header(&mut response, refresh_cookie.as_deref());
+                let _ = req.respond(response);
             }
             _ => {
                 let _ = req.respond(text_response(
@@ -977,15 +1197,17 @@ fn handle_login(mut req: Request, shared: &Arc<WebShared>) {
         return;
     }
     let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let remember = body
+        .get("remember")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let ip = req
         .remote_addr()
         .map(|a| a.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    match shared.auth.login(ip, token) {
+    match shared.auth.login(ip, token, remember) {
         LoginOutcome::LoggedIn(session) => {
-            let cookie = format!(
-                "{SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
-            );
+            let cookie = session_cookie(&session, remember);
             let mut response = status_json(200, &json!({"ok": true, "message": "Logged in"}));
             response.add_header(Header::from_bytes("Set-Cookie", cookie).unwrap());
             let _ = req.respond(response);
@@ -1013,24 +1235,27 @@ fn handle_logout(req: Request, shared: &Arc<WebShared>) {
     if let Some(session) = cookie_value(&req, SESSION_COOKIE) {
         shared.auth.logout(&session);
     }
-    let cookie = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    let cookie = clear_session_cookie();
     let mut response = status_json(200, &json!({"ok": true, "message": "Logged out"}));
     response.add_header(Header::from_bytes("Set-Cookie", cookie).unwrap());
     let _ = req.respond(response);
 }
 
 fn handle_mjpeg(req: Request, shared: Arc<WebShared>) {
-    if let Some(resp) = auth_error(&shared, &req) {
-        let _ = req.respond(resp);
-        return;
-    }
+    let refresh_cookie = match auth_check(&shared, &req) {
+        Ok(cookie) => cookie,
+        Err(resp) => {
+            let _ = req.respond(resp);
+            return;
+        }
+    };
     match shared.register_viewer() {
         Ok(viewer) => {
             let guard = ViewerGuard {
                 shared: shared.clone(),
                 id: viewer.id,
             };
-            let headers = vec![
+            let mut headers = vec![
                 Header::from_bytes(
                     "Content-Type",
                     "multipart/x-mixed-replace; boundary=camerino",
@@ -1040,6 +1265,9 @@ fn handle_mjpeg(req: Request, shared: Arc<WebShared>) {
                 Header::from_bytes("Pragma", "no-cache").unwrap(),
                 Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
             ];
+            if let Some(cookie) = refresh_cookie {
+                headers.push(Header::from_bytes("Set-Cookie", cookie).unwrap());
+            }
             let reader = MjpegReader::new(viewer);
             let response = HttpResponse::new(StatusCode(200), headers, reader, None, None);
             let _ = req.respond(response);
@@ -1100,19 +1328,123 @@ mod tests {
         let auth = WebAuth::new(true, "secret-token".to_string());
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         for _ in 0..LOGIN_MAX_FAILURES {
-            assert!(matches!(auth.login(ip, "wrong"), LoginOutcome::Invalid));
+            assert!(matches!(
+                auth.login(ip, "wrong", false),
+                LoginOutcome::Invalid
+            ));
         }
         assert!(matches!(
-            auth.login(ip, "secret-token"),
+            auth.login(ip, "secret-token", false),
             LoginOutcome::RateLimited
         ));
         let other = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
-        let LoginOutcome::LoggedIn(session) = auth.login(other, "secret-token") else {
+        let LoginOutcome::LoggedIn(session) = auth.login(other, "secret-token", false) else {
             panic!("expected login");
         };
-        assert!(auth.validate_session(&session));
+        assert!(matches!(
+            auth.validate_session(&session),
+            SessionCheck::Valid { .. }
+        ));
         auth.logout(&session);
-        assert!(!auth.validate_session(&session));
+        assert!(matches!(
+            auth.validate_session(&session),
+            SessionCheck::Invalid
+        ));
+    }
+
+    fn temp_sessions_path(tag: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "camerino-web-sessions-{}-{tag}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn remembered_sessions_persist_across_restarts_and_logout() {
+        let path = temp_sessions_path("persist");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let auth = WebAuth::with_store(true, "secret-token".to_string(), path.clone());
+        let LoginOutcome::LoggedIn(session) = auth.login(ip, "secret-token", true) else {
+            panic!("expected login");
+        };
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let reloaded = WebAuth::with_store(true, "secret-token".to_string(), path.clone());
+        assert!(matches!(
+            reloaded.validate_session(&session),
+            SessionCheck::Valid { .. }
+        ));
+
+        let other = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let LoginOutcome::LoggedIn(second) = reloaded.login(other, "secret-token", true) else {
+            panic!("expected second login");
+        };
+        reloaded.logout(&session);
+        let after_logout = WebAuth::with_store(true, "secret-token".to_string(), path.clone());
+        assert!(matches!(
+            after_logout.validate_session(&session),
+            SessionCheck::Invalid
+        ));
+        assert!(matches!(
+            after_logout.validate_session(&second),
+            SessionCheck::Valid { .. }
+        ));
+
+        let changed = WebAuth::with_store(true, "different-token".to_string(), path.clone());
+        assert!(matches!(
+            changed.validate_session(&second),
+            SessionCheck::Invalid
+        ));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("tmp"));
+    }
+
+    #[test]
+    fn non_remembered_sessions_are_not_persisted() {
+        let path = temp_sessions_path("memory");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let auth = WebAuth::with_store(true, "secret-token".to_string(), path.clone());
+        let LoginOutcome::LoggedIn(session) = auth.login(ip, "secret-token", false) else {
+            panic!("expected login");
+        };
+        assert!(!path.exists());
+        let reloaded = WebAuth::with_store(true, "secret-token".to_string(), path.clone());
+        assert!(matches!(
+            reloaded.validate_session(&session),
+            SessionCheck::Invalid
+        ));
+    }
+
+    #[test]
+    fn remembered_session_refreshes_cookie_after_interval() {
+        let auth = WebAuth::new(true, "secret-token".to_string());
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let LoginOutcome::LoggedIn(session) = auth.login(ip, "secret-token", true) else {
+            panic!("expected login");
+        };
+        {
+            let mut sessions = auth.sessions.lock().unwrap();
+            let entry = sessions.get_mut(&session).unwrap();
+            entry.last_refresh = unix_secs() - REMEMBER_REFRESH_SECS - 1;
+        }
+        match auth.validate_session(&session) {
+            SessionCheck::Valid {
+                refresh_cookie: Some(cookie),
+            } => assert!(cookie.contains(&format!("Max-Age={REMEMBER_COOKIE_MAX_AGE}"))),
+            _ => panic!("expected refreshed remember cookie"),
+        }
+        assert!(matches!(
+            auth.validate_session(&session),
+            SessionCheck::Valid {
+                refresh_cookie: None
+            }
+        ));
     }
 
     #[test]
@@ -1289,6 +1621,7 @@ mod tests {
             .headers
             .to_ascii_lowercase()
             .contains("samesite=strict"));
+        assert!(!login.headers.to_ascii_lowercase().contains("max-age"));
         let cookie = login
             .headers
             .lines()
@@ -1321,6 +1654,22 @@ mod tests {
         );
         assert_eq!(logout.status, 200);
         assert!(logout.headers.to_ascii_lowercase().contains("max-age=0"));
+
+        let remembered = request(
+            addr,
+            "POST",
+            "/api/login",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Camerino-Client", "web"),
+            ],
+            r#"{"token":"test-token","remember":true}"#,
+        );
+        assert_eq!(remembered.status, 200);
+        assert!(remembered
+            .headers
+            .to_ascii_lowercase()
+            .contains(&format!("max-age={REMEMBER_COOKIE_MAX_AGE}")));
     }
 
     #[test]

@@ -56,6 +56,7 @@
   let loginToken = '';
   let loginError = '';
   let loginBusy = false;
+  let rememberSession = true;
   let connectionError = false;
   let loadedOnce = false;
   let lastEventId = 0;
@@ -191,7 +192,7 @@
           'Content-Type': 'application/json',
           'X-Camerino-Client': 'web',
         },
-        body: JSON.stringify({ token: loginToken.trim() }),
+        body: JSON.stringify({ token: loginToken.trim(), remember: rememberSession }),
         cache: 'no-store',
       });
       let data: { ok?: boolean; message?: string } = {};
@@ -205,6 +206,7 @@
         return;
       }
       loginToken = '';
+      loginError = '';
       eventsInitialized = false;
       await fetchState();
     } catch (error) {
@@ -228,6 +230,7 @@
       state = null;
       authRequired = true;
       eventsInitialized = false;
+      rememberSession = true;
     });
   }
 
@@ -342,25 +345,25 @@
 
   function quit() {
     if (!state) return;
+    let body = 'Camerino will stop and exit.';
     if (state.recording || state.streaming) {
       const parts = [];
       if (state.recording) parts.push('recording');
       if (state.streaming) parts.push('streaming');
       const what = parts.join(' and ');
-      openConfirm(
-        'Quit Camerino?',
-        `${what.charAt(0).toUpperCase() + what.slice(1)} ${
-          parts.length > 1 ? 'are' : 'is'
-        } in progress. Quitting will stop ${parts.length > 1 ? 'both' : 'it'}${
-          state.recording ? ' and finalize the recording' : ''
-        }.`,
-        'Quit',
-        true,
-        () => run(() => post('/api/quit', { confirmed: true }, false)),
-      );
-    } else {
-      run(() => post('/api/quit', { confirmed: true }, false));
+      body = `${what.charAt(0).toUpperCase() + what.slice(1)} ${
+        parts.length > 1 ? 'are' : 'is'
+      } in progress. Quitting will stop ${parts.length > 1 ? 'both' : 'it'}${
+        state.recording ? ' and finalize the recording' : ''
+      }.`;
     }
+    openConfirm(
+      'Quit Camerino?',
+      body,
+      'Quit',
+      true,
+      () => run(() => post('/api/quit', { confirmed: true }, false)),
+    );
   }
 
   function retryPreview() {
@@ -411,6 +414,11 @@
           placeholder="Token"
           disabled={loginBusy}
         />
+        <label class="checkbox">
+          <input type="checkbox" bind:checked={rememberSession} disabled={loginBusy} />
+          Remember this session
+        </label>
+        <p class="muted hint">Stay signed in on this browser until you log out or the token is regenerated.</p>
         {#if loginError}
           <p class="error">{loginError}</p>
         {/if}
