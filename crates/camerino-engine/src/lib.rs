@@ -729,6 +729,10 @@ pub struct Engine {
     program_preview_target: GlTarget,
     preview_ring: PreviewDmabufRing,
     program_preview_ring: PreviewDmabufRing,
+    web_preview_max: (u32, u32),
+    web_preview_target: Option<GlTarget>,
+    web_preview_dirty: bool,
+    web_browser_seen: HashMap<String, u64>,
     scene_a: GlTarget,
     scene_b: GlTarget,
     sources: HashMap<String, SourceRuntime>,
@@ -811,14 +815,20 @@ fn scene_audio_mix_for_transition(
 
 fn preview_dims(canvas_w: u32, canvas_h: u32, preview: &PreviewConfig) -> (u32, u32) {
     let preview = preview.clamped();
+    preview_box_dims(canvas_w, canvas_h, preview.max_width, preview.max_height)
+}
+
+fn preview_box_dims(canvas_w: u32, canvas_h: u32, max_width: u32, max_height: u32) -> (u32, u32) {
     let cw = canvas_w.max(2) as f32;
     let ch = canvas_h.max(2) as f32;
-    let scale = (preview.max_width as f32 / cw)
-        .min(preview.max_height as f32 / ch)
-        .min(1.0);
+    let scale = (max_width as f32 / cw).min(max_height as f32 / ch).min(1.0);
     let w = (cw * scale).round().max(2.0) as u32;
     let h = (ch * scale).round().max(2.0) as u32;
     (w & !1, h & !1)
+}
+
+fn web_preview_dims(canvas_w: u32, canvas_h: u32, max: (u32, u32)) -> (u32, u32) {
+    preview_box_dims(canvas_w, canvas_h, max.0, max.1)
 }
 
 extern "C" fn browser_frame_callback(
@@ -1059,7 +1069,7 @@ impl Engine {
         if outputs_active {
             self.gl.make_current();
             if self.upload_pending_frames() {
-                self.preview_dirty = true;
+                self.mark_preview_dirty();
             }
             self.update_stinger_texture();
         }

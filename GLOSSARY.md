@@ -98,6 +98,10 @@ _Avoid_: Web source, webview
 The non-modal window opened by the Inspector's **Interact** button for a Browser Source. It mirrors the live page and forwards mouse, wheel and keyboard input (including IME text) to the same WPE WebView that renders the Source, so navigation and form input appear immediately in Canvas, Program and Outputs without changing the Profile's configured input (URL, HTML file or HTML code).
 _Avoid_: Interact dialog, browser preview
 
+## Web Interface
+The optional embedded browser control panel served by Camerino on `[web] bind:port`, offering broadcast control (scenes, Studio Mode, Outputs, profiles, audio mute/volume, Quit) and an MJPEG Program preview. Loopback requires no authentication; non-loopback requires the Web Token. It is distinct from Browser Sources (page content inside a Scene) and from the GUI's Interact window.
+_Avoid_: remote editor, web editor, admin panel
+
 **Microphone / Aux**:
 An audio-only Source that captures a PipeWire input device (microphone, line or auxiliary input) and feeds an Audio Channel. Its device can be the dynamic Default input or a specific device. It has no Canvas geometry; its Speaker button in a Scene controls whether it sounds in that Scene, and its device, volume, mute, monitoring and filters are shared across Scenes.
 _Avoid_: Audio input source (for a Scene placement)

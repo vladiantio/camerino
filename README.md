@@ -8,7 +8,7 @@ Camerino is a lightweight, OBS-like screen capture, scene composition, recording
 - Browser sources through WPE WebKit with an application-owned WPE Platform implementation.
 - Stream and Recording video encoding runs in-process through NVENC (`libnvidia-encode` + CUDA) or x264 (`libx264`) behind C shims; Stream and Recording audio encoding, the fragmented MP4 muxer, the RTMP(S) connection and FLV tags also run in-process (`libfdk-aac` and Camerino's own muxer). No output path spawns `ffmpeg`; the system `ffmpeg` process remains only for Media/Stinger decoding and probes (and tests). Stream keys never enter child process arguments or environment.
 - Camera background removal without a green screen (MediaPipe Selfie Segmentation through ONNX Runtime CPU inference) as a Camera Source setting.
-- Single instance with a local CLI control socket, named profiles, Studio Mode, transitions (cut, fade, slide, random, stinger), audio mixer with reorderable filters, and a StatusNotifierItem tray icon.
+- Single instance with a local CLI control socket, named profiles, Studio Mode, transitions (cut, fade, slide, random, stinger), audio mixer with reorderable filters, a StatusNotifierItem tray icon, and an optional embedded web control panel with live Program MJPEG preview (loopback by default, token-protected beyond localhost).
 
 Design vocabulary and decisions live in [GLOSSARY.md](GLOSSARY.md) and [docs/adr/](docs/adr/).
 
@@ -16,7 +16,7 @@ Design vocabulary and decisions live in [GLOSSARY.md](GLOSSARY.md) and [docs/adr
 
 Measured on the target machine with the release build:
 
-- Binary: ~9.3 MiB / 9.76 MB (`target/release/camerino`, within the 10 MB budget; includes the embedded ~450 KB MediaPipe Selfie Segmentation model).
+- Binary: ~9.1 MiB / 9.54 MB (`target/release/camerino`, within the 10 MB budget; includes the embedded ~450 KB MediaPipe Selfie Segmentation model and the embedded web SPA).
 - Idle GUI (no Browser/Media sources): ~70 MB PSS (`/proc/<pid>/smaps_rollup`; RSS is ~165 MB because shared NVIDIA/GTK libraries are counted in full per process).
 - 1080p60 NVENC recording with a static scene: ~7 % of total CPU on the 12-thread i5-11400H (Camerino, previously including its `ffmpeg` child). With a 1080p Camera source and Background Removal active, headless recording measured ~2.9 % total CPU (filter disabled: ~1.8 %) and ~323 MB PSS including recording/NVENC overhead (filter disabled: ~287 MB); an empty headless profile stays at ~62 MB PSS.
 
@@ -69,6 +69,11 @@ max_width = 480
 max_height = 300
 fps = 30
 
+[web]
+enabled = true
+bind = "127.0.0.1" # set "0.0.0.0" for LAN access; token login is then required
+port = 8765
+
 [tray]
 always = true
 ```
@@ -96,6 +101,10 @@ See [docs/CLI.md](docs/CLI.md) for confirmation rules, exit codes, JSON status f
 
 GTK4/libadwaita interface with Studio Mode Preview/Program panes, Inspector, Audio Mixer, Transitions and Undo/Redo, plus a StatusNotifierItem tray icon and shared Browser audio routing. See [docs/GUI.md](docs/GUI.md) and the [main window wireframe](docs/WIREFRAME.md).
 
+## Web interface
+
+Camerino can serve a browser control panel with Program preview at `http://127.0.0.1:8765/` (configurable under `[web]`, including `bind = "0.0.0.0"` for LAN access). It controls scenes, Studio Mode, Recording, Streaming, profiles and audio mute/volume, and previews the Program as MJPEG. Non-loopback binds require the token stored in `~/.config/camerino/web-token`; **Preferences → Web** shows the address and lets you copy or regenerate it. The SPA lives in `web/` (Svelte + Vite with pnpm); its built `dist/` is committed and embedded into the binary. See [docs/WEB.md](docs/WEB.md).
+
 ## Troubleshooting
 
 Portal, keyring, NVIDIA renderer and transparent WebM issues, debug environment variables and log locations are covered in [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
@@ -108,6 +117,7 @@ Camerino is a Cargo workspace. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 
 
 - [Configuration](docs/CONFIGURATION.md)
 - [CLI](docs/CLI.md)
+- [Web interface](docs/WEB.md)
 - [GUI](docs/GUI.md)
 - [Main window wireframe](docs/WIREFRAME.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)

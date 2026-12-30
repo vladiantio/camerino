@@ -845,6 +845,113 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     preview_grid.attach(&preview_note, 0, 4, 2, 1);
     content.append(&preview_grid);
 
+    // Web (global)
+    let web_title = gtk4::Label::new(Some("Web"));
+    web_title.add_css_class("heading");
+    web_title.set_xalign(0.0);
+    content.append(&web_title);
+    let web_grid = helper_grid();
+    let web_cfg = global.web.clamped();
+    let web_enabled_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let web_enabled_lbl = gtk4::Label::new(Some("Enable web interface"));
+    web_enabled_lbl.set_xalign(0.0);
+    web_enabled_lbl.set_hexpand(true);
+    let web_enabled = gtk4::Switch::new();
+    web_enabled.set_active(web_cfg.enabled);
+    web_enabled_row.append(&web_enabled_lbl);
+    web_enabled_row.append(&web_enabled);
+    web_grid.attach(&web_enabled_row, 0, 0, 2, 1);
+    let web_bind = gtk4::Entry::new();
+    web_bind.set_text(&web_cfg.bind);
+    web_bind.set_placeholder_text(Some("127.0.0.1"));
+    attach_row(&web_grid, 1, "Bind address", &web_bind);
+    let web_port = spin_new(
+        config::MIN_WEB_PORT as f64,
+        config::MAX_WEB_PORT as f64,
+        1.0,
+        0,
+    );
+    web_port.set_value(web_cfg.port as f64);
+    attach_row(&web_grid, 2, "Port", &web_port);
+    let web_url_text = {
+        let app = app_rc.borrow();
+        match app.web.as_ref() {
+            Some(server) => server.local_url(),
+            None => {
+                if let Some(err) = app.web_error.as_deref() {
+                    format!("Unavailable: {err}")
+                } else if !app.global.web.enabled {
+                    "Web interface disabled".to_string()
+                } else {
+                    camerino_host::web::url_for(
+                        app.global.web.bind_ip(),
+                        app.global.web.port.min(u16::MAX as u32) as u16,
+                    )
+                }
+            }
+        }
+    };
+    let web_url_label = gtk4::Label::new(Some(&web_url_text));
+    web_url_label.set_xalign(0.0);
+    web_url_label.set_hexpand(true);
+    web_url_label.set_selectable(true);
+    web_url_label.set_wrap(true);
+    attach_row(&web_grid, 3, "Address", &web_url_label);
+    let web_token_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let web_token_entry = gtk4::Entry::new();
+    web_token_entry.set_hexpand(true);
+    web_token_entry.set_editable(false);
+    match camerino_host::web::ensure_web_token() {
+        Ok(token) => web_token_entry.set_text(&token),
+        Err(e) => web_token_entry.set_text(&format!("Unavailable: {e}")),
+    }
+    let web_copy_btn = gtk4::Button::with_label("Copy");
+    let web_regen_btn = gtk4::Button::with_label("Regenerate");
+    web_token_row.append(&web_token_entry);
+    web_token_row.append(&web_copy_btn);
+    web_token_row.append(&web_regen_btn);
+    attach_row(&web_grid, 4, "Web token", &web_token_row);
+    let web_note = gtk4::Label::new(Some(
+        "The web interface is served over HTTP. Binding beyond localhost requires the web token for login; use a reverse proxy for TLS. Changes to enabled, bind, port and preview settings apply after restarting Camerino.",
+    ));
+    web_note.set_xalign(0.0);
+    web_note.set_hexpand(true);
+    web_note.set_wrap(true);
+    web_note.add_css_class("dim-label");
+    web_grid.attach(&web_note, 0, 5, 2, 1);
+    let web_msg = gtk4::Label::new(None);
+    web_msg.set_xalign(0.0);
+    web_msg.set_hexpand(true);
+    web_msg.set_wrap(true);
+    web_msg.add_css_class("dim-label");
+    web_grid.attach(&web_msg, 0, 6, 2, 1);
+    {
+        let web_token_entry = web_token_entry.clone();
+        let web_msg = web_msg.clone();
+        web_copy_btn.connect_clicked(move |_| {
+            let token = web_token_entry.text().to_string();
+            if let Some(display) = gtk4::gdk::Display::default() {
+                display.clipboard().set_text(&token);
+                web_msg.set_text("Token copied to clipboard");
+            } else {
+                web_msg.set_text("Clipboard is not available");
+            }
+        });
+    }
+    {
+        let app_rc = app_rc.clone();
+        let web_token_entry = web_token_entry.clone();
+        let web_msg = web_msg.clone();
+        web_regen_btn.connect_clicked(move |_| match app_rc.borrow_mut().regenerate_web_token() {
+            Ok(token) => {
+                web_token_entry.set_text(&token);
+                web_msg.set_text("Token regenerated; existing web sessions were signed out");
+            }
+            Err(e) => web_msg.set_text(&format!("Failed to regenerate token: {e}")),
+        });
+    }
+    content.append(&web_grid);
+
     // Snapping (global)
     let snap_title = gtk4::Label::new(Some("Snapping"));
     snap_title.add_css_class("heading");
@@ -1175,6 +1282,9 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let cs_switch = cs_switch.clone();
         let cstop_switch = cstop_switch.clone();
         let preview_enabled = preview_enabled.clone();
+        let web_enabled = web_enabled.clone();
+        let web_bind = web_bind.clone();
+        let web_port = web_port.clone();
         let snap_enabled = snap_enabled.clone();
         let snap_canvas = snap_canvas.clone();
         let snap_placements = snap_placements.clone();
@@ -1257,6 +1367,10 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             .clamped();
             app.global.preview = preview_cfg.clone();
             app.engine.set_preview_config(&preview_cfg);
+            app.global.web.enabled = web_enabled.is_active();
+            app.global.web.bind = web_bind.text().trim().to_string();
+            app.global.web.port = web_port.value().round().max(0.0) as u32;
+            app.global.web = app.global.web.clamped();
             app.global.snapping = config::SnappingConfig {
                 enabled: snap_enabled.is_active(),
                 snap_to_canvas: snap_canvas.is_active(),

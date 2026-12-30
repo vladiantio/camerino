@@ -28,7 +28,8 @@ Read only what the task needs:
 | Browser source shim | `crates/camerino-web/src/` |
 | Person segmentation / Background Removal inference | `crates/camerino-vision/src/` |
 | Scene graph, transitions, media/stinger, streaming | `crates/camerino-engine/src/` |
-| App state, profiles, IPC, tray, secrets, metrics | `crates/camerino-host/src/` |
+| App state, profiles, IPC, tray, secrets, metrics, web control server/API | `crates/camerino-host/src/` |
+| Web SPA source (built `web/dist` embedded; run `pnpm build`/`pnpm check`) | `web/` |
 | GTK editor, inspector, mixer, dialogs, preview | `crates/camerino-gui/src/` |
 | CLI, single-instance dispatch, wiring | `crates/camerino-app/src/main.rs`, `wiring.rs` |
 

@@ -439,7 +439,7 @@ impl Engine {
             newly_reported = true;
         }
         if newly_reported {
-            self.preview_dirty = true;
+            self.mark_preview_dirty();
             self.program_target_fresh = false;
         }
     }

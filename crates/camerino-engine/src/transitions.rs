@@ -82,7 +82,7 @@ impl Engine {
             return Err("Scene not found".to_string());
         }
         if self.profile.studio_mode {
-            self.preview_dirty = true;
+            self.mark_preview_dirty();
             self.preview_scene_id = scene_id.to_string();
             return Ok(());
         }
@@ -96,7 +96,7 @@ impl Engine {
         if self.transition.is_none() && scene_id == self.program_scene_id {
             return Ok(());
         }
-        self.preview_dirty = true;
+        self.mark_preview_dirty();
         self.preview_scene_id = scene_id.to_string();
         self.take_transition()
     }
@@ -174,7 +174,7 @@ impl Engine {
     }
 
     pub(crate) fn cut_to(&mut self, scene_id: &str) {
-        self.preview_dirty = true;
+        self.mark_preview_dirty();
         self.program_target_fresh = false;
         self.cancel_transition();
         self.program_scene_id = scene_id.to_string();
@@ -192,7 +192,7 @@ impl Engine {
     }
 
     pub fn cancel_transition(&mut self) {
-        self.preview_dirty = true;
+        self.mark_preview_dirty();
         self.program_target_fresh = false;
         if let Some(t) = self.transition.take() {
             if let ActiveTransitionKind::Stinger { mut runtime, .. } = t.kind {
@@ -225,13 +225,13 @@ impl Engine {
         let result = self.apply_transition_spec(spec);
         if result.is_err() && !self.profile.studio_mode {
             self.preview_scene_id = self.program_scene_id.clone();
-            self.preview_dirty = true;
+            self.mark_preview_dirty();
         }
         result
     }
 
     pub(crate) fn apply_transition_spec(&mut self, spec: TransitionSpec) -> Result<(), String> {
-        self.preview_dirty = true;
+        self.mark_preview_dirty();
         let from = self.program_scene_id.clone();
         let to = self.preview_scene_id.clone();
         match spec {
@@ -311,7 +311,7 @@ impl Engine {
     }
 
     pub(crate) fn finish_transition(&mut self) {
-        self.preview_dirty = true;
+        self.mark_preview_dirty();
         self.program_target_fresh = false;
         if let Some(t) = self.transition.take() {
             self.program_scene_id = t.to_scene;

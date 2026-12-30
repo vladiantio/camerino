@@ -93,6 +93,10 @@ impl Engine {
             program_preview_target,
             preview_ring,
             program_preview_ring,
+            web_preview_max: (1280, 720),
+            web_preview_target: None,
+            web_preview_dirty: true,
+            web_browser_seen: HashMap::new(),
             scene_a,
             scene_b,
             sources: HashMap::new(),
@@ -197,7 +201,7 @@ impl Engine {
     pub fn apply_profile(&mut self, profile: &Profile) {
         self.gl.make_current();
         self.profile = profile.clone();
-        self.preview_dirty = true;
+        self.mark_preview_dirty();
         self.program_target_fresh = false;
         let cw = profile.canvas.width.max(2);
         let ch = profile.canvas.height.max(2);
@@ -209,6 +213,13 @@ impl Engine {
         self.program_preview_target.resize(pw, ph);
         self.preview_ring.resize(pw, ph);
         self.program_preview_ring.resize(pw, ph);
+        if self.web_preview_target.is_some() {
+            let (ww, wh) = web_preview_dims(cw, ch, self.web_preview_max);
+            if let Some(target) = self.web_preview_target.as_mut() {
+                target.resize(ww, wh);
+            }
+            self.web_browser_seen.clear();
+        }
 
         if profile.scenes.is_empty() {
             // Keep at least one scene reference valid; UI prevents deleting the last scene.
@@ -354,6 +365,26 @@ impl Engine {
         self.preview_ring.resize(pw, ph);
         self.program_preview_ring.resize(pw, ph);
         self.preview_dirty = true;
+    }
+
+    /// Sets the maximum box for the dedicated web preview target. The target
+    /// itself is allocated only while web viewers are connected.
+    pub fn set_web_preview_config(&mut self, max_width: u32, max_height: u32) {
+        let max = (max_width.max(16), max_height.max(16));
+        if self.web_preview_max == max {
+            return;
+        }
+        self.web_preview_max = max;
+        self.web_preview_dirty = true;
+        if self.web_preview_target.is_some() {
+            self.gl.make_current();
+            let cw = self.profile.canvas.width.max(2);
+            let ch = self.profile.canvas.height.max(2);
+            let (ww, wh) = web_preview_dims(cw, ch, max);
+            if let Some(target) = self.web_preview_target.as_mut() {
+                target.resize(ww, wh);
+            }
+        }
     }
 
     pub(crate) fn kind_fingerprint(kind: &SourceKind, canvas: &CanvasConfig) -> String {

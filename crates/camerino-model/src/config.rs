@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -128,6 +129,122 @@ fn default_snap_distance() -> u32 {
     8
 }
 
+pub const MIN_WEB_PORT: u32 = 1;
+pub const MAX_WEB_PORT: u32 = 65535;
+pub const MIN_WEB_PREVIEW_WIDTH: u32 = 160;
+pub const MIN_WEB_PREVIEW_HEIGHT: u32 = 90;
+pub const MAX_WEB_PREVIEW_WIDTH: u32 = 3840;
+pub const MAX_WEB_PREVIEW_HEIGHT: u32 = 2160;
+pub const MIN_WEB_PREVIEW_FPS: u32 = 1;
+pub const MAX_WEB_PREVIEW_FPS: u32 = 60;
+pub const MIN_WEB_PREVIEW_QUALITY: u32 = 1;
+pub const MAX_WEB_PREVIEW_QUALITY: u32 = 100;
+pub const MIN_WEB_VIEWERS: u32 = 1;
+pub const MAX_WEB_VIEWERS: u32 = 16;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WebConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_web_bind")]
+    pub bind: String,
+    #[serde(default = "default_web_port")]
+    pub port: u32,
+    #[serde(default = "default_web_preview_fps")]
+    pub preview_fps: u32,
+    #[serde(default = "default_web_preview_max_width")]
+    pub preview_max_width: u32,
+    #[serde(default = "default_web_preview_max_height")]
+    pub preview_max_height: u32,
+    #[serde(default = "default_web_preview_quality")]
+    pub preview_quality: u32,
+    #[serde(default = "default_web_max_viewers")]
+    pub max_viewers: u32,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: default_web_bind(),
+            port: default_web_port(),
+            preview_fps: default_web_preview_fps(),
+            preview_max_width: default_web_preview_max_width(),
+            preview_max_height: default_web_preview_max_height(),
+            preview_quality: default_web_preview_quality(),
+            max_viewers: default_web_max_viewers(),
+        }
+    }
+}
+
+impl WebConfig {
+    pub fn clamped(&self) -> Self {
+        let bind = self
+            .bind
+            .trim()
+            .parse::<IpAddr>()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| default_web_bind());
+        Self {
+            enabled: self.enabled,
+            bind,
+            port: self.port.clamp(MIN_WEB_PORT, MAX_WEB_PORT),
+            preview_fps: self
+                .preview_fps
+                .clamp(MIN_WEB_PREVIEW_FPS, MAX_WEB_PREVIEW_FPS),
+            preview_max_width: self
+                .preview_max_width
+                .clamp(MIN_WEB_PREVIEW_WIDTH, MAX_WEB_PREVIEW_WIDTH),
+            preview_max_height: self
+                .preview_max_height
+                .clamp(MIN_WEB_PREVIEW_HEIGHT, MAX_WEB_PREVIEW_HEIGHT),
+            preview_quality: self
+                .preview_quality
+                .clamp(MIN_WEB_PREVIEW_QUALITY, MAX_WEB_PREVIEW_QUALITY),
+            max_viewers: self.max_viewers.clamp(MIN_WEB_VIEWERS, MAX_WEB_VIEWERS),
+        }
+    }
+
+    pub fn bind_ip(&self) -> IpAddr {
+        self.clamped()
+            .bind
+            .parse()
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        self.bind_ip().is_loopback()
+    }
+}
+
+fn default_web_bind() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_web_port() -> u32 {
+    8765
+}
+
+fn default_web_preview_fps() -> u32 {
+    15
+}
+
+fn default_web_preview_max_width() -> u32 {
+    1280
+}
+
+fn default_web_preview_max_height() -> u32 {
+    720
+}
+
+fn default_web_preview_quality() -> u32 {
+    80
+}
+
+fn default_web_max_viewers() -> u32 {
+    4
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GlobalConfig {
     #[serde(default = "default_profile_name")]
@@ -140,6 +257,8 @@ pub struct GlobalConfig {
     pub confirm_stream_stop: bool,
     #[serde(default)]
     pub preview: PreviewConfig,
+    #[serde(default)]
+    pub web: WebConfig,
     #[serde(default)]
     pub tray: TrayConfig,
     #[serde(default)]
@@ -154,6 +273,7 @@ impl Default for GlobalConfig {
             confirm_stream_start: true,
             confirm_stream_stop: true,
             preview: PreviewConfig::default(),
+            web: WebConfig::default(),
             tray: TrayConfig::default(),
             snapping: SnappingConfig::default(),
         }
@@ -2477,6 +2597,10 @@ pub fn global_config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+pub fn web_token_path() -> PathBuf {
+    config_dir().join("web-token")
+}
+
 /// Persistent user data directory for the shared Browser session (cookies,
 /// localStorage, IndexedDB, service workers, cache).
 pub fn browser_data_dir() -> PathBuf {
@@ -2563,6 +2687,7 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
 pub fn save_global(global: &GlobalConfig) -> Result<(), String> {
     let mut global = global.clone();
     global.preview = global.preview.clamped();
+    global.web = global.web.clamped();
     global.snapping = global.snapping.clamped();
     let text = toml::to_string_pretty(&global).map_err(|e| e.to_string())?;
     atomic_write(&global_config_path(), &text)
@@ -2574,6 +2699,7 @@ pub fn load_global() -> GlobalConfig {
         Ok(text) => {
             let mut global: GlobalConfig = toml::from_str(&text).unwrap_or_default();
             global.preview = global.preview.clamped();
+            global.web = global.web.clamped();
             global.snapping = global.snapping.clamped();
             global
         }
@@ -3545,6 +3671,87 @@ mod tests {
         assert_eq!(high.max_width, MAX_PREVIEW_WIDTH);
         assert_eq!(high.max_height, MAX_PREVIEW_HEIGHT);
         assert_eq!(high.fps, MAX_PREVIEW_FPS);
+    }
+
+    #[test]
+    fn global_config_web_defaults_roundtrip_and_clamps() {
+        let legacy: GlobalConfig =
+            toml::from_str("active_profile = \"default\"\non_window_close = \"background\"\n")
+                .unwrap();
+        assert_eq!(legacy.web, WebConfig::default());
+        assert!(legacy.web.enabled);
+        assert_eq!(legacy.web.bind, "127.0.0.1");
+        assert_eq!(legacy.web.port, 8765);
+        assert_eq!(legacy.web.preview_fps, 15);
+        assert_eq!(legacy.web.preview_max_width, 1280);
+        assert_eq!(legacy.web.preview_max_height, 720);
+        assert_eq!(legacy.web.preview_quality, 80);
+        assert_eq!(legacy.web.max_viewers, 4);
+
+        let partial: GlobalConfig = toml::from_str(
+            "active_profile = \"default\"\n[web]\nenabled = false\nbind = \"0.0.0.0\"\nport = 9000\nmax_viewers = 2\n",
+        )
+        .unwrap();
+        assert!(!partial.web.enabled);
+        assert_eq!(partial.web.bind, "0.0.0.0");
+        assert_eq!(partial.web.port, 9000);
+        assert_eq!(partial.web.preview_fps, 15);
+        assert_eq!(partial.web.max_viewers, 2);
+
+        let text = toml::to_string_pretty(&GlobalConfig::default()).unwrap();
+        assert!(text.contains("[web]"));
+        assert!(text.contains("bind = \"127.0.0.1\""));
+        assert!(text.contains("port = 8765"));
+        let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
+        assert_eq!(roundtrip, GlobalConfig::default());
+
+        let invalid_bind = WebConfig {
+            bind: "example.com".into(),
+            ..WebConfig::default()
+        }
+        .clamped();
+        assert_eq!(invalid_bind.bind, "127.0.0.1");
+        let ipv6 = WebConfig {
+            bind: " ::1 ".into(),
+            ..WebConfig::default()
+        }
+        .clamped();
+        assert_eq!(ipv6.bind, "::1");
+        assert!(ipv6.is_loopback());
+
+        let low = WebConfig {
+            port: 0,
+            preview_fps: 0,
+            preview_max_width: 1,
+            preview_max_height: 1,
+            preview_quality: 0,
+            max_viewers: 0,
+            ..WebConfig::default()
+        }
+        .clamped();
+        assert_eq!(low.port, MIN_WEB_PORT);
+        assert_eq!(low.preview_fps, MIN_WEB_PREVIEW_FPS);
+        assert_eq!(low.preview_max_width, MIN_WEB_PREVIEW_WIDTH);
+        assert_eq!(low.preview_max_height, MIN_WEB_PREVIEW_HEIGHT);
+        assert_eq!(low.preview_quality, MIN_WEB_PREVIEW_QUALITY);
+        assert_eq!(low.max_viewers, MIN_WEB_VIEWERS);
+
+        let high = WebConfig {
+            port: 99999,
+            preview_fps: 999,
+            preview_max_width: 99999,
+            preview_max_height: 99999,
+            preview_quality: 999,
+            max_viewers: 999,
+            ..WebConfig::default()
+        }
+        .clamped();
+        assert_eq!(high.port, MAX_WEB_PORT);
+        assert_eq!(high.preview_fps, MAX_WEB_PREVIEW_FPS);
+        assert_eq!(high.preview_max_width, MAX_WEB_PREVIEW_WIDTH);
+        assert_eq!(high.preview_max_height, MAX_WEB_PREVIEW_HEIGHT);
+        assert_eq!(high.preview_quality, MAX_WEB_PREVIEW_QUALITY);
+        assert_eq!(high.max_viewers, MAX_WEB_VIEWERS);
     }
 
     #[test]

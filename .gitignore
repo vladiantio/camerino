@@ -1,2 +1,4 @@
 /target
+/web/node_modules
+/web/.check-dist
 **/*.rs.bk

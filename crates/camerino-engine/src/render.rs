@@ -1,6 +1,11 @@
 use super::*;
 
 impl Engine {
+    pub(crate) fn mark_preview_dirty(&mut self) {
+        self.preview_dirty = true;
+        self.web_preview_dirty = true;
+    }
+
     pub(crate) fn transition_render_info(
         &self,
         now: Instant,
@@ -74,7 +79,9 @@ impl Engine {
             return false;
         }
         self.gl.make_current();
-        self.upload_pending_frames();
+        if self.upload_pending_frames() {
+            self.web_preview_dirty = true;
+        }
         self.update_stinger_texture();
         let profile = self.profile.clone();
         let cw = profile.canvas.width.max(2);

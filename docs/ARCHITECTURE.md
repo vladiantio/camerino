@@ -35,7 +35,8 @@ crates/
   camerino-testkit/            dev-only doubles: FakeCaptureBackend, in-memory
                                FakeOutputBackend; re-exports ManualClock
   camerino-host/               application core (no GTK): App state, profile/secret/
-                               IPC, tray, metrics, notifications, GuiBridge trait
+                               IPC, tray, metrics, notifications, GuiBridge trait,
+                               embedded web control server/API with MJPEG preview
   camerino-log/                local logging implementation (log::Log sink, file
                                rotation, filters, redaction); installed only by
                                camerino-app
@@ -47,6 +48,8 @@ crates/
   camerino-app/                binary crate `camerino`: main.rs CLI parsing and
                                composition root wiring.rs (GTK runtime, GuiBridge
                                install and main-loop driving)
+web/                           Svelte 5 + TypeScript + Vite SPA source (pnpm);
+                               built dist/ is committed and embedded by camerino-host
 scripts/
   check-boundaries.py          verifies the crate dependency rules below
 ```

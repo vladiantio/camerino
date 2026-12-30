@@ -15,6 +15,7 @@ use camerino_contracts::clock::{system_clock, Clock};
 use camerino_engine::media::probe_video_size;
 use camerino_engine::{Engine, EngineEvent};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -183,6 +184,11 @@ pub struct App {
     pub selected_source_id: Option<String>,
     pub selected_audio_channel: Option<String>,
     pub recording_started_by_stream: bool,
+    pub web: Option<crate::web::WebServer>,
+    pub web_error: Option<String>,
+    pub web_revision: u64,
+    pub web_event_seq: u64,
+    pub web_events: VecDeque<serde_json::Value>,
 }
 
 impl App {
@@ -208,8 +214,24 @@ impl App {
         let server = ControlServer::start()?;
         let browser_sink_module = devices::load_null_sink(BROWSER_SINK);
         std::env::set_var("PULSE_SINK", BROWSER_SINK);
-        let engine =
+        let mut engine =
             Engine::new_with_clock(profile.clone(), global.preview.clone(), clock.clone())?;
+        engine.set_web_preview_config(global.web.preview_max_width, global.web.preview_max_height);
+        let mut web = None;
+        let mut web_error = None;
+        if global.web.enabled {
+            match crate::web::WebServer::start(&global.web) {
+                Ok(server) => {
+                    log::info!("web interface listening on {}", server.local_url());
+                    web = Some(server);
+                }
+                Err(e) => {
+                    log::warn!("web interface unavailable: {e}");
+                    notify("Camerino error", &format!("Web interface unavailable: {e}"));
+                    web_error = Some(e);
+                }
+            }
+        }
         let history = History::new(&profile);
         let profile_name = global.active_profile.clone();
         log::info!("profile loaded: {profile_name}");
@@ -232,6 +254,11 @@ impl App {
             selected_source_id: None,
             selected_audio_channel: None,
             recording_started_by_stream: false,
+            web,
+            web_error,
+            web_revision: 1,
+            web_event_seq: 0,
+            web_events: VecDeque::new(),
         };
         Ok(Rc::new(RefCell::new(app)))
     }
@@ -300,6 +327,18 @@ impl App {
     pub fn handle_engine_events(&mut self) {
         let events: Vec<EngineEvent> = std::mem::take(&mut self.engine.events);
         for ev in events {
+            match &ev {
+                EngineEvent::Info(msg) => self.push_web_event("info", msg),
+                EngineEvent::Error(msg) => self.push_web_event("error", msg),
+                EngineEvent::StreamReconnecting => {
+                    self.push_web_event("info", "Stream disconnected: reconnecting automatically")
+                }
+                EngineEvent::StreamReconnected => self.push_web_event("info", "Stream reconnected"),
+                EngineEvent::RecordingSaved(path) => {
+                    self.push_web_event("info", &format!("Recording saved: {}", path.display()))
+                }
+                EngineEvent::SourceToken { .. } => {}
+            }
             match ev {
                 EngineEvent::Info(msg) => notify("Camerino", &msg),
                 EngineEvent::Error(msg) => notify("Camerino error", &msg),
@@ -827,6 +866,344 @@ impl App {
         gui.present();
     }
 
+    pub fn push_web_event(&mut self, level: &str, message: &str) {
+        self.web_event_seq = self.web_event_seq.wrapping_add(1);
+        self.web_revision = self.web_revision.wrapping_add(1);
+        self.web_events.push_back(serde_json::json!({
+            "id": self.web_event_seq,
+            "level": level,
+            "message": message,
+        }));
+        while self.web_events.len() > 20 {
+            self.web_events.pop_front();
+        }
+    }
+
+    pub fn web_state_json(&self) -> serde_json::Value {
+        let has_browser_source = self
+            .profile
+            .sources
+            .iter()
+            .any(|source| matches!(source.kind, SourceKind::Browser { .. }));
+        let scenes: Vec<serde_json::Value> = self
+            .profile
+            .scenes
+            .iter()
+            .map(|scene| {
+                serde_json::json!({
+                    "id": scene.id,
+                    "name": scene.name,
+                    "preview": scene.id == self.engine.preview_scene_id,
+                    "program": scene.id == self.engine.program_scene_id,
+                })
+            })
+            .collect();
+        let audio_channels: Vec<serde_json::Value> = self
+            .profile
+            .audio_channels
+            .iter()
+            .filter(|channel| {
+                !(matches!(channel.kind, AudioChannelKind::Browser) && !has_browser_source)
+            })
+            .map(|channel| {
+                serde_json::json!({
+                    "id": channel.id,
+                    "name": channel.name,
+                    "kind": serde_json::to_value(channel.kind).unwrap_or(serde_json::Value::Null),
+                    "muted": channel.muted,
+                    "volume": channel.volume,
+                    "active_in_program": self.engine.audio.channel_active_in_program(&channel.id),
+                })
+            })
+            .collect();
+        let mut state = self.status_json();
+        if let Some(obj) = state.as_object_mut() {
+            obj.insert("revision".into(), serde_json::json!(self.web_revision));
+            obj.insert(
+                "events".into(),
+                serde_json::json!(self.web_events.iter().cloned().collect::<Vec<_>>()),
+            );
+            obj.insert("scenes".into(), serde_json::json!(scenes));
+            obj.insert(
+                "preview_scene_id".into(),
+                serde_json::json!(self.engine.preview_scene_id),
+            );
+            obj.insert(
+                "program_scene_id".into(),
+                serde_json::json!(self.engine.program_scene_id),
+            );
+            obj.insert(
+                "profiles".into(),
+                serde_json::json!(config::list_profiles()),
+            );
+            obj.insert("audio_channels".into(), serde_json::json!(audio_channels));
+            obj.insert(
+                "transition_selected".into(),
+                serde_json::json!(self.profile.transitions.selected),
+            );
+            obj.insert(
+                "confirm_stream_start".into(),
+                serde_json::json!(self.global.confirm_stream_start),
+            );
+            obj.insert(
+                "confirm_stream_stop".into(),
+                serde_json::json!(self.global.confirm_stream_stop),
+            );
+            obj.insert(
+                "transition_active".into(),
+                serde_json::json!(self.engine.transition_active()),
+            );
+            obj.insert(
+                "auth_required".into(),
+                serde_json::json!(self
+                    .web
+                    .as_ref()
+                    .map(|server| server.auth_required())
+                    .unwrap_or_else(|| !self.global.web.is_loopback())),
+            );
+            obj.insert(
+                "web_enabled".into(),
+                serde_json::json!(self.global.web.enabled),
+            );
+            obj.insert("web_error".into(), serde_json::json!(self.web_error));
+            obj.insert(
+                "viewer_count".into(),
+                serde_json::json!(self
+                    .web
+                    .as_ref()
+                    .map(|server| server.viewer_count())
+                    .unwrap_or(0)),
+            );
+            obj.insert(
+                "max_viewers".into(),
+                serde_json::json!(self.global.web.clamped().max_viewers),
+            );
+        }
+        state
+    }
+
+    pub fn regenerate_web_token(&mut self) -> Result<String, String> {
+        if let Some(server) = self.web.as_ref() {
+            server.regenerate_token()
+        } else {
+            crate::web::regenerate_token_file()
+        }
+    }
+
+    pub fn do_stream_action_web(&mut self, action: &str) -> Result<String, String> {
+        let action = if action.is_empty() { "toggle" } else { action };
+        if self.gui.as_ref().is_some_and(|gui| gui.confirmation_open()) {
+            return Err("A confirmation dialog is already open".to_string());
+        }
+        let start = |app: &mut App| -> Result<String, String> {
+            if app.engine.stream.is_some() {
+                return Err("Already streaming".to_string());
+            }
+            if app.profile.stream.url.trim().is_empty() {
+                return Err("Stream URL is not configured".to_string());
+            }
+            app.start_stream_now()
+        };
+        let stop = |app: &mut App| -> Result<String, String> {
+            if app.engine.stream.is_none() {
+                return Err("Not streaming".to_string());
+            }
+            app.stop_stream_now()
+        };
+        match action {
+            "start" => start(self),
+            "stop" => stop(self),
+            "toggle" => {
+                if self.engine.stream.is_some() {
+                    stop(self)
+                } else {
+                    start(self)
+                }
+            }
+            other => Err(format!(
+                "Unknown streaming action '{other}' (use start, stop or toggle)"
+            )),
+        }
+    }
+
+    pub fn handle_web_action(&mut self, endpoint: &str, body: serde_json::Value) -> Response {
+        let response = self.dispatch_web_action(endpoint, &body);
+        self.web_revision = self.web_revision.wrapping_add(1);
+        response
+    }
+
+    fn dispatch_web_action(&mut self, endpoint: &str, body: &serde_json::Value) -> Response {
+        let result: Result<String, String> = match endpoint {
+            "/api/record" => {
+                let action = body
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("toggle")
+                    .to_string();
+                self.do_record_action(&action)
+            }
+            "/api/stream" => {
+                let action = body
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("toggle")
+                    .to_string();
+                self.do_stream_action_web(&action)
+            }
+            "/api/scene" => {
+                let Some(target) = body.get("target").and_then(|v| v.as_str()) else {
+                    return Response::err("Missing scene target");
+                };
+                let cut = body.get("cut").and_then(|v| v.as_bool()).unwrap_or(false);
+                match self.engine.scene_change(target, cut) {
+                    Ok(name) => {
+                        self.profile_rev = self.profile_rev.wrapping_add(1);
+                        Ok(format!("Scene: {name}"))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "/api/studio-mode" => {
+                let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+                    return Response::err("Missing enabled flag");
+                };
+                if self.engine.transition_active() {
+                    Err("Cannot change Studio Mode during a transition".to_string())
+                } else {
+                    if self.profile.studio_mode != enabled {
+                        self.profile.studio_mode = enabled;
+                        self.commit_profile_raw();
+                    }
+                    Ok(format!(
+                        "Studio Mode {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    ))
+                }
+            }
+            "/api/studio/preview" => {
+                if !self.profile.studio_mode {
+                    return Response::err("Studio Mode is not enabled");
+                }
+                let Some(target) = body.get("scene").and_then(|v| v.as_str()) else {
+                    return Response::err("Missing scene");
+                };
+                let Some(scene) = self
+                    .profile
+                    .scenes
+                    .iter()
+                    .find(|scene| scene.id == target || scene.name == target)
+                    .cloned()
+                else {
+                    return Response::err("Scene not found");
+                };
+                self.history.break_coalesce();
+                match self.engine.select_scene_preview(&scene.id) {
+                    Ok(()) => {
+                        self.profile_rev = self.profile_rev.wrapping_add(1);
+                        Ok(format!("Preview scene: {}", scene.name))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "/api/studio/take" => {
+                if !self.profile.studio_mode {
+                    return Response::err("Studio Mode is not enabled");
+                }
+                self.history.break_coalesce();
+                match self.engine.take_transition() {
+                    Ok(()) => {
+                        self.profile_rev = self.profile_rev.wrapping_add(1);
+                        Ok("Take started".to_string())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "/api/studio/cut" => {
+                if !self.profile.studio_mode {
+                    return Response::err("Studio Mode is not enabled");
+                }
+                self.history.break_coalesce();
+                self.engine.cut_to_preview();
+                self.profile_rev = self.profile_rev.wrapping_add(1);
+                let name = self
+                    .profile
+                    .scene(&self.engine.program_scene_id)
+                    .map(|scene| scene.name.clone())
+                    .unwrap_or_default();
+                Ok(format!("Program scene: {name}"))
+            }
+            "/api/profile" => {
+                let Some(name) = body.get("name").and_then(|v| v.as_str()) else {
+                    return Response::err("Missing profile name");
+                };
+                self.switch_profile(name)
+            }
+            "/api/audio/channel" => {
+                let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
+                    return Response::err("Missing audio channel id");
+                };
+                let muted = body.get("muted").and_then(|v| v.as_bool());
+                let volume = body.get("volume").and_then(|v| v.as_f64());
+                if muted.is_none() && volume.is_none() {
+                    return Response::err("No channel changes requested");
+                }
+                if let Some(volume) = volume {
+                    if !volume.is_finite() {
+                        return Response::err("Invalid channel volume");
+                    }
+                }
+                let Some(channel) = self
+                    .profile
+                    .audio_channels
+                    .iter_mut()
+                    .find(|channel| channel.id == id)
+                else {
+                    return Response::err("Audio channel not found");
+                };
+                if let Some(muted) = muted {
+                    channel.muted = muted;
+                }
+                if let Some(volume) = volume {
+                    channel.volume = (volume as f32).clamp(0.0, 1.0);
+                }
+                if volume.is_some() {
+                    let key = format!("channel-volume:{id}");
+                    self.apply_live("Change Channel Volume", Some(&key));
+                } else {
+                    self.apply_live("Toggle Channel Mute", None);
+                }
+                Ok("Audio channel updated".to_string())
+            }
+            "/api/quit" => {
+                let confirmed = body
+                    .get("confirmed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let recording = self.engine.recording.is_some();
+                let streaming = self.engine.stream.is_some();
+                if confirmed || (!recording && !streaming) {
+                    self.shutdown();
+                    Ok("Camerino stopped".to_string())
+                } else {
+                    return Response {
+                        ok: false,
+                        message: Some("Quit confirmation required".to_string()),
+                        data: Some(serde_json::json!({
+                            "recording": recording,
+                            "streaming": streaming,
+                        })),
+                    };
+                }
+            }
+            "/api/show" => Ok("Window shown".to_string()),
+            other => Err(format!("Unknown API endpoint: {other}")),
+        };
+        match result {
+            Ok(message) => Response::ok(message),
+            Err(message) => Response::err(message),
+        }
+    }
+
     pub fn hide_window(&mut self) {
         self.history.break_coalesce();
         if let Some(gui) = self.gui.as_ref() {
@@ -853,6 +1230,9 @@ impl App {
         self.tray.shutdown();
         if let Some(id) = self.browser_sink_module.take() {
             devices::unload_module(&id);
+        }
+        if let Some(server) = self.web.as_ref() {
+            server.shutdown();
         }
         if let Some(gui) = self.gui.as_ref() {
             gui.quit();
@@ -1433,6 +1813,7 @@ pub fn process_control_requests(app_rc: &Rc<RefCell<App>>) {
             }
         }
     }
+    crate::web::tick(app_rc);
 }
 
 /// Helper used by the GUI Preferences dialog to know whether canvas/output settings are locked.
