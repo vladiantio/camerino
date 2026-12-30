@@ -212,6 +212,7 @@ pub struct Ui {
     primary_status_slot: gtk4::Box,
     metric_fps: StatusIndicator,
     metric_gpu: StatusIndicator,
+    metric_vram: StatusIndicator,
     metric_cpu: StatusIndicator,
     metric_ram: StatusIndicator,
     profile_label: gtk4::Label,
@@ -1121,6 +1122,10 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     metric_gpu.fix_label_width(&["GPU 100%", "GPU —"]);
     metric_gpu.set_text("GPU —");
     metric_gpu.set_visible(false);
+    let metric_vram = StatusIndicator::new("drive-harddisk-solidstate-symbolic", None, true);
+    metric_vram.fix_label_width(&["VRAM 99999 MB", "VRAM —"]);
+    metric_vram.set_text("VRAM —");
+    metric_vram.set_visible(false);
     let metric_cpu = StatusIndicator::new("applications-system-symbolic", None, true);
     metric_cpu.fix_label_width(&["CPU 100.0%", "CPU —"]);
     metric_cpu.set_text("CPU —");
@@ -1130,6 +1135,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     let right_widgets = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     right_widgets.append(&metric_fps.root);
     right_widgets.append(&metric_gpu.root);
+    right_widgets.append(&metric_vram.root);
     right_widgets.append(&metric_cpu.root);
     right_widgets.append(&metric_ram.root);
 
@@ -1162,6 +1168,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         primary_status_slot,
         metric_fps,
         metric_gpu,
+        metric_vram,
         metric_cpu,
         metric_ram,
         profile_label: profile_label.clone(),

@@ -1202,6 +1202,13 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         }
         None => ui.metric_gpu.set_visible(false),
     }
+    match camerino_host::metrics::format_vram(ui.gpu_monitor.vram_reading()) {
+        Some(text) => {
+            ui.metric_vram.set_visible(true);
+            ui.metric_vram.set_text(&text);
+        }
+        None => ui.metric_vram.set_visible(false),
+    }
     ui.metric_cpu
         .set_text(&camerino_host::metrics::format_cpu(ui.cpu_percent));
     ui.metric_ram

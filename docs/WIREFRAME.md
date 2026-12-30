@@ -89,7 +89,7 @@ bar uses fixed-width slots that do not shift when values change. Bracketed label
 │                              │ │                           │ │ Output                                                        │
 │                              │ │                           │ │ [############...............................................] │
 ├──────────────────────────────┴───────────────────────────────┴───────────────────────────────────────────────────────────────┤
-│ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
+│ Not streaming                                                         FPS —/60.0   GPU 3%   VRAM 420 MB   CPU 3.4%   RAM 70 MB │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -132,7 +132,7 @@ dock columns scroll vertically on their own when their content exceeds the dock 
 │                              │ │                           │ │ Output                                                        │
 │                              │ │                           │ │ [############...............................................] │
 ├──────────────────────────────┴───────────────────────────────┴───────────────────────────────────────────────────────────────┤
-│ Not streaming                                                                       FPS —/60.0   GPU 3%   CPU 3.4%   RAM 70 MB │
+│ Not streaming                                                         FPS —/60.0   GPU 3%   VRAM 420 MB   CPU 3.4%   RAM 70 MB │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -298,8 +298,10 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   side when both Outputs are active; the primary slot keeps its width so Streaming never shifts.
 - Right: `FPS 59.9/60.0` (measured frames for active Outputs versus configured Canvas FPS;
   `FPS —/60.0` while idle), `GPU 3%` (NVML per-process SM utilization summed for Camerino plus
-  its `ffmpeg` and WPE WebKit children; hidden without a gap when unavailable), `CPU 3.4%` and
-  `RAM 70 MB` (same processes); sampled at 1 Hz only while the window is visible.
+  its `ffmpeg` and WPE WebKit children; hidden without a gap when unavailable), `VRAM 420 MB`
+  (NVML per-process dedicated GPU memory summed for those same processes; hidden without a gap
+  when unavailable, `VRAM —` while pending), `CPU 3.4%` and `RAM 70 MB` (same processes);
+  sampled at 1 Hz only while the window is visible.
 
 ### (10) Canvas selection overlay
 
@@ -343,7 +345,7 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - **Empty / selection states**: Inspector hint when no Source is selected; empty Sources list
   for a Scene without placements; inactive Audio Mixer channels dimmed with `Not in Program`;
   unavailable devices shown as `Device unavailable`.
-- **No NVIDIA metrics**: the GPU widget is hidden without reserving a gap in the status bar.
+- **No NVIDIA metrics**: the GPU and VRAM widgets are hidden without reserving a gap in the status bar.
 - **Toasts**: `AdwToastOverlay` displays transient errors/success messages (for example a failed
   Stinger).
 
@@ -394,7 +396,7 @@ State read by the main window:
   status).
 - Output runtime state: recording (`paused`, `elapsed`), stream (`reconnecting`, `elapsed`,
   `total_bitrate_kbps`).
-- Metrics snapshot: measured/configured FPS, optional GPU percent, CPU percent, PSS RAM MB.
+- Metrics snapshot: measured/configured FPS, optional GPU percent and VRAM MB, CPU percent, PSS RAM MB.
 
 ## Accessibility Notes
 

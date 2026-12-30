@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicI8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,6 +47,21 @@ pub fn format_gpu(gpu: GpuReading) -> Option<String> {
         GpuReading::Unavailable => None,
         GpuReading::Pending => Some("GPU —".to_string()),
         GpuReading::Percent(percent) => Some(format!("GPU {percent}%")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VramReading {
+    Unavailable,
+    Pending,
+    Mb(u64),
+}
+
+pub fn format_vram(vram: VramReading) -> Option<String> {
+    match vram {
+        VramReading::Unavailable => None,
+        VramReading::Pending => Some("VRAM —".to_string()),
+        VramReading::Mb(mb) => Some(format!("VRAM {mb} MB")),
     }
 }
 
@@ -369,11 +384,14 @@ fn total_pss_mb_from_table(table: &[ProcEntry]) -> Option<u64> {
 struct GpuState {
     status: AtomicI8,
     percent: AtomicI32,
+    memory_mb: AtomicI64,
 }
 
 const GPU_UNKNOWN: i8 = 0;
 const GPU_AVAILABLE: i8 = 1;
 const GPU_UNAVAILABLE: i8 = -1;
+const GPU_MEMORY_PENDING: i64 = -1;
+const GPU_MEMORY_UNAVAILABLE: i64 = -2;
 
 pub struct GpuMonitor {
     state: Arc<GpuState>,
@@ -387,6 +405,7 @@ impl GpuMonitor {
         let state = Arc::new(GpuState {
             status: AtomicI8::new(GPU_UNKNOWN),
             percent: AtomicI32::new(-1),
+            memory_mb: AtomicI64::new(GPU_MEMORY_PENDING),
         });
         let active = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
@@ -420,6 +439,20 @@ impl GpuMonitor {
             GpuReading::Pending
         }
     }
+
+    pub fn vram_reading(&self) -> VramReading {
+        if self.state.status.load(Ordering::Relaxed) != GPU_AVAILABLE {
+            return VramReading::Unavailable;
+        }
+        let memory_mb = self.state.memory_mb.load(Ordering::Relaxed);
+        if memory_mb >= 0 {
+            VramReading::Mb(memory_mb as u64)
+        } else if memory_mb == GPU_MEMORY_PENDING {
+            VramReading::Pending
+        } else {
+            VramReading::Unavailable
+        }
+    }
 }
 
 impl Drop for GpuMonitor {
@@ -438,6 +471,7 @@ fn gpu_loop(state: Arc<GpuState>, active: Arc<AtomicBool>, stop: Arc<AtomicBool>
     while !stop.load(Ordering::Relaxed) {
         if !active.load(Ordering::Relaxed) {
             state.percent.store(-1, Ordering::Relaxed);
+            state.memory_mb.store(GPU_MEMORY_PENDING, Ordering::Relaxed);
             next_poll = Instant::now();
             sleep_cooperative(&stop, Duration::from_millis(100));
             continue;
@@ -452,6 +486,7 @@ fn gpu_loop(state: Arc<GpuState>, active: Arc<AtomicBool>, stop: Arc<AtomicBool>
                 None => {
                     state.status.store(GPU_UNAVAILABLE, Ordering::Relaxed);
                     state.percent.store(-1, Ordering::Relaxed);
+                    state.memory_mb.store(GPU_MEMORY_PENDING, Ordering::Relaxed);
                     next_init = now + Duration::from_secs(5);
                 }
             }
@@ -466,14 +501,26 @@ fn gpu_loop(state: Arc<GpuState>, active: Arc<AtomicBool>, stop: Arc<AtomicBool>
             let result = nvml
                 .as_ref()
                 .and_then(|loaded| loaded.process_gpu_percent(&target_pids, unix_time_micros()));
+            let memory_mb = nvml
+                .as_ref()
+                .and_then(|loaded| loaded.process_gpu_memory_mb(&target_pids));
             match result {
                 Some(percent) => {
-                    state.status.store(GPU_AVAILABLE, Ordering::Relaxed);
                     state.percent.store(percent as i32, Ordering::Relaxed);
+                    match memory_mb {
+                        Some(mb) => state
+                            .memory_mb
+                            .store(mb.min(i64::MAX as u64) as i64, Ordering::Relaxed),
+                        None => state
+                            .memory_mb
+                            .store(GPU_MEMORY_UNAVAILABLE, Ordering::Relaxed),
+                    }
+                    state.status.store(GPU_AVAILABLE, Ordering::Relaxed);
                 }
                 None => {
                     state.status.store(GPU_UNAVAILABLE, Ordering::Relaxed);
                     state.percent.store(-1, Ordering::Relaxed);
+                    state.memory_mb.store(GPU_MEMORY_PENDING, Ordering::Relaxed);
                     nvml = None;
                     next_init = now + Duration::from_secs(5);
                 }
@@ -507,6 +554,7 @@ const NVML_ERROR_NOT_FOUND: i32 = 6;
 const NVML_ERROR_INSUFFICIENT_SIZE: i32 = 7;
 const PROCESS_UTILIZATION_LOOKBACK_MICROS: u64 = 3_000_000;
 const PROCESS_UTILIZATION_MAX_SAMPLES: u32 = 4096;
+const PROCESS_LIST_MAX_SAMPLES: u32 = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -519,12 +567,23 @@ struct NvmlProcessUtilizationSample {
     _dec_util: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NvmlProcessInfo {
+    pid: u32,
+    used_gpu_memory: u64,
+}
+
 struct Nvml {
     lib: *mut c_void,
     device: *mut c_void,
     shutdown: unsafe extern "C" fn() -> i32,
     get_process_utilization:
         unsafe extern "C" fn(*mut c_void, *mut NvmlProcessUtilizationSample, *mut u32, u64) -> i32,
+    get_compute_processes:
+        Option<unsafe extern "C" fn(*mut c_void, *mut u32, *mut NvmlProcessInfo) -> i32>,
+    get_graphics_processes:
+        Option<unsafe extern "C" fn(*mut c_void, *mut u32, *mut NvmlProcessInfo) -> i32>,
 }
 
 unsafe fn nvml_symbol<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
@@ -560,6 +619,9 @@ impl Nvml {
                 *mut u32,
                 u64,
             ) -> i32 = nvml_symbol(lib, b"nvmlDeviceGetProcessUtilization\0")?;
+            let get_compute_processes = nvml_symbol(lib, b"nvmlDeviceGetComputeRunningProcesses\0");
+            let get_graphics_processes =
+                nvml_symbol(lib, b"nvmlDeviceGetGraphicsRunningProcesses\0");
             if init() != 0 {
                 return None;
             }
@@ -578,6 +640,8 @@ impl Nvml {
                 device,
                 shutdown,
                 get_process_utilization,
+                get_compute_processes,
+                get_graphics_processes,
             })
         })();
         if loaded.is_none() {
@@ -627,6 +691,78 @@ impl Nvml {
             return None;
         }
     }
+
+    fn process_gpu_memory_mb(&self, target_pids: &HashSet<u32>) -> Option<u64> {
+        let mut processes = Vec::new();
+        let mut queried = false;
+        for query in [self.get_graphics_processes, self.get_compute_processes]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(mut list) = self.running_processes(query) {
+                processes.append(&mut list);
+                queried = true;
+            }
+        }
+        if !queried {
+            return None;
+        }
+        Some(gpu_bytes_to_mb(scoped_gpu_memory_bytes(
+            &processes,
+            target_pids,
+        )))
+    }
+
+    fn running_processes(
+        &self,
+        query: unsafe extern "C" fn(*mut c_void, *mut u32, *mut NvmlProcessInfo) -> i32,
+    ) -> Option<Vec<NvmlProcessInfo>> {
+        let mut capacity = 64u32;
+        loop {
+            let mut infos = vec![NvmlProcessInfo::default(); capacity as usize];
+            let mut count = capacity;
+            let result = unsafe { query(self.device, &mut count, infos.as_mut_ptr()) };
+            if result == NVML_SUCCESS {
+                let written = (count as usize).min(infos.len());
+                infos.truncate(written);
+                return Some(infos);
+            }
+            if result == NVML_ERROR_INSUFFICIENT_SIZE {
+                let next = if count > capacity && count <= PROCESS_LIST_MAX_SAMPLES {
+                    count
+                } else {
+                    capacity.saturating_mul(2)
+                };
+                if next > PROCESS_LIST_MAX_SAMPLES || next <= capacity {
+                    return None;
+                }
+                capacity = next;
+                continue;
+            }
+            if result == NVML_ERROR_NOT_FOUND {
+                return Some(Vec::new());
+            }
+            return None;
+        }
+    }
+}
+
+fn scoped_gpu_memory_bytes(entries: &[NvmlProcessInfo], target_pids: &HashSet<u32>) -> u64 {
+    let mut per_pid: HashMap<u32, u64> = HashMap::new();
+    for entry in entries {
+        if !target_pids.contains(&entry.pid) || entry.used_gpu_memory == u64::MAX {
+            continue;
+        }
+        per_pid
+            .entry(entry.pid)
+            .and_modify(|used| *used = (*used).max(entry.used_gpu_memory))
+            .or_insert(entry.used_gpu_memory);
+    }
+    per_pid.values().copied().fold(0u64, u64::saturating_add)
+}
+
+fn gpu_bytes_to_mb(bytes: u64) -> u64 {
+    ((bytes as f64) / (1024.0 * 1024.0)).round() as u64
 }
 
 fn scoped_gpu_percent(samples: &[NvmlProcessUtilizationSample], target_pids: &HashSet<u32>) -> u32 {
@@ -688,6 +824,12 @@ mod tests {
         assert_eq!(
             format_gpu(GpuReading::Percent(17)).as_deref(),
             Some("GPU 17%")
+        );
+        assert_eq!(format_vram(VramReading::Unavailable), None);
+        assert_eq!(format_vram(VramReading::Pending).as_deref(), Some("VRAM —"));
+        assert_eq!(
+            format_vram(VramReading::Mb(420)).as_deref(),
+            Some("VRAM 420 MB")
         );
         assert_eq!(format_cpu(Some(3.4)), "CPU 3.4%");
         assert_eq!(format_cpu(None), "CPU —");
@@ -863,6 +1005,38 @@ mod tests {
             },
         ];
         assert_eq!(scoped_gpu_percent(&high, &targets), 100);
+    }
+
+    #[test]
+    fn scoped_gpu_memory_dedupes_processes_and_sums_only_targets() {
+        let targets = HashSet::from([1, 2, 3]);
+        let mib = 1024 * 1024;
+        let entries = [
+            NvmlProcessInfo {
+                pid: 1,
+                used_gpu_memory: 80 * mib,
+            },
+            NvmlProcessInfo {
+                pid: 1,
+                used_gpu_memory: 70 * mib,
+            },
+            NvmlProcessInfo {
+                pid: 2,
+                used_gpu_memory: 20 * mib,
+            },
+            NvmlProcessInfo {
+                pid: 3,
+                used_gpu_memory: u64::MAX,
+            },
+            NvmlProcessInfo {
+                pid: 4,
+                used_gpu_memory: 500 * mib,
+            },
+        ];
+        let bytes = scoped_gpu_memory_bytes(&entries, &targets);
+        assert_eq!(bytes, 100 * mib);
+        assert_eq!(gpu_bytes_to_mb(bytes), 100);
+        assert_eq!(gpu_bytes_to_mb(3 * mib / 2), 2);
     }
 
     #[test]
