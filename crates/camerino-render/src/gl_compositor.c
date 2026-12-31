@@ -1146,7 +1146,7 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
                       float x, float y, float w, float h, float corner_radius,
                       float crop_l, float crop_t, float crop_r, float crop_b,
                       float opacity, float swizzle, float premult, float opaque, int flip,
-                      int copy, float scale, int scale_filter)
+                      int copy, int mirror_h, int mirror_v, float scale, int scale_filter)
 {
     if (!target || target->w <= 0 || target->h <= 0)
         return;
@@ -1188,6 +1188,16 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     float u1 = sx1 / tex_w;
     float v_top = flip ? 1.0f - (sy0 / tex_h) : (sy0 / tex_h);
     float v_bot = flip ? 1.0f - (sy1 / tex_h) : (sy1 / tex_h);
+    if (mirror_h) {
+        float tmp = u0;
+        u0 = u1;
+        u1 = tmp;
+    }
+    if (mirror_v) {
+        float tmp = v_top;
+        v_top = v_bot;
+        v_bot = tmp;
+    }
 
     float verts[24] = {
         nx0, ny0, u0, v_top, x, y,
@@ -1259,6 +1269,8 @@ void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
               (flags & CAM_FLAG_OPAQUE) ? 1.0f : 0.0f,
               (flags & CAM_FLAG_FLIP) ? 1 : 0,
               (flags & CAM_FLAG_COPY) ? 1 : 0,
+              (flags & CAM_FLAG_MIRROR_H) ? 1 : 0,
+              (flags & CAM_FLAG_MIRROR_V) ? 1 : 0,
               scale, scale_filter);
 }
 
@@ -1456,7 +1468,7 @@ void camerino_gl_draw_target(CamerinoGL *gl, CamerinoTarget *target, CamerinoTar
         return;
     draw_quad(gl, target, source->tex, (float)source->w, (float)source->h,
               x, y, w, h, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, opacity,
-              0.0f, 0.0f, 1.0f, 1, 0, scale, CAM_SCALE_BILINEAR);
+              0.0f, 0.0f, 1.0f, 1, 0, 0, 0, scale, CAM_SCALE_BILINEAR);
 }
 
 void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
@@ -1474,6 +1486,8 @@ void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
               (flags & CAM_FLAG_OPAQUE) ? 1.0f : 0.0f,
               (flags & CAM_FLAG_FLIP) ? 1 : 0,
               (flags & CAM_FLAG_COPY) ? 1 : 0,
+              (flags & CAM_FLAG_MIRROR_H) ? 1 : 0,
+              (flags & CAM_FLAG_MIRROR_V) ? 1 : 0,
               scale, scale_filter);
 }
 

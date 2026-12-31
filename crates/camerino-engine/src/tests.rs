@@ -3134,3 +3134,249 @@ fn background_removal_camera_cuts_out_person_and_uses_cpu_capture() {
     );
     assert_eq!(engine.background_removal_status("cam"), None);
 }
+
+#[test]
+fn render_scene_placement_flip_mirrors_content_in_both_paths() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Quadrants", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 0.0;
+    placement.y = 0.0;
+    placement.w = 160.0;
+    placement.h = 90.0;
+    placement.scale_filter = ScaleFilter::Nearest;
+    profile.scenes[0].placements.push(placement.clone());
+    let Ok(mut engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    engine.gl.make_current();
+    let pixels = [
+        255u8, 0, 0, 255, 0, 255, 0, 255, // red, green
+        0, 0, 255, 255, 255, 255, 255, 255, // blue, white
+    ];
+    let texture = engine.gl.texture_create(2, 2, &pixels);
+    let rt = engine.sources.get_mut("src-1").unwrap();
+    rt.texture = SourceTexture::Texture {
+        texture,
+        width: 2,
+        height: 2,
+        flags: FLAG_OPAQUE,
+    };
+    let dst = engine.gl.target_new(160, 90);
+    let render = |engine: &Engine, placement: &SourcePlacement| -> Vec<u8> {
+        let mut scene = engine.profile.scenes[0].clone();
+        scene.placements[0] = placement.clone();
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        buf
+    };
+    let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let expectations = [
+        (
+            false,
+            false,
+            [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]],
+        ),
+        (
+            true,
+            false,
+            [[0, 255, 0], [255, 0, 0], [255, 255, 255], [0, 0, 255]],
+        ),
+        (
+            false,
+            true,
+            [[0, 0, 255], [255, 255, 255], [255, 0, 0], [0, 255, 0]],
+        ),
+        (
+            true,
+            true,
+            [[255, 255, 255], [0, 0, 255], [0, 255, 0], [255, 0, 0]],
+        ),
+    ];
+    for filtered in [false, true] {
+        let mut base = placement.clone();
+        if filtered {
+            base.filters.push(VideoFilterConfig::new_color_correction());
+        }
+        for (flip_horizontal, flip_vertical, expected) in expectations {
+            let mut p = base.clone();
+            p.flip_horizontal = flip_horizontal;
+            p.flip_vertical = flip_vertical;
+            let buf = render(&engine, &p);
+            let samples = [
+                pixel(&buf, 40, 22),
+                pixel(&buf, 120, 22),
+                pixel(&buf, 40, 68),
+                pixel(&buf, 120, 68),
+            ];
+            for (sample, expected_color) in samples.into_iter().zip(expected) {
+                let matches =
+                    (0..3).all(|c| (sample[c] as i32 - expected_color[c] as i32).abs() < 20);
+                assert!(
+                    matches && sample[3] > 250,
+                    "filtered={filtered} flip_horizontal={flip_horizontal} \
+                     flip_vertical={flip_vertical}: got {sample:?}, expected {expected_color:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn placement_flip_mirrors_visible_crop_without_mutating_crop() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Strip", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 0.0;
+    placement.y = 0.0;
+    placement.w = 160.0;
+    placement.h = 90.0;
+    placement.crop_left = 1.0;
+    placement.scale_filter = ScaleFilter::Nearest;
+    profile.scenes[0].placements.push(placement.clone());
+    let Ok(mut engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    engine.gl.make_current();
+    let pixels = [
+        255u8, 0, 0, 255, // red
+        0, 255, 0, 255, // green
+        0, 0, 255, 255, // blue
+        255, 255, 255, 255, // white
+    ];
+    let texture = engine.gl.texture_create(4, 1, &pixels);
+    let rt = engine.sources.get_mut("src-1").unwrap();
+    rt.texture = SourceTexture::Texture {
+        texture,
+        width: 4,
+        height: 1,
+        flags: FLAG_OPAQUE,
+    };
+    let dst = engine.gl.target_new(160, 90);
+    let render = |engine: &Engine, placement: &SourcePlacement| -> Vec<u8> {
+        let mut scene = engine.profile.scenes[0].clone();
+        scene.placements[0] = placement.clone();
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        buf
+    };
+    let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let assert_rgb = |actual: [u8; 4], expected: [u8; 3], label: &str| {
+        let matches = (0..3).all(|c| (actual[c] as i32 - expected[c] as i32).abs() < 20);
+        assert!(matches, "{label}: got {actual:?}, expected {expected:?}");
+    };
+    let before = render(&engine, &placement);
+    assert_rgb(pixel(&before, 25, 45), [0, 255, 0], "left before flip");
+    assert_rgb(pixel(&before, 80, 45), [0, 0, 255], "center before flip");
+    assert_rgb(
+        pixel(&before, 135, 45),
+        [255, 255, 255],
+        "right before flip",
+    );
+
+    let mut flipped = placement.clone();
+    flipped.toggle_flip_horizontal();
+    assert_eq!(
+        (flipped.crop_left, flipped.crop_right),
+        (1.0, 0.0),
+        "flip must leave crop edges untouched"
+    );
+    let after = render(&engine, &flipped);
+    assert_rgb(pixel(&after, 25, 45), [255, 255, 255], "left after flip");
+    assert_rgb(pixel(&after, 80, 45), [0, 0, 255], "center after flip");
+    assert_rgb(pixel(&after, 135, 45), [0, 255, 0], "right after flip");
+}
+
+#[test]
+fn render_scene_drop_shadow_follows_flipped_content_alpha() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Cutout", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 40.0;
+    placement.y = 20.0;
+    placement.w = 80.0;
+    placement.h = 50.0;
+    placement.scale_filter = ScaleFilter::Nearest;
+    placement.flip_horizontal = true;
+    placement.drop_shadow_enabled = true;
+    placement.drop_shadow_color = "#0000ff".into();
+    placement.drop_shadow_offset_x = 50.0;
+    placement.drop_shadow_offset_y = 0.0;
+    placement.drop_shadow_blur = 0.0;
+    profile.scenes[0].placements.push(placement);
+    let Ok(mut engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let pixels = [
+        0u8, 255, 0, 255, // opaque left half
+        0, 0, 0, 0, // transparent right half
+    ];
+    let texture = engine.gl.texture_create(2, 1, &pixels);
+    let rt = engine.sources.get_mut("src-1").unwrap();
+    rt.texture = SourceTexture::Texture {
+        texture,
+        width: 2,
+        height: 1,
+        flags: 0,
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let content = pixel(100, 45);
+    assert!(
+        content[1] > 240 && content[0] < 15 && content[2] < 15,
+        "flipped opaque half should appear on the right {content:?}"
+    );
+    let cutout = pixel(60, 45);
+    assert!(
+        cutout[0] < 15 && cutout[1] < 15 && cutout[2] < 15,
+        "flipped transparent half should reveal the canvas {cutout:?}"
+    );
+    let shadow = pixel(140, 45);
+    assert!(
+        shadow[2] > 240 && shadow[0] < 15 && shadow[1] < 15,
+        "drop shadow should follow the flipped alpha {shadow:?}"
+    );
+}

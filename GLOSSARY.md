@@ -18,7 +18,7 @@ A reusable element defined in a Profile, shared by every Source Placement that r
 _Avoid_: Input, audio source (for visual elements)
 
 **Source Placement**:
-The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility, lock, bounds, scaling filter, fill, stroke, corner radius, shadows, video filters, backdrop filters and layer order.
+The appearance of a Source in a Scene, with its own position, size, flip, crop, opacity, visibility, lock, bounds, scaling filter, fill, stroke, corner radius, shadows, video filters, backdrop filters and layer order.
 _Avoid_: Scene item, source instance, clone
 
 **Active Source**:
@@ -33,6 +33,10 @@ A per-Source Profile boolean (`wait_until_loaded`, default `false`, omitted whil
 **Scaling Filter**:
 The sampling method used when a Source Placement scales its Source into a Scene (Nearest, Area, Bilinear or Bicubic). Outputs use the Canvas resolution directly, so there is no Canvas→Output scaling filter.
 _Avoid_: Scale mode
+
+**Flip**:
+A per-Source-Placement pair of booleans (`flip_horizontal` and `flip_vertical`, default `false`) that mirrors the Source content horizontally and/or vertically within the visible content rectangle. Toggling an axis leaves crop, Bounds mode and box, Bounds alignment, Crop to Bounds and placement geometry intact; only the content orientation inside the current visible region changes. Flip applies to the final content sampling after Video Filters, Background Removal, crop and Bounds; it leaves Fill, Stroke, Corner Radius, analytic Shadows, Backdrop Filters, Lock, hit-testing, the selection overlay, snapping and the placement rectangle unchanged, while the Drop Shadow follows the flipped content alpha. It applies to every visual Source (Solid Color has no visible effect), belongs to the Placement rather than the Source, and renders identically in Preview, Program, Transitions, Outputs and web Preview. The Inspector exposes **Flip horizontal** and **Flip vertical** in **Transform** (disabled for Solid Color); the **Crop (px)** fields continue to store source-space crop edges.
+_Avoid_: mirror source, rotate
 
 **Lock**:
 A Source Placement state that prevents selecting, dragging and resizing it on the Canvas while still allowing it to be selected and edited from the Sources list and Inspector. It does not affect rendering, snapping, visibility or Outputs.

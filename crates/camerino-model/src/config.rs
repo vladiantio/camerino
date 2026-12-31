@@ -762,6 +762,10 @@ pub struct SourcePlacement {
     pub crop_right: f32,
     #[serde(default)]
     pub crop_bottom: f32,
+    #[serde(default)]
+    pub flip_horizontal: bool,
+    #[serde(default)]
+    pub flip_vertical: bool,
     #[serde(default = "default_opacity")]
     pub opacity: f32,
     #[serde(default)]
@@ -853,6 +857,8 @@ impl SourcePlacement {
             crop_top: 0.0,
             crop_right: 0.0,
             crop_bottom: 0.0,
+            flip_horizontal: false,
+            flip_vertical: false,
             opacity: 1.0,
             scale_filter: ScaleFilter::Bilinear,
             bounds_mode: BoundsMode::Auto,
@@ -877,6 +883,18 @@ impl SourcePlacement {
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
         }
+    }
+
+    /// Toggles horizontal content mirroring without changing crop, Bounds or
+    /// alignment; only the content inside the visible region is mirrored.
+    pub fn toggle_flip_horizontal(&mut self) {
+        self.flip_horizontal = !self.flip_horizontal;
+    }
+
+    /// Toggles vertical content mirroring without changing crop, Bounds or
+    /// alignment; only the content inside the visible region is mirrored.
+    pub fn toggle_flip_vertical(&mut self) {
+        self.flip_vertical = !self.flip_vertical;
     }
 }
 
@@ -2121,7 +2139,7 @@ impl Serialize for PlacementSer<'_> {
         S: Serializer,
     {
         let placement = self.placement;
-        let field_count = if self.include_fill { 33 } else { 31 };
+        let field_count = if self.include_fill { 35 } else { 33 };
         let mut state = serializer.serialize_struct("SourcePlacement", field_count)?;
         state.serialize_field("source_id", &placement.source_id)?;
         state.serialize_field("visible", &placement.visible)?;
@@ -2134,6 +2152,8 @@ impl Serialize for PlacementSer<'_> {
         state.serialize_field("crop_top", &placement.crop_top)?;
         state.serialize_field("crop_right", &placement.crop_right)?;
         state.serialize_field("crop_bottom", &placement.crop_bottom)?;
+        state.serialize_field("flip_horizontal", &placement.flip_horizontal)?;
+        state.serialize_field("flip_vertical", &placement.flip_vertical)?;
         state.serialize_field("opacity", &placement.opacity)?;
         state.serialize_field("scale_filter", &placement.scale_filter)?;
         state.serialize_field("bounds_mode", &placement.bounds_mode)?;
@@ -2286,6 +2306,8 @@ impl From<ProfileDe> for Profile {
                     crop_top: legacy.crop_top,
                     crop_right: legacy.crop_right,
                     crop_bottom: legacy.crop_bottom,
+                    flip_horizontal: false,
+                    flip_vertical: false,
                     opacity: legacy.opacity,
                     scale_filter: ScaleFilter::Bilinear,
                     bounds_mode: BoundsMode::Auto,
@@ -3995,6 +4017,8 @@ mod tests {
         assert_eq!(placement.opacity, 1.0);
         assert_eq!(placement.scale_filter, ScaleFilter::Bilinear);
         assert_eq!(placement.crop_left, 0.0);
+        assert!(!placement.flip_horizontal);
+        assert!(!placement.flip_vertical);
         assert_eq!(placement.bounds_mode, BoundsMode::Auto);
         assert_eq!(placement.bounds_align_x, HorizontalAlign::Center);
         assert_eq!(placement.bounds_align_y, VerticalAlign::Center);
@@ -4013,6 +4037,73 @@ mod tests {
         assert_eq!(placement.drop_shadow_blur, 12.0);
         assert!(placement.shadows.is_empty());
         assert!(placement.filters.is_empty());
+    }
+
+    #[test]
+    fn placement_flip_keeps_crop_and_alignment_and_roundtrips() {
+        let legacy = "source_id = \"src-1\"\n";
+        let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
+        assert!(!parsed.flip_horizontal);
+        assert!(!parsed.flip_vertical);
+
+        let kind = SourceKind::Image {
+            path: String::new(),
+        };
+        let mut placement = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        placement.crop_left = 10.0;
+        placement.crop_top = 4.0;
+        placement.crop_right = 30.0;
+        placement.crop_bottom = 8.0;
+        placement.bounds_mode = BoundsMode::FillHeight;
+        placement.bounds_w = 640.0;
+        placement.bounds_h = 360.0;
+        placement.bounds_align_x = HorizontalAlign::Left;
+        placement.bounds_align_y = VerticalAlign::Top;
+        placement.crop_to_bounds = true;
+        placement.toggle_flip_horizontal();
+        assert!(placement.flip_horizontal);
+        assert_eq!((placement.crop_left, placement.crop_right), (10.0, 30.0));
+        assert_eq!((placement.crop_top, placement.crop_bottom), (4.0, 8.0));
+        assert_eq!(placement.bounds_mode, BoundsMode::FillHeight);
+        assert_eq!(placement.bounds_align_x, HorizontalAlign::Left);
+        assert_eq!(placement.bounds_align_y, VerticalAlign::Top);
+        assert!(placement.crop_to_bounds);
+        placement.toggle_flip_vertical();
+        assert!(placement.flip_vertical);
+        assert_eq!((placement.crop_left, placement.crop_right), (10.0, 30.0));
+        assert_eq!((placement.crop_top, placement.crop_bottom), (4.0, 8.0));
+        assert_eq!(placement.bounds_align_x, HorizontalAlign::Left);
+        assert_eq!(placement.bounds_align_y, VerticalAlign::Top);
+        placement.toggle_flip_horizontal();
+        placement.toggle_flip_vertical();
+        assert!(!placement.flip_horizontal);
+        assert!(!placement.flip_vertical);
+        assert_eq!((placement.crop_left, placement.crop_right), (10.0, 30.0));
+        assert_eq!((placement.crop_top, placement.crop_bottom), (4.0, 8.0));
+        assert_eq!(placement.bounds_align_x, HorizontalAlign::Left);
+        assert_eq!(placement.bounds_align_y, VerticalAlign::Top);
+
+        placement.flip_horizontal = true;
+        placement.flip_vertical = true;
+        let text = toml::to_string(&placement).unwrap();
+        assert!(text.contains("flip_horizontal = true"));
+        assert!(text.contains("flip_vertical = true"));
+        let roundtrip: SourcePlacement = toml::from_str(&text).unwrap();
+        assert_eq!(roundtrip, placement);
+
+        let mut profile = Profile::default();
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Image", kind));
+        profile.scenes[0].placements.push(placement);
+        let profile_text = toml::to_string_pretty(&profile).unwrap();
+        assert!(profile_text.contains("flip_horizontal = true"));
+        assert!(profile_text.contains("flip_vertical = true"));
+        let profile_roundtrip: Profile = toml::from_str(&profile_text).unwrap();
+        assert_eq!(
+            profile_roundtrip.scenes[0].placements[0],
+            profile.scenes[0].placements[0]
+        );
     }
 
     #[test]

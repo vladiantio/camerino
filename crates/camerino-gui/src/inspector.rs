@@ -505,6 +505,57 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     }
     ui.inspector_box.append(&grid);
 
+    // Flip toggles
+    let flip_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let flip_h_button = gtk4::ToggleButton::with_label("Flip horizontal");
+    flip_h_button.set_active(placement.flip_horizontal);
+    flip_h_button.set_hexpand(true);
+    let flip_v_button = gtk4::ToggleButton::with_label("Flip vertical");
+    flip_v_button.set_active(placement.flip_vertical);
+    flip_v_button.set_hexpand(true);
+    if matches!(&src.kind, SourceKind::SolidColor { .. }) {
+        flip_h_button.set_sensitive(false);
+        flip_v_button.set_sensitive(false);
+        flip_h_button.set_tooltip_text(Some("Solid Color is uniform; flipping has no effect"));
+        flip_v_button.set_tooltip_text(Some("Solid Color is uniform; flipping has no effect"));
+    } else {
+        flip_h_button.set_tooltip_text(Some("Mirror the source content horizontally"));
+        flip_v_button.set_tooltip_text(Some("Mirror the source content vertically"));
+    }
+    for (button, horizontal, label) in [
+        (&flip_h_button, true, "Flip Horizontal"),
+        (&flip_v_button, false, "Flip Vertical"),
+    ] {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        button.connect_toggled(move |button| {
+            let active = button.is_active();
+            let mut app = app_rc.borrow_mut();
+            let mut changed = false;
+            update_placement(&mut app, &id, |p| {
+                let current = if horizontal {
+                    p.flip_horizontal
+                } else {
+                    p.flip_vertical
+                };
+                if current != active {
+                    if horizontal {
+                        p.toggle_flip_horizontal();
+                    } else {
+                        p.toggle_flip_vertical();
+                    }
+                    changed = true;
+                }
+            });
+            if changed {
+                app.commit_profile(label);
+            }
+        });
+    }
+    flip_row.append(&flip_h_button);
+    flip_row.append(&flip_v_button);
+    ui.inspector_box.append(&flip_row);
+
     // Bounds
     let bounds_title = gtk4::Label::new(Some("Bounds"));
     bounds_title.set_xalign(0.0);

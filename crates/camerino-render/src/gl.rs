@@ -11,6 +11,8 @@ pub const FLAG_SWIZZLE: c_int = 2;
 pub const FLAG_FLIP: c_int = 4;
 pub const FLAG_OPAQUE: c_int = 8;
 pub const FLAG_COPY: c_int = 16;
+pub const FLAG_MIRROR_H: c_int = 32;
+pub const FLAG_MIRROR_V: c_int = 64;
 
 fn scale_filter_code(filter: ScaleFilter) -> c_int {
     match filter {

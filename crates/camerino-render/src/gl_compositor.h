@@ -12,6 +12,8 @@ extern "C" {
 #define CAM_FLAG_FLIP 4
 #define CAM_FLAG_OPAQUE 8
 #define CAM_FLAG_COPY 16
+#define CAM_FLAG_MIRROR_H 32
+#define CAM_FLAG_MIRROR_V 64
 
 typedef struct CamerinoGL CamerinoGL;
 typedef struct CamerinoTarget CamerinoTarget;

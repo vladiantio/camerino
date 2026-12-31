@@ -930,6 +930,13 @@ impl Engine {
     ) {
         let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
         let background = self.background_filter_input(&placement.source_id);
+        let mut mirror_flags = 0;
+        if placement.flip_horizontal {
+            mirror_flags |= FLAG_MIRROR_H;
+        }
+        if placement.flip_vertical {
+            mirror_flags |= FLAG_MIRROR_V;
+        }
         match &rt.texture {
             SourceTexture::None => {}
             SourceTexture::Texture {
@@ -986,7 +993,7 @@ impl Engine {
                                         crop_r,
                                         crop_b,
                                         opacity,
-                                        FLAG_FLIP | FLAG_PREMULT,
+                                        FLAG_FLIP | FLAG_PREMULT | mirror_flags,
                                         scale,
                                         placement.scale_filter,
                                     );
@@ -1011,7 +1018,7 @@ impl Engine {
                                     0.0,
                                     0.0,
                                     opacity,
-                                    *flags,
+                                    *flags | mirror_flags,
                                     scale,
                                     placement.scale_filter,
                                 );
@@ -1031,7 +1038,7 @@ impl Engine {
                                     crop_r,
                                     crop_b,
                                     opacity,
-                                    *flags,
+                                    *flags | mirror_flags,
                                     scale,
                                     placement.scale_filter,
                                 );
@@ -1077,7 +1084,7 @@ impl Engine {
                                             geometry.crop_right,
                                             geometry.crop_bottom,
                                             opacity,
-                                            FLAG_FLIP | FLAG_PREMULT,
+                                            FLAG_FLIP | FLAG_PREMULT | mirror_flags,
                                             scale,
                                             placement.scale_filter,
                                         );
@@ -1099,7 +1106,7 @@ impl Engine {
                                     geometry.crop_right,
                                     geometry.crop_bottom,
                                     opacity,
-                                    FLAG_FLIP | FLAG_PREMULT,
+                                    FLAG_FLIP | FLAG_PREMULT | mirror_flags,
                                     scale,
                                     placement.scale_filter,
                                 );

@@ -40,8 +40,8 @@ use camerino_model::config::{
 };
 use camerino_output::backend::RealOutputBackend;
 use camerino_render::gl::{
-    GlEngine, GlTarget, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_OPAQUE, FLAG_PREMULT,
-    FLAG_SWIZZLE, TARGET_R8, TARGET_RGB8,
+    GlEngine, GlTarget, YuvFrameConverter, FLAG_COPY, FLAG_FLIP, FLAG_MIRROR_H, FLAG_MIRROR_V,
+    FLAG_OPAQUE, FLAG_PREMULT, FLAG_SWIZZLE, TARGET_R8, TARGET_RGB8,
 };
 use camerino_render::render_util::{color_to_rgb, load_image, render_text};
 use camerino_web::{WebEngine, WebView};

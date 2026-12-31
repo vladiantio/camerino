@@ -213,8 +213,9 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   `Canvas — <scene>` outside Studio Mode and `Preview — <scene>` inside it.
 - Click selects, drag moves and the eight handles resize the selected unlocked placement; corners
   resize both axes, edge midpoints one, the opposite side/corner stays anchored. Dragging past
-  the anchor flips geometrically; `Shift` preserves the starting aspect ratio on corners; `Ctrl`
-  inverts snapping (Preferences → Snapping) with temporary alignment guides; minimum side 16 px.
+  the anchor flips geometrically without mirroring content; `Shift` preserves the starting aspect
+  ratio on corners; `Ctrl` inverts snapping (Preferences → Snapping) with temporary alignment
+  guides; minimum side 16 px.
 - While Bounds is active, dragging moves the Bounds box and all handles resize it (including its
   position when dragging left/top edges); Transform Width/Height become read-only in the
   Inspector.
@@ -246,7 +247,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - Top to bottom for a visual Source Placement: Source heading, optional `Used in N scenes`
   caption, Source name entry, `Visible`, `Locked`, optional `Shutdown when not visible` (Media,
   Browser, Camera, Monitor and Window only), optional `Wait until loaded before scene change`
-  (shown while shutdown is enabled), `Opacity`, `Transform` (X, Y, Width, Height),
+  (shown while shutdown is enabled), `Opacity`, `Transform` (X, Y, Width, Height), `Flip
+  horizontal` and `Flip vertical` toggles (disabled for Solid Color),
   `Bounds` (Mode, 3×3 Alignment, Width, Height, `Crop to bounds`), `Crop (px)` (Left, Top, Right,
   Bottom), `Scaling filter`, `Fill` (Enabled, Color), `Stroke` (Enabled, Color, Width,
   Alignment), `Corners` (Radius), `Drop Shadow` (Enabled, Color, Offset X, Offset Y, Blur), `Shadows` (list plus `Add shadow`), `Video Filters…`, `Backdrop Filters…`, and type-specific settings
@@ -395,8 +397,9 @@ State read by the main window:
 - `scenes[]` (`id`, `name`), active preview/program Scene ids; per-Scene `placements` (stored
   bottom-to-top, listed topmost first) with `visible` and `locked`.
 - `sources[]` (`id`, `name`, `kind`) and per-placement properties: `x`, `y`, `w`, `h`,
-  `bounds_mode`, bounds alignment and box size, crop edges, `scale_filter`, opacity, fill,
-  stroke, corners, drop shadow, shadows, video filters; type-specific fields.
+  `flip_horizontal`, `flip_vertical`, `bounds_mode`, bounds alignment and box size, crop edges,
+  `scale_filter`, opacity, fill, stroke, corners, drop shadow, shadows, video filters;
+  type-specific fields.
 - Transition kind, duration and Stinger settings; undo/redo availability and step tooltips.
 - `audio_channels[]` (name, volume, muted, monitor, kind, runtime active-in-Program/device
   status).
