@@ -373,7 +373,7 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   and closes the dialog, and `Close` or `Esc` dismisses it without changes.
 - **Scene name dialogs**: add (`Scene N`), duplicate (`<name> N`), rename; validation errors
   stay inline.
-- **Preferences**: preview box/FPS, web interface (enabled/bind/port, address, token), snapping, encoders, shared output color, Recording,
+- **Preferences**: preview box/FPS, web interface (enabled, web preview, bind/port, address, token), snapping, encoders, shared output color, Recording,
   Streaming, tray, **Browser** (shared persistent session directory and **Clear browser
   data…** with destructive confirmation), and other profile/global options.
 - **Browser interaction window** (`Interact` in the Browser Inspector): independent resizable

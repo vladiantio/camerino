@@ -10,6 +10,7 @@
     CircleExclamationPoint,
     Clapperboard,
     Eye,
+    EyeOff,
     FolderOpen,
     Info,
     Layers,
@@ -71,6 +72,7 @@
     confirm_stream_stop: boolean;
     auth_required: boolean;
     web_enabled: boolean;
+    preview_enabled: boolean;
     web_error: string | null;
     viewer_count: number;
     max_viewers: number;
@@ -102,6 +104,15 @@
   let eventsInitialized = false;
   let previewNonce = 0;
   let previewFailed = false;
+  const previewHiddenKey = 'camerino.web.previewHidden';
+  function readPreviewHidden(): boolean {
+    try {
+      return window.localStorage.getItem(previewHiddenKey) === '1';
+    } catch {
+      return false;
+    }
+  }
+  let previewHidden = readPreviewHidden();
   let modal: ModalState | null = null;
   let selectedProfile = '';
   let pendingAudio: Record<string, boolean> = {};
@@ -473,6 +484,19 @@
     previewNonce += 1;
   }
 
+  function togglePreview() {
+    previewHidden = !previewHidden;
+    try {
+      window.localStorage.setItem(previewHiddenKey, previewHidden ? '1' : '0');
+    } catch {
+      // Ignore unavailable or blocked localStorage.
+    }
+    if (!previewHidden) {
+      previewFailed = false;
+      previewNonce += 1;
+    }
+  }
+
   fetchState();
   const poll = window.setInterval(fetchState, 500);
   window.addEventListener('beforeunload', () => window.clearInterval(poll));
@@ -625,54 +649,84 @@
       <header class="preview-head">
         <h2 data-slot="title" class="card-title"><MonitorPlay aria-hidden="true" />Program</h2>
         <p data-slot="description">{state.program_scene || '—'}</p>
-        <span
-          class="badge"
-          data-variant={state.streaming ? 'outline' : 'secondary'}
-          data-slot="action"
-          class:live={state.streaming && state.stream_state === 'live'}
-        >
-          {#if state.streaming}
-            {#if state.stream_state === 'reconnecting'}
-              <RefreshCw aria-hidden="true" data-icon="inline-start" />
-            {:else}
-              <RadioTower aria-hidden="true" data-icon="inline-start" />
-            {/if}
-          {:else}
-            <Circle aria-hidden="true" data-icon="inline-start" />
+        <div data-slot="action" class="preview-actions">
+          {#if state.preview_enabled}
+            <button
+              type="button"
+              class="btn"
+              data-variant="ghost"
+              data-size="icon-sm"
+              aria-label={previewHidden ? 'Show preview' : 'Hide preview'}
+              title={previewHidden ? 'Show preview' : 'Hide preview'}
+              on:click={togglePreview}
+            >
+              {#if previewHidden}
+                <EyeOff aria-hidden="true" />
+              {:else}
+                <Eye aria-hidden="true" />
+              {/if}
+            </button>
           {/if}
-          {state.streaming
-            ? state.stream_state === 'reconnecting'
-              ? 'Stream reconnecting'
-              : 'Live'
-            : 'Idle'}
-        </span>
+          <span
+            class="badge"
+            data-variant={state.streaming ? 'outline' : 'secondary'}
+            class:live={state.streaming && state.stream_state === 'live'}
+          >
+            {#if state.streaming}
+              {#if state.stream_state === 'reconnecting'}
+                <RefreshCw aria-hidden="true" data-icon="inline-start" />
+              {:else}
+                <RadioTower aria-hidden="true" data-icon="inline-start" />
+              {/if}
+            {:else}
+              <Circle aria-hidden="true" data-icon="inline-start" />
+            {/if}
+            {state.streaming
+              ? state.stream_state === 'reconnecting'
+                ? 'Stream reconnecting'
+                : 'Live'
+              : 'Idle'}
+          </span>
+        </div>
       </header>
       <section class="card-body preview-body">
-        <div class="preview-frame">
-          {#if previewFailed}
-            <div class="preview-error">
-              <div class="empty">
-                <header>
-                  <figure><MonitorOff aria-hidden="true" /></figure>
-                  <p>Preview stream unavailable (disconnected or too many viewers).</p>
-                </header>
-                <section>
-                  <button type="button" class="btn" data-variant="outline" data-size="sm" on:click={retryPreview}>
-                    <RefreshCw aria-hidden="true" data-icon="inline-start" />
-                    Retry
-                  </button>
-                </section>
+        {#if !state.preview_enabled}
+          <p class="preview-notice">
+            <MonitorOff aria-hidden="true" />
+            <span>Preview disabled</span>
+          </p>
+        {:else if previewHidden}
+          <p class="preview-notice">
+            <EyeOff aria-hidden="true" />
+            <span>Preview hidden</span>
+          </p>
+        {:else}
+          <div class="preview-frame">
+            {#if previewFailed}
+              <div class="preview-error">
+                <div class="empty">
+                  <header>
+                    <figure><MonitorOff aria-hidden="true" /></figure>
+                    <p>Preview stream unavailable (disconnected or too many viewers).</p>
+                  </header>
+                  <section>
+                    <button type="button" class="btn" data-variant="outline" data-size="sm" on:click={retryPreview}>
+                      <RefreshCw aria-hidden="true" data-icon="inline-start" />
+                      Retry
+                    </button>
+                  </section>
+                </div>
               </div>
-            </div>
-          {/if}
-          {#if !previewFailed}
-            <img
-              src={`/preview.mjpeg?t=${previewNonce}`}
-              alt="Program preview"
-              on:error={() => (previewFailed = true)}
-            />
-          {/if}
-        </div>
+            {/if}
+            {#if !previewFailed}
+              <img
+                src={`/preview.mjpeg?t=${previewNonce}`}
+                alt="Program preview"
+                on:error={() => (previewFailed = true)}
+              />
+            {/if}
+          </div>
+        {/if}
         <div class="status-row">
           <span class="badge" data-variant={state.recording ? 'destructive' : 'secondary'}>
             {#if state.recording}

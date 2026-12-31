@@ -150,6 +150,8 @@ pub struct WebConfig {
     pub bind: String,
     #[serde(default = "default_web_port")]
     pub port: u32,
+    #[serde(default = "default_true")]
+    pub preview_enabled: bool,
     #[serde(default = "default_web_preview_fps")]
     pub preview_fps: u32,
     #[serde(default = "default_web_preview_max_width")]
@@ -168,6 +170,7 @@ impl Default for WebConfig {
             enabled: true,
             bind: default_web_bind(),
             port: default_web_port(),
+            preview_enabled: true,
             preview_fps: default_web_preview_fps(),
             preview_max_width: default_web_preview_max_width(),
             preview_max_height: default_web_preview_max_height(),
@@ -189,6 +192,7 @@ impl WebConfig {
             enabled: self.enabled,
             bind,
             port: self.port.clamp(MIN_WEB_PORT, MAX_WEB_PORT),
+            preview_enabled: self.preview_enabled,
             preview_fps: self
                 .preview_fps
                 .clamp(MIN_WEB_PREVIEW_FPS, MAX_WEB_PREVIEW_FPS),
@@ -3864,6 +3868,7 @@ mod tests {
         assert!(legacy.web.enabled);
         assert_eq!(legacy.web.bind, "127.0.0.1");
         assert_eq!(legacy.web.port, 8765);
+        assert!(legacy.web.preview_enabled);
         assert_eq!(legacy.web.preview_fps, 15);
         assert_eq!(legacy.web.preview_max_width, 1280);
         assert_eq!(legacy.web.preview_max_height, 720);
@@ -3877,13 +3882,20 @@ mod tests {
         assert!(!partial.web.enabled);
         assert_eq!(partial.web.bind, "0.0.0.0");
         assert_eq!(partial.web.port, 9000);
+        assert!(partial.web.preview_enabled);
         assert_eq!(partial.web.preview_fps, 15);
         assert_eq!(partial.web.max_viewers, 2);
+
+        let disabled_preview: GlobalConfig =
+            toml::from_str("active_profile = \"default\"\n[web]\npreview_enabled = false\n")
+                .unwrap();
+        assert!(!disabled_preview.web.preview_enabled);
 
         let text = toml::to_string_pretty(&GlobalConfig::default()).unwrap();
         assert!(text.contains("[web]"));
         assert!(text.contains("bind = \"127.0.0.1\""));
         assert!(text.contains("port = 8765"));
+        assert!(text.contains("preview_enabled = true"));
         let roundtrip: GlobalConfig = toml::from_str(&text).unwrap();
         assert_eq!(roundtrip, GlobalConfig::default());
 

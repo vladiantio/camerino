@@ -11,6 +11,7 @@ Global settings live in `~/.config/camerino/config.toml` under `[web]`:
 enabled = true             # serve the web interface at startup
 bind = "127.0.0.1"         # literal IPv4 or IPv6 address; "0.0.0.0" exposes all interfaces
 port = 8765                # 1-65535
+preview_enabled = true     # serve /preview.mjpeg and encode preview frames
 preview_fps = 15           # MJPEG preview cadence, 1-60
 preview_max_width = 1280   # preview box width, up to 3840
 preview_max_height = 720   # preview box height, up to 2160
@@ -20,9 +21,11 @@ max_viewers = 4            # simultaneous MJPEG viewers, 1-16
 
 Out-of-range values are clamped; an invalid `bind` falls back to `127.0.0.1`. `enabled`, `bind`, `port` and preview settings apply after restarting Camerino. The default is loopback-only (`http://127.0.0.1:8765/`); set `bind = "0.0.0.0"` (or a specific LAN address) to reach it from other devices.
 
+`preview_enabled` defaults to `true`. When set to `false`, the web preview pipeline is off: the engine does not create the preview target or encode JPEG frames, `/preview.mjpeg` responds `404` with the plain-text body `Preview disabled`, `/api/state` reports `"preview_enabled": false`, and `viewer_count` stays `0`.
+
 If the configured address/port cannot be bound, Camerino keeps running without the web interface, logs the error, shows one notification, and displays the error under **Preferences → Web**. The web interface is available in GUI and headless instances alike and works with the window hidden and with `[preview] enabled = false`.
 
-**Preferences → Web** shows the effective address, the web token with **Copy**, a **Regenerate** button that invalidates existing sessions, and controls for `enabled`, `bind` and `port`. Preview tuning keys live only in `config.toml`.
+**Preferences → Web** shows the effective address, the web token with **Copy**, a **Regenerate** button that invalidates existing sessions, and controls for `enabled`, `preview_enabled` (**Enable web preview**), `bind` and `port`. Preview tuning keys (`preview_fps`, `preview_max_width`, `preview_max_height`, `preview_quality`, `max_viewers`) live only in `config.toml`.
 
 ## Security
 
@@ -42,7 +45,7 @@ The static SPA assets are public; they contain no secrets.
 
 The SPA is served in English, is responsive/mobile-first and follows the system light/dark scheme. From top to bottom it shows:
 
-- The live **Program** preview over MJPEG with connection state, Recording status (elapsed, pause/resume, file path), Stream status (idle/live/reconnecting, elapsed, bitrate) and any web server startup error.
+- The live **Program** preview over MJPEG with connection state, Recording status (elapsed, pause/resume, file path), Stream status (idle/live/reconnecting, elapsed, bitrate) and any web server startup error. Its header has an eye toggle to hide/show the preview locally in that browser: hiding replaces the image with a compact **Preview hidden** notice and unmounts `<img>` so no `/preview.mjpeg` connection is opened, keeps the header, toggle and status row, and persists the preference in `localStorage` (read on page load, without live sync between open tabs). When the server disables the preview, the toggle is hidden and a compact **Preview disabled** notice is shown regardless of the browser preference, which is preserved for when the server re-enables it.
 - **Outputs**: Start/Stop Recording, Pause/Resume, Start/Stop Streaming.
 - **Scenes**: Studio Mode toggle; in Studio Mode the current Preview/Program names plus **Take** and **Cut**; scene rows switch the Preview scene in Studio Mode or run the selected Transition otherwise, and each row has its own **Cut** button.
 - **Audio**: mute and volume (0–100 %) per audio channel; volume changes are debounced and persisted.
@@ -55,17 +58,19 @@ Confirmations happen in-page: starting/stopping a Stream follows `confirm_stream
 
 The engine keeps a dedicated GL preview target sized by `[web] preview_max_width/preview_max_height` while preserving the Canvas aspect ratio. It is created only while at least one web viewer is connected and rendered at `preview_fps`; it is independent of the GUI `[preview]` target, window visibility and `preview.enabled`. A single render/JPEG encode per cadence tick is shared by all viewers; when the Program has not changed, the last encoded JPEG is re-sent without re-rendering or re-encoding. The first frame is delivered as soon as it is available, and frames are sent over `/preview.mjpeg` as `multipart/x-mixed-replace; boundary=camerino`.
 
+With `[web] preview_enabled = false`, the engine never creates the target or encodes JPEG frames, `/preview.mjpeg` responds `404` with plain text `Preview disabled`, and no viewer slots are registered.
+
 A viewer that does not accept data for about 2 seconds is disconnected and its slot freed. Requests beyond `max_viewers` receive `503` with a plain-text message; existing viewers continue normally. There is no audio stream in v1.
 
 ## HTTP API
 
-State is polled from `GET /api/state` about every 500 ms; mutations are JSON POSTs. The state includes the CLI status fields plus `scenes`, `preview_scene_id`/`program_scene_id`, `pending_scene`/`pending_scene_id` (`null` when no Scene change is waiting), `profiles`, `audio_channels`, `transition_selected`/`transition_active`, confirmation flags, `auth_required`, `web_error`, `viewer_count`/`max_viewers`, a `revision` counter and recent `events` with ids. Each entry in `scenes` also has a `pending` flag for the Scene waiting to load; while a Scene change is pending, `POST /api/scene`, `/api/studio/preview`, `/api/studio/take` and `/api/studio/cut` respond immediately with `Scene change pending: <name>` and the operation applies once the target's wait-enabled shut-down Sources are ready (another Scene request supersedes the wait, requesting the current Scene cancels it, and Take/Cut/Studio Mode changes are rejected while pending).
+State is polled from `GET /api/state` about every 500 ms; mutations are JSON POSTs. The state includes the CLI status fields plus `scenes`, `preview_scene_id`/`program_scene_id`, `pending_scene`/`pending_scene_id` (`null` when no Scene change is waiting), `profiles`, `audio_channels`, `transition_selected`/`transition_active`, confirmation flags, `auth_required`, `preview_enabled`, `web_error`, `viewer_count`/`max_viewers`, a `revision` counter and recent `events` with ids. Each entry in `scenes` also has a `pending` flag for the Scene waiting to load; while a Scene change is pending, `POST /api/scene`, `/api/studio/preview`, `/api/studio/take` and `/api/studio/cut` respond immediately with `Scene change pending: <name>` and the operation applies once the target's wait-enabled shut-down Sources are ready (another Scene request supersedes the wait, requesting the current Scene cancels it, and Take/Cut/Studio Mode changes are rejected while pending).
 
 | Endpoint | Purpose |
 |---|---|
 | `GET /` and `/assets/{app.js,app.css}` | Embedded Svelte SPA |
 | `GET /api/state` | Full state snapshot |
-| `GET /preview.mjpeg` | Program MJPEG stream |
+| `GET /preview.mjpeg` | Program MJPEG stream (`404` with `Preview disabled` when disabled) |
 | `POST /api/login` | `{"token":"...","remember":false}` → session or 400-day remembered cookie |
 | `POST /api/logout` | Clear session cookie |
 | `POST /api/record` | `{"action":"start\|stop\|toggle\|pause\|resume"}` |

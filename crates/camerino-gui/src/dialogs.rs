@@ -861,10 +861,19 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     web_enabled_row.append(&web_enabled_lbl);
     web_enabled_row.append(&web_enabled);
     web_grid.attach(&web_enabled_row, 0, 0, 2, 1);
+    let web_preview_enabled_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let web_preview_enabled_lbl = gtk4::Label::new(Some("Enable web preview"));
+    web_preview_enabled_lbl.set_xalign(0.0);
+    web_preview_enabled_lbl.set_hexpand(true);
+    let web_preview_enabled = gtk4::Switch::new();
+    web_preview_enabled.set_active(web_cfg.preview_enabled);
+    web_preview_enabled_row.append(&web_preview_enabled_lbl);
+    web_preview_enabled_row.append(&web_preview_enabled);
+    web_grid.attach(&web_preview_enabled_row, 0, 1, 2, 1);
     let web_bind = gtk4::Entry::new();
     web_bind.set_text(&web_cfg.bind);
     web_bind.set_placeholder_text(Some("127.0.0.1"));
-    attach_row(&web_grid, 1, "Bind address", &web_bind);
+    attach_row(&web_grid, 2, "Bind address", &web_bind);
     let web_port = spin_new(
         config::MIN_WEB_PORT as f64,
         config::MAX_WEB_PORT as f64,
@@ -872,7 +881,7 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         0,
     );
     web_port.set_value(web_cfg.port as f64);
-    attach_row(&web_grid, 2, "Port", &web_port);
+    attach_row(&web_grid, 3, "Port", &web_port);
     let web_url_text = {
         let app = app_rc.borrow();
         match app.web.as_ref() {
@@ -896,7 +905,7 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     web_url_label.set_hexpand(true);
     web_url_label.set_selectable(true);
     web_url_label.set_wrap(true);
-    attach_row(&web_grid, 3, "Address", &web_url_label);
+    attach_row(&web_grid, 4, "Address", &web_url_label);
     let web_token_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let web_token_entry = gtk4::Entry::new();
     web_token_entry.set_hexpand(true);
@@ -910,7 +919,7 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     web_token_row.append(&web_token_entry);
     web_token_row.append(&web_copy_btn);
     web_token_row.append(&web_regen_btn);
-    attach_row(&web_grid, 4, "Web token", &web_token_row);
+    attach_row(&web_grid, 5, "Web token", &web_token_row);
     let web_note = gtk4::Label::new(Some(
         "The web interface is served over HTTP. Binding beyond localhost requires the web token for login; use a reverse proxy for TLS. Changes to enabled, bind, port and preview settings apply after restarting Camerino.",
     ));
@@ -918,13 +927,13 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     web_note.set_hexpand(true);
     web_note.set_wrap(true);
     web_note.add_css_class("dim-label");
-    web_grid.attach(&web_note, 0, 5, 2, 1);
+    web_grid.attach(&web_note, 0, 6, 2, 1);
     let web_msg = gtk4::Label::new(None);
     web_msg.set_xalign(0.0);
     web_msg.set_hexpand(true);
     web_msg.set_wrap(true);
     web_msg.add_css_class("dim-label");
-    web_grid.attach(&web_msg, 0, 6, 2, 1);
+    web_grid.attach(&web_msg, 0, 7, 2, 1);
     {
         let web_token_entry = web_token_entry.clone();
         let web_msg = web_msg.clone();
@@ -1283,6 +1292,7 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
         let cstop_switch = cstop_switch.clone();
         let preview_enabled = preview_enabled.clone();
         let web_enabled = web_enabled.clone();
+        let web_preview_enabled = web_preview_enabled.clone();
         let web_bind = web_bind.clone();
         let web_port = web_port.clone();
         let snap_enabled = snap_enabled.clone();
@@ -1368,6 +1378,7 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
             app.global.preview = preview_cfg.clone();
             app.engine.set_preview_config(&preview_cfg);
             app.global.web.enabled = web_enabled.is_active();
+            app.global.web.preview_enabled = web_preview_enabled.is_active();
             app.global.web.bind = web_bind.text().trim().to_string();
             app.global.web.port = web_port.value().round().max(0.0) as u32;
             app.global.web = app.global.web.clamped();

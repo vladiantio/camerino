@@ -983,6 +983,14 @@ impl App {
                 "web_enabled".into(),
                 serde_json::json!(self.global.web.enabled),
             );
+            obj.insert(
+                "preview_enabled".into(),
+                serde_json::json!(self
+                    .web
+                    .as_ref()
+                    .map(|server| server.preview_enabled())
+                    .unwrap_or_else(|| self.global.web.clamped().preview_enabled)),
+            );
             obj.insert("web_error".into(), serde_json::json!(self.web_error));
             obj.insert(
                 "viewer_count".into(),

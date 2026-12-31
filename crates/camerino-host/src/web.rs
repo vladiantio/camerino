@@ -537,6 +537,9 @@ impl WebShared {
     }
 
     fn register_viewer(self: &Arc<Self>) -> Result<Arc<Viewer>, ()> {
+        if !self.config.preview_enabled {
+            return Err(());
+        }
         let mut viewers = self.viewers.lock().unwrap();
         viewers.retain(|v| !v.closed.load(Ordering::Acquire));
         if viewers.len() >= self.config.max_viewers.max(1) as usize {
@@ -718,6 +721,10 @@ impl WebServer {
         self.shared.viewer_count()
     }
 
+    pub fn preview_enabled(&self) -> bool {
+        self.config.preview_enabled
+    }
+
     pub fn auth_required(&self) -> bool {
         self.shared.auth.auth_required()
     }
@@ -809,10 +816,10 @@ pub fn tick(app_rc: &Rc<RefCell<crate::app::App>>) {
         };
         let _ = item.reply.send(resp);
     }
-    if shared.viewer_count() > 0 {
+    if shared.config.preview_enabled && shared.viewer_count() > 0 {
         shared.close_stale_viewers();
     }
-    let active = shared.viewer_count() > 0;
+    let active = shared.config.preview_enabled && shared.viewer_count() > 0;
     let period = Duration::from_secs_f64(1.0 / shared.config.preview_fps.max(1) as f64);
     let now = Instant::now();
     let mut capture_pending;
@@ -1242,6 +1249,15 @@ fn handle_logout(req: Request, shared: &Arc<WebShared>) {
 }
 
 fn handle_mjpeg(req: Request, shared: Arc<WebShared>) {
+    if !shared.config.preview_enabled {
+        let _ = req.respond(text_response(
+            404,
+            "text/plain; charset=utf-8",
+            b"Preview disabled",
+            "no-store",
+        ));
+        return;
+    }
     let refresh_cookie = match auth_check(&shared, &req) {
         Ok(cookie) => cookie,
         Err(resp) => {
@@ -1299,6 +1315,7 @@ mod tests {
             enabled: true,
             bind: "127.0.0.1".into(),
             port: 8765,
+            preview_enabled: true,
             preview_fps: 15,
             preview_max_width: 1280,
             preview_max_height: 720,
@@ -1481,6 +1498,32 @@ mod tests {
         shared.unregister_viewer(first.id);
         assert!(shared.register_viewer().is_ok());
         shared.unregister_viewer(second.id);
+    }
+
+    #[test]
+    fn disabled_preview_rejects_viewers_and_returns_404() {
+        let mut cfg = test_config(Path::new("."));
+        cfg.preview_enabled = false;
+        let shared = Arc::new(WebShared {
+            config: cfg.clone(),
+            auth: Arc::new(WebAuth::new(false, "token".to_string())),
+            queue: Mutex::new(VecDeque::new()),
+            viewers: Mutex::new(Vec::new()),
+            next_viewer_id: AtomicU64::new(1),
+            cached_jpeg: Mutex::new(None),
+            scheduler: Mutex::new(FrameScheduler::default()),
+            shutdown: AtomicBool::new(false),
+        });
+        assert!(shared.register_viewer().is_err());
+        let auth = Arc::new(WebAuth::new(false, "token".to_string()));
+        let server =
+            WebServer::start_on_with_auth(cfg, SocketAddr::from(([127, 0, 0, 1], 0)), auth)
+                .unwrap();
+        assert!(!server.preview_enabled());
+        assert_eq!(server.viewer_count(), 0);
+        let response = request(server.local_addr(), "GET", "/preview.mjpeg", &[], "");
+        assert_eq!(response.status, 404);
+        assert_eq!(response.body, "Preview disabled");
     }
 
     fn test_server(bind: &str, max_viewers: u32) -> (WebServer, SocketAddr, String) {
