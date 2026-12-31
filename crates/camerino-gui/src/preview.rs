@@ -260,6 +260,9 @@ pub fn sync_preview_frame_clock(app_rc: &Rc<RefCell<App>>) {
             app.global.preview.clamped().fps,
         )
     };
+    if let Ok(mut app) = app_rc.try_borrow_mut() {
+        app.engine.set_preview_active(desired);
+    }
     if !desired {
         reset_steady_preview();
         UI.with(|cell| {

@@ -37,6 +37,7 @@ CamerinoWeb *camerino_web_new(const char *url, int width, int height, int transp
                               const char *css, const char *js, int muted,
                               const CamerinoWebCallbacks *callbacks);
 void camerino_web_set_muted(CamerinoWeb *web, int muted);
+void camerino_web_set_visible(CamerinoWeb *web, int visible);
 void camerino_web_reload(CamerinoWeb *web);
 void camerino_web_load_uri(CamerinoWeb *web, const char *uri);
 void camerino_web_load_html(CamerinoWeb *web, const char *content, const char *base_uri);

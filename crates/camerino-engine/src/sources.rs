@@ -7,6 +7,21 @@ impl Engine {
         kind: PortalSource,
         restore_token: Option<String>,
     ) {
+        if !self.sources.contains_key(&source_id) {
+            let Some(src) = self.profile.source(&source_id).cloned() else {
+                self.emit(EngineEvent::Error("Source not found".to_string()));
+                return;
+            };
+            if !src.shuts_down_when_not_visible() {
+                self.emit(EngineEvent::Error("Source not found".to_string()));
+                return;
+            }
+            let profile = self.profile.clone();
+            let fp = Self::kind_fingerprint(&src.kind, &profile.canvas);
+            let rt = self.create_runtime(&src, &profile, fp);
+            self.sources.insert(source_id.clone(), rt);
+        }
+        self.portal_selection_pending.insert(source_id.clone());
         if let Some(rt) = self.sources.get_mut(&source_id) {
             if let Some(stop) = rt.portal_stop.take() {
                 let _ = stop.send(());
@@ -14,9 +29,6 @@ impl Engine {
             rt.capture = None;
             rt.token = restore_token.clone();
             rt.capture_status = "Selecting source…".to_string();
-        } else {
-            self.emit(EngineEvent::Error("Source not found".to_string()));
-            return;
         }
         portal::request_screencast(kind, restore_token, source_id, self.portal_tx.clone());
     }
@@ -52,8 +64,11 @@ impl Engine {
         }));
         let hint_w = self.profile.canvas.width.max(640);
         let hint_h = self.profile.canvas.height.max(360);
+        let wanted = Arc::new(AtomicBool::new(true));
         let cb_latest = latest.clone();
         let dma_latest = latest.clone();
+        let cb_wanted = wanted.clone();
+        let dma_wanted = wanted.clone();
         let modifiers = if prefer_cpu {
             Vec::new()
         } else {
@@ -69,11 +84,12 @@ impl Engine {
                 height_hint: hint_h,
                 fixed_format,
             },
-            Box::new(capture_callback_for(cb_latest)),
-            Box::new(dma_capture_callback_for(dma_latest)),
+            Box::new(capture_callback_for(cb_latest, cb_wanted)),
+            Box::new(dma_capture_callback_for(dma_latest, dma_wanted)),
         )?;
         Ok(CaptureRuntime {
             latest,
+            wanted,
             _capture: capture,
             uploaded_generation: 0,
             import_error_logged: false,
@@ -168,29 +184,32 @@ impl Engine {
                 Err(_) => break,
             };
             match event {
-                PortalEvent::Finished { user_id, result } => match result {
-                    Ok(started) => self.handle_portal_started(user_id, started),
-                    Err(e) => {
-                        let mut clear_token = false;
-                        if let Some(rt) = self.sources.get_mut(&user_id) {
-                            let had_token = rt.token.is_some();
-                            rt.capture_status = format!("Selection failed: {e}");
-                            if had_token {
-                                rt.token = None;
-                                clear_token = true;
+                PortalEvent::Finished { user_id, result } => {
+                    self.portal_selection_pending.remove(&user_id);
+                    match result {
+                        Ok(started) => self.handle_portal_started(user_id, started),
+                        Err(e) => {
+                            let mut clear_token = false;
+                            if let Some(rt) = self.sources.get_mut(&user_id) {
+                                let had_token = rt.token.is_some();
+                                rt.capture_status = format!("Selection failed: {e}");
+                                if had_token {
+                                    rt.token = None;
+                                    clear_token = true;
+                                }
                             }
+                            if clear_token {
+                                self.events.push(EngineEvent::SourceToken {
+                                    source_id: user_id.clone(),
+                                    token: None,
+                                });
+                            }
+                            self.emit(EngineEvent::Error(format!(
+                                "Screen capture selection failed: {e}"
+                            )));
                         }
-                        if clear_token {
-                            self.events.push(EngineEvent::SourceToken {
-                                source_id: user_id.clone(),
-                                token: None,
-                            });
-                        }
-                        self.emit(EngineEvent::Error(format!(
-                            "Screen capture selection failed: {e}"
-                        )));
                     }
-                },
+                }
             }
         }
     }

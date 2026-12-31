@@ -173,6 +173,7 @@ impl Engine {
             conversion: start.conversion,
             clock: self.clock.clone(),
         });
+        self.update_source_activity();
         Ok(path)
     }
 
@@ -186,6 +187,7 @@ impl Engine {
         let _ = self.output.stop_recording();
         self.recording = None;
         self.clear_output_converters_if_idle();
+        self.update_source_activity();
         self.emit(EngineEvent::Error(format!("Recording failed: {error}")));
     }
 
@@ -201,6 +203,7 @@ impl Engine {
         }
         let result = self.output.stop_recording();
         self.clear_output_converters_if_idle();
+        self.update_source_activity();
         match result {
             Ok(Some(path)) => {
                 self.emit(EngineEvent::RecordingSaved(path.clone()));

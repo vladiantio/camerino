@@ -735,6 +735,20 @@ void camerino_web_set_muted(CamerinoWeb *web, int muted)
         webkit_web_view_set_is_muted(web->view, muted ? TRUE : FALSE);
 }
 
+void camerino_web_set_visible(CamerinoWeb *web, int visible)
+{
+    if (!web || !web->wpe_view)
+        return;
+    WPEView *view = WPE_VIEW(web->wpe_view);
+    if (visible) {
+        wpe_view_set_visible(view, TRUE);
+        wpe_view_map(view);
+    } else {
+        wpe_view_set_visible(view, FALSE);
+        wpe_view_unmap(view);
+    }
+}
+
 void camerino_web_reload(CamerinoWeb *web)
 {
     if (web && web->view)

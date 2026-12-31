@@ -55,6 +55,206 @@ fn tick_without_outputs_invalidates_program_target_reuse() {
 }
 
 #[test]
+fn hidden_scene_capture_source_drops_frames_until_it_is_needed() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    profile.studio_mode = false;
+    profile.scenes[0].name = "Colors".to_string();
+    let bg_kind = SourceKind::SolidColor {
+        color: "#112233".into(),
+    };
+    let cam_kind = SourceKind::Camera {
+        node_id: 1,
+        node_name: "fake-camera".into(),
+        format: None,
+        controls: Default::default(),
+        background_removal: BackgroundRemovalConfig::default(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("bg", "BG", bg_kind.clone()));
+    profile
+        .sources
+        .push(SourceConfig::new("cam", "Camera", cam_kind.clone()));
+    profile.scenes[0]
+        .placements
+        .push(SourcePlacement::new("bg", &bg_kind, 160, 90));
+    let mut camera_scene = SceneConfig::new("scene-2", "Camera");
+    camera_scene
+        .placements
+        .push(SourcePlacement::new("cam", &cam_kind, 160, 90));
+    profile.scenes.push(camera_scene);
+
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        Arc::new(ManualClock::new(Instant::now())),
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture.clone(),
+    ) else {
+        return;
+    };
+    assert_eq!(
+        engine.active_video_sources(),
+        HashSet::from(["bg".to_string()])
+    );
+    capture.emit_rgba_frame(4, 4, [255, 0, 0, 255]);
+    let camera_generation = |engine: &Engine| {
+        engine
+            .sources
+            .get("cam")
+            .and_then(|rt| rt.capture.as_ref())
+            .map(|cap| cap.latest.lock().unwrap().generation)
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        camera_generation(&engine),
+        0,
+        "frames from a source hidden in an inactive scene must be dropped before upload"
+    );
+    assert!(!engine.has_pending_frames());
+
+    // Both sides of an active Transition are active so the incoming Camera
+    // starts producing frames before the fade finishes.
+    engine.select_scene_preview("scene-2").unwrap();
+    assert!(engine.transition_active());
+    assert_eq!(
+        engine.active_video_sources(),
+        HashSet::from(["bg".to_string(), "cam".to_string()])
+    );
+    capture.emit_rgba_frame(4, 4, [0, 255, 0, 255]);
+    assert_eq!(camera_generation(&engine), 1);
+
+    engine.cut_to("scene-2");
+    assert_eq!(
+        engine.active_video_sources(),
+        HashSet::from(["cam".to_string()])
+    );
+    capture.emit_rgba_frame(4, 4, [0, 255, 0, 255]);
+    assert_eq!(camera_generation(&engine), 2);
+    assert!(engine.has_pending_frames());
+    engine.gl.make_current();
+    assert!(engine.upload_pending_frames());
+    assert!(!engine.has_pending_frames());
+
+    // The Camera appears visibly in the scene, but a hidden placement in the
+    // active scene does not keep it active.
+    let mut edited = engine.profile.clone();
+    edited.scene_mut("scene-2").unwrap().placements[0].visible = false;
+    engine.apply_profile(&edited);
+    assert!(engine.active_video_sources().is_empty());
+    capture.emit_rgba_frame(4, 4, [0, 0, 255, 255]);
+    assert_eq!(camera_generation(&engine), 2);
+}
+
+#[test]
+fn shutdown_when_not_visible_destroys_and_recreates_capture_runtime() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    profile.studio_mode = false;
+    let bg_kind = SourceKind::SolidColor {
+        color: "#112233".into(),
+    };
+    let cam_kind = SourceKind::Camera {
+        node_id: 1,
+        node_name: "fake-camera".into(),
+        format: None,
+        controls: Default::default(),
+        background_removal: BackgroundRemovalConfig::default(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("bg", "BG", bg_kind.clone()));
+    let mut camera = SourceConfig::new("cam", "Camera", cam_kind.clone());
+    camera.shutdown_when_not_visible = true;
+    profile.sources.push(camera);
+    profile.scenes[0]
+        .placements
+        .push(SourcePlacement::new("bg", &bg_kind, 160, 90));
+    let mut camera_scene = SceneConfig::new("scene-2", "Camera");
+    camera_scene
+        .placements
+        .push(SourcePlacement::new("cam", &cam_kind, 160, 90));
+    profile.scenes.push(camera_scene);
+
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        clock,
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture.clone(),
+    ) else {
+        return;
+    };
+    let cam_running = |engine: &Engine| engine.sources.contains_key("cam");
+    // No visual consumer yet: the opt-in Camera is not created at all.
+    assert_eq!(capture.starts(), 0);
+    assert!(!cam_running(&engine));
+    assert_eq!(
+        engine.capture_status("cam").as_deref(),
+        Some("Off (not visible)")
+    );
+
+    // Showing the GUI Preview does not start a Source from an inactive Scene.
+    engine.set_preview_active(true);
+    assert_eq!(capture.starts(), 0);
+    assert!(!cam_running(&engine));
+
+    // Cutting to its Scene creates the runtime and captures frames.
+    engine.cut_to("scene-2");
+    assert_eq!(capture.starts(), 1);
+    assert!(cam_running(&engine));
+    capture.emit_rgba_frame(4, 4, [0, 255, 0, 255]);
+    assert!(engine.has_pending_frames());
+    engine.gl.make_current();
+    assert!(engine.upload_pending_frames());
+    assert!(!engine.has_pending_frames());
+
+    // Hiding the Preview with no Outputs or web viewers shuts the Source down.
+    engine.set_preview_active(false);
+    assert_eq!(capture.stops(), 1);
+    assert!(!cam_running(&engine));
+    assert!(!engine.has_pending_frames());
+
+    // A connected web Preview viewer is a visual consumer and brings it back.
+    let _ = engine.render_web_preview(true);
+    assert_eq!(capture.starts(), 2);
+    assert!(cam_running(&engine));
+    engine.render_web_preview(false);
+    assert_eq!(capture.stops(), 2);
+    assert!(!cam_running(&engine));
+
+    // Preview active again keeps the Camera alive during the whole Transition
+    // and shuts it down as soon as the transition ends on a Scene without it.
+    engine.set_preview_active(true);
+    assert_eq!(capture.starts(), 3);
+    assert!(cam_running(&engine));
+    engine.select_scene_preview("scene-1").unwrap();
+    assert!(engine.transition_active());
+    assert!(cam_running(&engine));
+    assert_eq!(capture.stops(), 2);
+    let started = engine.transition.as_ref().unwrap().started;
+    engine.tick(started + Duration::from_millis(301));
+    assert!(!engine.transition_active());
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert_eq!(capture.stops(), 3);
+    assert!(!cam_running(&engine));
+    assert_eq!(
+        engine.capture_status("cam").as_deref(),
+        Some("Off (not visible)")
+    );
+}
+
+#[test]
 fn dmabuf_export_roundtrip_preserves_orientation() {
     let _gl_guard = gl_test_lock();
     let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {

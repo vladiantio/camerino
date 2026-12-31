@@ -21,6 +21,12 @@ _Avoid_: Input, audio source (for visual elements)
 The appearance of a Source in a Scene, with its own position, size, crop, opacity, visibility, lock, bounds, scaling filter, fill, stroke, corner radius, shadows, video filters, backdrop filters and layer order.
 _Avoid_: Scene item, source instance, clone
 
+**Active Source**:
+A visual Source that is currently needed for composition: it has a visible, non-zero-opacity Source Placement in the Program Scene or in the Preview Scene while Studio Mode is enabled, appears on either side of an active Transition, or is a Browser Source with an open Browser Interaction Window. Only Active Sources upload frames or trigger Preview/Program/web Preview updates; inactive Sources keep their runtime, capture session, page state, audio and Media video playback running while skipping frame uploads/composition, capture callback work and Browser frame copies. See ADR 0046.
+
+**Shutdown When Not Visible**:
+A per-Source Profile boolean (`shutdown_when_not_visible`, default `false`, omitted while `false`) available on Media, Browser, Camera, Monitor and Window Sources. When enabled, the Source is destroyed completely (decoders, WebView, capture and portal session, texture and audio) whenever no visual consumer needs it—visible placement in the Program/Preview Scene when the Preview pane is visible and enabled, active Recording/Stream, connected web Preview viewer, either side of an active Transition, or an open Browser Interaction Window—and recreated when visible again: Media restarts from the beginning while preserving a paused-at-first-frame state, Browser reloads its configured input, Camera recreates capture and controls, and Monitor/Window re-request the portal session with the restore token. See ADR 0047.
+
 **Scaling Filter**:
 The sampling method used when a Source Placement scales its Source into a Scene (Nearest, Area, Bilinear or Bicubic). Outputs use the Canvas resolution directly, so there is no Canvas→Output scaling filter.
 _Avoid_: Scale mode

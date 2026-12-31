@@ -40,6 +40,10 @@ impl Engine {
     /// The target only exists while at least one web viewer is connected.
     /// Returns true when the target content changed and should be re-encoded.
     pub fn render_web_preview(&mut self, active: bool) -> bool {
+        if self.web_preview_active != active {
+            self.web_preview_active = active;
+            self.update_source_activity();
+        }
         if !active {
             if self.web_preview_target.is_some() {
                 self.web_preview_target = None;
@@ -48,6 +52,7 @@ impl Engine {
             }
             return false;
         }
+        let needed = self.update_source_activity();
         self.gl.make_current();
         if self.web_preview_target.is_none() {
             let cw = self.profile.canvas.width.max(2);
@@ -60,6 +65,9 @@ impl Engine {
         let mut browser_changed = false;
         let mut browser_updates: Vec<(String, u64)> = Vec::new();
         for (id, rt) in &self.sources {
+            if !needed.contains(id) {
+                continue;
+            }
             if let Some(b) = rt.browser.as_ref() {
                 if let Ok(gpu) = b.shared.try_borrow() {
                     let seen = self.web_browser_seen.get(id).copied();

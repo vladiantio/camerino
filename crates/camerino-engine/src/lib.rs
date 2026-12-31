@@ -164,6 +164,7 @@ struct BrowserShared {
     width: u32,
     height: u32,
     seq: u64,
+    needed: bool,
     events: Vec<BrowserWebEvent>,
 }
 
@@ -180,6 +181,8 @@ struct BrowserRuntime {
     view: WebView,
     shared: Rc<RefCell<BrowserShared>>,
     muted: bool,
+    visible: bool,
+    shared_needed: bool,
 }
 
 enum SourceTexture {
@@ -222,6 +225,7 @@ struct CaptureLatest {
 
 struct CaptureRuntime {
     latest: Arc<Mutex<CaptureLatest>>,
+    wanted: Arc<AtomicBool>,
     _capture: Box<dyn CaptureStream>,
     uploaded_generation: u64,
     import_error_logged: bool,
@@ -229,6 +233,12 @@ struct CaptureRuntime {
     target_id: Option<u32>,
     target_object: String,
     fixed_format: Option<(u32, u32, u32)>,
+}
+
+impl CaptureRuntime {
+    fn stop(&mut self) {
+        self._capture.stop();
+    }
 }
 
 struct SourceRuntime {
@@ -761,6 +771,11 @@ pub struct Engine {
     program_target_fresh: bool,
     browser_seen: HashMap<String, u64>,
     browser_interactions: HashMap<String, crate::browser::BrowserInteraction>,
+    browser_interactions_open: HashSet<String>,
+    portal_selection_pending: HashSet<String>,
+    media_paused_sources: HashSet<String>,
+    preview_active: bool,
+    web_preview_active: bool,
     browser_clipboard_text: Option<String>,
     browser_clear_in_progress: bool,
     browser_data_cleared_notice: bool,
@@ -848,6 +863,9 @@ extern "C" fn browser_frame_callback(
     let Ok(mut gpu) = shared_cell.try_borrow_mut() else {
         return;
     };
+    if !gpu.needed {
+        return;
+    }
     let w = width as u32;
     let h = height as u32;
     let gl = gpu.gl.clone();
@@ -921,8 +939,12 @@ extern "C" fn browser_frame_callback(
 
 fn capture_callback_for(
     latest: Arc<Mutex<CaptureLatest>>,
+    wanted: Arc<AtomicBool>,
 ) -> impl Fn(&[u8], u32, u32, i32, u32) + Send + 'static {
     move |data: &[u8], w: u32, h: u32, stride: i32, format_code: u32| {
+        if !wanted.load(Ordering::Relaxed) {
+            return;
+        }
         if format_code == 2 {
             // MJPEG camera frame: decode to RGBA.
             let size = (stride.max(0) as usize).min(data.len());
@@ -963,8 +985,12 @@ fn capture_callback_for(
 
 fn dma_capture_callback_for(
     latest: Arc<Mutex<CaptureLatest>>,
+    wanted: Arc<AtomicBool>,
 ) -> impl Fn(i32, u32, u32, i32, u32, u32, u64) + Send + 'static {
     move |fd: i32, w: u32, h: u32, stride: i32, offset: u32, drm_fourcc: u32, modifier: u64| {
+        if !wanted.load(Ordering::Relaxed) {
+            return;
+        }
         let dup_fd = unsafe { libc::dup(fd) };
         if dup_fd < 0 {
             return;
@@ -1006,18 +1032,40 @@ impl Engine {
                 .device_status(channel_id)
                 .or_else(|| Some("Device unavailable".to_string()));
         }
-        self.sources
-            .get(source_id)
-            .map(|s| s.capture_status.clone())
+        if let Some(rt) = self.sources.get(source_id) {
+            return Some(rt.capture_status.clone());
+        }
+        let source = self.profile.source(source_id)?;
+        if source.shuts_down_when_not_visible() {
+            Some("Off (not visible)".to_string())
+        } else {
+            None
+        }
     }
 
     pub fn media_is_playing(&self, source_id: &str) -> Option<bool> {
-        self.sources
-            .get(source_id)
-            .and_then(|rt| rt.media.as_ref().map(|m| m.is_playing()))
+        let source = self.profile.source(source_id)?;
+        if !matches!(source.kind, SourceKind::Media { .. }) {
+            return None;
+        }
+        if let Some(rt) = self.sources.get(source_id) {
+            return rt.media.as_ref().map(|m| m.is_playing());
+        }
+        if source.shuts_down_when_not_visible() {
+            return Some(!self.media_paused_sources.contains(source_id));
+        }
+        None
     }
 
     pub fn media_pause(&mut self, source_id: &str) {
+        let is_media = self
+            .profile
+            .source(source_id)
+            .is_some_and(|source| matches!(source.kind, SourceKind::Media { .. }));
+        if !is_media {
+            return;
+        }
+        self.media_paused_sources.insert(source_id.to_string());
         if let Some(m) = self
             .sources
             .get_mut(source_id)
@@ -1028,6 +1076,7 @@ impl Engine {
     }
 
     pub fn media_resume(&mut self, source_id: &str) {
+        self.media_paused_sources.remove(source_id);
         if let Some(m) = self
             .sources
             .get_mut(source_id)
@@ -1038,6 +1087,7 @@ impl Engine {
     }
 
     pub fn media_restart(&mut self, source_id: &str) {
+        self.media_paused_sources.remove(source_id);
         if let Some(m) = self
             .sources
             .get_mut(source_id)
@@ -1045,6 +1095,18 @@ impl Engine {
         {
             m.restart();
         }
+    }
+
+    /// Whether the GUI Preview/Program panes are visible and enabled, so
+    /// Sources configured to shut down while hidden can run.
+    pub fn set_preview_active(&mut self, active: bool) {
+        if self.preview_active == active {
+            return;
+        }
+        self.preview_active = active;
+        self.update_source_activity();
+        self.mark_preview_dirty();
+        self.program_target_fresh = false;
     }
 
     pub fn browser_reload(&self, source_id: &str) {
@@ -1059,6 +1121,7 @@ impl Engine {
 
     pub fn tick(&mut self, now: Instant) {
         self.last_tick = now;
+        self.update_source_activity();
         self.poll_browser_clear_data();
         self.poll_recording_error();
         self.poll_portal();
@@ -1244,6 +1307,7 @@ impl Drop for Engine {
             if let Some(rt) = self.sources.remove(&id) {
                 self.drop_runtime(rt);
             }
+            self.clear_media_audio_ring(&id);
         }
         if self.stinger_texture != 0 {
             self.gl.texture_destroy(self.stinger_texture);

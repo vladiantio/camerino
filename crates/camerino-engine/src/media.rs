@@ -239,6 +239,7 @@ pub struct MediaRuntime {
     restart_video: Arc<AtomicBool>,
     restart_audio: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    pause_after_first_frame: Arc<AtomicBool>,
     video_child: Arc<Mutex<Option<Child>>>,
     audio_child: Arc<Mutex<Option<Child>>>,
     video_thread: Option<JoinHandle<()>>,
@@ -248,6 +249,7 @@ pub struct MediaRuntime {
 }
 
 impl MediaRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         source_id: String,
         path: String,
@@ -255,6 +257,7 @@ impl MediaRuntime {
         audio_ring: Option<Arc<AudioRing>>,
         max_width: u32,
         max_height: u32,
+        start_paused: bool,
     ) -> Result<Self, String> {
         if path.is_empty() {
             return Err("No media file selected".to_string());
@@ -278,7 +281,8 @@ impl MediaRuntime {
         let stop = Arc::new(AtomicBool::new(false));
         let restart_video = Arc::new(AtomicBool::new(false));
         let restart_audio = Arc::new(AtomicBool::new(false));
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(start_paused));
+        let pause_after_first_frame = Arc::new(AtomicBool::new(start_paused));
         let video_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let audio_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
@@ -288,6 +292,7 @@ impl MediaRuntime {
             let latest = latest.clone();
             let stop = stop.clone();
             let paused_v = paused.clone();
+            let pause_after_first_v = pause_after_first_frame.clone();
             let restart = restart_video.clone();
             let child_slot = video_child.clone();
             Some(
@@ -318,7 +323,9 @@ impl MediaRuntime {
                                 None => break,
                             };
                             *child_slot.lock().unwrap() = Some(child);
-                            if paused_v.load(Ordering::SeqCst) {
+                            if paused_v.load(Ordering::SeqCst)
+                                && !pause_after_first_v.load(Ordering::SeqCst)
+                            {
                                 signal_child(&child_slot, libc::SIGSTOP);
                             }
                             let (frame_w, frame_h) = if hardware {
@@ -360,6 +367,9 @@ impl MediaRuntime {
                                     },
                                     None => vec![0u8; frame_size],
                                 };
+                                if pause_after_first_v.swap(false, Ordering::SeqCst) {
+                                    signal_child(&child_slot, libc::SIGSTOP);
+                                }
                             }
                             let taken = child_slot.lock().unwrap().take();
                             let status = match taken {
@@ -463,6 +473,7 @@ impl MediaRuntime {
             restart_video,
             restart_audio,
             paused,
+            pause_after_first_frame,
             video_child,
             audio_child,
             video_thread,
@@ -493,6 +504,7 @@ impl MediaRuntime {
     }
 
     pub fn pause(&mut self) {
+        self.pause_after_first_frame.store(false, Ordering::SeqCst);
         if !self.paused.swap(true, Ordering::SeqCst) {
             signal_child(&self.video_child, libc::SIGSTOP);
             signal_child(&self.audio_child, libc::SIGSTOP);
@@ -500,6 +512,7 @@ impl MediaRuntime {
     }
 
     pub fn resume(&mut self) {
+        self.pause_after_first_frame.store(false, Ordering::SeqCst);
         if self.paused.swap(false, Ordering::SeqCst) {
             signal_child(&self.video_child, libc::SIGCONT);
             signal_child(&self.audio_child, libc::SIGCONT);
@@ -509,6 +522,7 @@ impl MediaRuntime {
     pub fn restart(&mut self) {
         self.restart_video.store(true, Ordering::SeqCst);
         self.restart_audio.store(true, Ordering::SeqCst);
+        self.pause_after_first_frame.store(false, Ordering::SeqCst);
         kill_child(&self.video_child);
         kill_child(&self.audio_child);
         self.paused.store(false, Ordering::SeqCst);
@@ -548,6 +562,93 @@ mod tests {
         assert_eq!(fit_decode_size(1080, 1920, 1920, 1080), (608, 1080));
         assert_eq!(fit_decode_size(1280, 720, 1920, 1080), (1280, 720));
         assert_eq!(fit_decode_size(4096, 2160, 1920, 1080), (1920, 1012));
+    }
+
+    #[test]
+    fn start_paused_decodes_first_frame_then_resumes_on_demand() {
+        use super::MediaRuntime;
+        use camerino_audio::filter::BLOCK_SAMPLES;
+        use camerino_audio::mixer::AudioRing;
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir =
+            std::env::temp_dir().join(format!("camerino-media-paused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x64:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "2",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "5",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&path)
+            .status();
+        if !status.map(|s| s.success()).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let ring = Arc::new(AudioRing::new(48_000));
+        let mut media = MediaRuntime::new(
+            "src".to_string(),
+            path.to_string_lossy().into_owned(),
+            true,
+            Some(ring.clone()),
+            64,
+            64,
+            true,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while media.latest_generation() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(media.latest_generation() > 0, "first frame should decode");
+        let first_frame = media.latest_generation();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            media.latest_generation(),
+            first_frame,
+            "video should pause after the first frame"
+        );
+        assert!(!media.is_playing());
+        let mut block = [0.0f32; BLOCK_SAMPLES];
+        ring.pop_block(&mut block);
+        assert!(
+            block.iter().all(|sample| *sample == 0.0),
+            "started-paused audio must stay silent"
+        );
+
+        media.resume();
+        assert!(media.is_playing());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while media.latest_generation() == first_frame && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(media.latest_generation() > first_frame);
+        media.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

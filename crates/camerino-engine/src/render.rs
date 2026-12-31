@@ -6,6 +6,137 @@ impl Engine {
         self.web_preview_dirty = true;
     }
 
+    fn add_scene_video_sources(&self, scene_id: &str, ids: &mut HashSet<String>) {
+        let Some(scene) = self.profile.scene(scene_id) else {
+            return;
+        };
+        for placement in &scene.placements {
+            if !placement.visible || placement.opacity <= 0.0 {
+                continue;
+            }
+            if self
+                .profile
+                .source(&placement.source_id)
+                .is_some_and(|source| source.kind.is_audio())
+            {
+                continue;
+            }
+            ids.insert(placement.source_id.clone());
+        }
+    }
+
+    /// Sources whose visual frames can be composited right now: visible
+    /// placements in the active Program/Preview Scene(s), both sides of an
+    /// active Transition, and any Browser Source with an open interaction window.
+    pub(crate) fn active_video_sources(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        if self.transition.is_some() {
+            let (from, to) = self.transition_scene_ids();
+            self.add_scene_video_sources(&from, &mut ids);
+            self.add_scene_video_sources(&to, &mut ids);
+        } else {
+            self.add_scene_video_sources(&self.program_scene_id, &mut ids);
+            if self.profile.studio_mode {
+                self.add_scene_video_sources(&self.preview_scene_id, &mut ids);
+            }
+        }
+        for id in &self.browser_interactions_open {
+            ids.insert(id.clone());
+        }
+        ids
+    }
+
+    /// Sources that are actually being displayed or sent to a visual consumer.
+    /// Used only for Sources configured with `shutdown_when_not_visible`.
+    pub(crate) fn shutdown_visible_sources(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        let program_consumed =
+            self.has_active_outputs() || self.web_preview_active || self.preview_active;
+        if self.transition.is_some() {
+            if program_consumed {
+                let (from, to) = self.transition_scene_ids();
+                self.add_scene_video_sources(&from, &mut ids);
+                self.add_scene_video_sources(&to, &mut ids);
+            }
+        } else if program_consumed {
+            self.add_scene_video_sources(&self.program_scene_id, &mut ids);
+            if self.preview_active && self.profile.studio_mode {
+                self.add_scene_video_sources(&self.preview_scene_id, &mut ids);
+            }
+        }
+        for id in &self.browser_interactions_open {
+            ids.insert(id.clone());
+        }
+        for id in &self.portal_selection_pending {
+            ids.insert(id.clone());
+        }
+        ids
+    }
+
+    fn shutdown_runtimes_out_of_sync(&self) -> bool {
+        let has_shutdown_sources = self
+            .profile
+            .sources
+            .iter()
+            .any(SourceConfig::shuts_down_when_not_visible);
+        if !has_shutdown_sources {
+            return false;
+        }
+        let visible = self.shutdown_visible_sources();
+        self.profile
+            .sources
+            .iter()
+            .filter(|source| !source.kind.is_audio())
+            .any(|source| {
+                source.shuts_down_when_not_visible()
+                    && (visible.contains(&source.id) != self.sources.contains_key(&source.id))
+            })
+    }
+
+    pub(crate) fn update_source_activity(&mut self) -> HashSet<String> {
+        if self.shutdown_runtimes_out_of_sync() {
+            let profile = self.profile.clone();
+            self.sync_sources(&profile);
+            self.sync_background_removal(&profile);
+            self.apply_camera_controls(&profile);
+            self.mark_preview_dirty();
+            self.program_target_fresh = false;
+        }
+        let needed = self.active_video_sources();
+        for (id, rt) in self.sources.iter_mut() {
+            let active = needed.contains(id);
+            // Media decoders stay running while hidden: Media audio is global,
+            // and restarting ffmpeg on scene activation adds startup latency and
+            // an initial burst of frames. Hidden Media frames are simply not
+            // uploaded or composed.
+            if let Some(capture) = rt.capture.as_ref() {
+                capture.wanted.store(active, Ordering::Relaxed);
+            }
+            let Some(browser) = rt.browser.as_mut() else {
+                continue;
+            };
+            if browser.visible != active {
+                browser.view.set_visible(active);
+                browser.visible = active;
+            }
+            if browser.shared_needed != browser.visible {
+                let synced = {
+                    let shared = browser.shared.clone();
+                    let mut ok = false;
+                    if let Ok(mut gpu) = shared.try_borrow_mut() {
+                        gpu.needed = browser.visible;
+                        ok = true;
+                    };
+                    ok
+                };
+                if synced {
+                    browser.shared_needed = browser.visible;
+                }
+            }
+        }
+        needed
+    }
+
     pub(crate) fn transition_render_info(
         &self,
         now: Instant,
@@ -60,9 +191,13 @@ impl Engine {
     /// Renders the preview canvas (and optionally the Program preview pane) on demand.
     /// Returns true when the preview images changed and should be uploaded to the UI.
     pub fn render_previews(&mut self, include_program: bool) -> bool {
+        let needed = self.update_source_activity();
         let mut browser_changed = false;
         let mut browser_updates: Vec<(String, u64)> = Vec::new();
         for (id, rt) in &self.sources {
+            if !needed.contains(id) {
+                continue;
+            }
             if let Some(b) = rt.browser.as_ref() {
                 if let Ok(gpu) = b.shared.try_borrow() {
                     let seen = self.browser_seen.get(id).copied();
@@ -186,9 +321,15 @@ impl Engine {
     }
 
     pub(crate) fn upload_pending_frames(&mut self) -> bool {
+        let needed = self.update_source_activity();
         let mut uploaded_any = self.upload_background_frames_and_masks();
-        // Upload media / capture frames.
-        let source_ids: Vec<String> = self.sources.keys().cloned().collect();
+        // Upload media / capture frames only for Sources that are actually composited.
+        let source_ids: Vec<String> = self
+            .sources
+            .keys()
+            .filter(|id| needed.contains(*id))
+            .cloned()
+            .collect();
         for id in &source_ids {
             let gl = self.gl.clone();
             let Some(rt) = self.sources.get_mut(id) else {
@@ -334,7 +475,11 @@ impl Engine {
     }
 
     pub(crate) fn has_pending_frames(&self) -> bool {
-        for rt in self.sources.values() {
+        let needed = self.active_video_sources();
+        for (id, rt) in &self.sources {
+            if !needed.contains(id) {
+                continue;
+            }
             if let Some(media) = rt.media.as_ref() {
                 if media.latest_generation() != media.uploaded_generation {
                     return true;

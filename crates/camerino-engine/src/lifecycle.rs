@@ -125,6 +125,11 @@ impl Engine {
             program_target_fresh: false,
             browser_seen: HashMap::new(),
             browser_interactions: HashMap::new(),
+            browser_interactions_open: HashSet::new(),
+            portal_selection_pending: HashSet::new(),
+            media_paused_sources: HashSet::new(),
+            preview_active: false,
+            web_preview_active: false,
             browser_clipboard_text: None,
             browser_clear_in_progress: false,
             browser_data_cleared_notice: false,
@@ -255,6 +260,7 @@ impl Engine {
         self.sync_background_removal(profile);
         self.update_audio_scene_mix(self.clock.now());
         self.apply_camera_controls(profile);
+        self.update_source_activity();
     }
 
     pub(crate) fn audio_scene_mix(&self, now: Instant) -> SceneAudioMix {
@@ -447,12 +453,16 @@ impl Engine {
     pub fn reset_for_profile(&mut self, profile: &Profile) {
         self.cancel_transition();
         self.browser_interactions.clear();
+        self.browser_interactions_open.clear();
+        self.portal_selection_pending.clear();
+        self.media_paused_sources.clear();
         self.browser_seen.clear();
         let ids: Vec<String> = self.sources.keys().cloned().collect();
         for id in ids {
             if let Some(rt) = self.sources.remove(&id) {
                 self.drop_runtime(rt);
             }
+            self.clear_media_audio_ring(&id);
         }
         self.last_random_kind = None;
         let first = profile
@@ -465,14 +475,32 @@ impl Engine {
         self.apply_profile(profile);
     }
 
+    pub(crate) fn clear_media_audio_ring(&self, source_id: &str) {
+        if let Some(channel) = self.profile.audio_channels.iter().find(|channel| {
+            channel.kind == AudioChannelKind::Media
+                && channel.source_id.as_deref() == Some(source_id)
+        }) {
+            if let Some(ring) = self.audio.ring_for_channel(&channel.id) {
+                ring.clear();
+            }
+        }
+    }
+
     pub(crate) fn sync_sources(&mut self, profile: &Profile) {
         self.gl.make_current();
+        let shutdown_visible = self.shutdown_visible_sources();
         let all_sources: Vec<&SourceConfig> = profile
             .sources
             .iter()
             .filter(|source| !source.kind.is_audio())
             .collect();
-        let wanted: HashSet<String> = all_sources.iter().map(|s| s.id.clone()).collect();
+        let wanted: HashSet<String> = all_sources
+            .iter()
+            .filter(|source| {
+                !source.shuts_down_when_not_visible() || shutdown_visible.contains(&source.id)
+            })
+            .map(|s| s.id.clone())
+            .collect();
 
         let stale: Vec<String> = self
             .sources
@@ -484,11 +512,17 @@ impl Engine {
             if let Some(rt) = self.sources.remove(&id) {
                 self.drop_runtime(rt);
             }
+            self.clear_media_audio_ring(&id);
             self.browser_interactions.remove(&id);
+            self.browser_interactions_open.remove(&id);
             self.browser_seen.remove(&id);
+            self.portal_selection_pending.remove(&id);
         }
 
         for src in all_sources {
+            if !wanted.contains(&src.id) {
+                continue;
+            }
             let fp = Self::kind_fingerprint(&src.kind, &profile.canvas);
             let needs_create = match self.sources.get(&src.id) {
                 Some(rt) => rt.fingerprint != fp,
@@ -498,9 +532,12 @@ impl Engine {
                 if let Some(old) = self.sources.remove(&src.id) {
                     self.drop_runtime(old);
                 }
+                self.clear_media_audio_ring(&src.id);
                 if matches!(src.kind, SourceKind::Browser { .. }) {
                     self.browser_interactions.remove(&src.id);
                     self.browser_seen.remove(&src.id);
+                } else {
+                    self.browser_interactions_open.remove(&src.id);
                 }
                 let rt = self.create_runtime(src, profile, fp);
                 self.sources.insert(src.id.clone(), rt);
@@ -537,13 +574,21 @@ impl Engine {
                 }
             }
         }
+        self.media_paused_sources.retain(|id| {
+            profile
+                .sources
+                .iter()
+                .any(|source| source.id == *id && matches!(source.kind, SourceKind::Media { .. }))
+        });
     }
 
     pub(crate) fn drop_runtime(&mut self, mut rt: SourceRuntime) {
         if let Some(stop) = rt.portal_stop.take() {
             let _ = stop.send(());
         }
-        rt.capture = None;
+        if let Some(mut capture) = rt.capture.take() {
+            capture.stop();
+        }
         rt.media = None;
         rt.background.stop(&self.gl);
         if let Some(browser) = rt.browser.take() {
@@ -627,6 +672,7 @@ impl Engine {
                     .map(|c| c.id.clone());
                 let ring = channel_id.and_then(|cid| self.audio.ring_for_channel(&cid));
                 if !path.is_empty() {
+                    let start_paused = self.media_paused_sources.contains(&src.id);
                     match MediaRuntime::new(
                         src.id.clone(),
                         path.clone(),
@@ -634,6 +680,7 @@ impl Engine {
                         ring,
                         profile.canvas.width.max(2),
                         profile.canvas.height.max(2),
+                        start_paused,
                     ) {
                         Ok(media) => rt.media = Some(media),
                         Err(e) => self.emit(EngineEvent::Error(format!(
@@ -700,6 +747,7 @@ impl Engine {
                         width: w,
                         height: h,
                         seq: 0,
+                        needed: true,
                         events: Vec::new(),
                     }));
                     let shared_ptr = Rc::as_ptr(&shared) as *mut c_void;
@@ -722,6 +770,8 @@ impl Engine {
                                 view,
                                 shared,
                                 muted: *muted,
+                                visible: true,
+                                shared_needed: true,
                             });
                             rt.texture = SourceTexture::Browser;
                         }

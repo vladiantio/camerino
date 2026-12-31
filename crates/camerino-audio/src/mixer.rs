@@ -47,6 +47,11 @@ impl AudioRing {
         }
     }
 
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.data.clear();
+    }
+
     pub fn pop_block(&self, out: &mut [f32; BLOCK_SAMPLES]) {
         let mut inner = self.inner.lock().unwrap();
         for i in 0..BLOCK_FRAMES {

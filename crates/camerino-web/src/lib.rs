@@ -117,6 +117,7 @@ extern "C" {
         callbacks: *const WebCallbacks,
     ) -> *mut CamerinoWeb;
     fn camerino_web_set_muted(web: *mut CamerinoWeb, muted: c_int);
+    fn camerino_web_set_visible(web: *mut CamerinoWeb, visible: c_int);
     fn camerino_web_reload(web: *mut CamerinoWeb);
     fn camerino_web_load_uri(web: *mut CamerinoWeb, uri: *const c_char);
     fn camerino_web_load_html(
@@ -291,6 +292,12 @@ impl WebView {
     pub fn set_muted(&self, muted: bool) {
         if !self.ptr.is_null() {
             unsafe { camerino_web_set_muted(self.ptr, if muted { 1 } else { 0 }) };
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        if !self.ptr.is_null() {
+            unsafe { camerino_web_set_visible(self.ptr, if visible { 1 } else { 0 }) };
         }
     }
 

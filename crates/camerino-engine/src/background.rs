@@ -654,8 +654,9 @@ impl Engine {
     }
 
     pub(crate) fn background_pending(&self) -> bool {
-        self.sources.values().any(|rt| {
-            if rt.background.error.is_some() {
+        let needed = self.active_video_sources();
+        self.sources.iter().any(|(id, rt)| {
+            if !needed.contains(id) || rt.background.error.is_some() {
                 return false;
             }
             if let Some(worker) = rt.background.worker.as_ref() {
@@ -668,6 +669,7 @@ impl Engine {
     }
 
     pub(crate) fn feed_background_frames(&mut self) {
+        let needed = self.active_video_sources();
         let ids: Vec<String> = self.sources.keys().cloned().collect();
         enum Feed {
             Frame {
@@ -681,6 +683,9 @@ impl Engine {
             None,
         }
         for id in ids {
+            if !needed.contains(&id) {
+                continue;
+            }
             let feed = {
                 let Some(rt) = self.sources.get_mut(&id) else {
                     continue;
@@ -755,10 +760,14 @@ impl Engine {
     }
 
     pub(crate) fn upload_background_masks(&mut self) -> bool {
+        let needed = self.active_video_sources();
         let gl = Rc::clone(&self.gl);
         let ids: Vec<String> = self.sources.keys().cloned().collect();
         let mut uploaded = false;
         for id in ids {
+            if !needed.contains(&id) {
+                continue;
+            }
             let mask = {
                 let Some(rt) = self.sources.get_mut(&id) else {
                     continue;

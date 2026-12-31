@@ -235,16 +235,24 @@ impl Engine {
 
     pub fn browser_available(&self, source_id: &str) -> bool {
         self.browser_view(source_id).is_some()
+            || self.profile.source(source_id).is_some_and(|source| {
+                matches!(source.kind, SourceKind::Browser { .. })
+                    && source.shuts_down_when_not_visible()
+            })
     }
 
     pub fn open_browser_interaction(&mut self, source_id: &str) {
+        self.browser_interactions_open.insert(source_id.to_string());
         if let Some(interaction) = self.browser_interactions.get_mut(source_id) {
             interaction.rendered_seq = None;
         }
+        self.update_source_activity();
     }
 
     pub fn close_browser_interaction(&mut self, source_id: &str) {
+        self.browser_interactions_open.remove(source_id);
         self.browser_interactions.remove(source_id);
+        self.update_source_activity();
     }
 
     /// Renders the Browser Source's live frame over a neutral checkerboard into
@@ -560,6 +568,7 @@ impl Engine {
         }
         let profile = self.profile.clone();
         self.sync_sources(&profile);
+        self.update_source_activity();
         self.browser_data_cleared_notice = true;
     }
 

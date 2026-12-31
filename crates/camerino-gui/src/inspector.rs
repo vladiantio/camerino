@@ -344,6 +344,39 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
     lock_row.append(&lock_switch);
     ui.inspector_box.append(&lock_row);
 
+    if src.kind.supports_shutdown_when_not_visible() {
+        let shutdown_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let shutdown_label = gtk4::Label::new(Some("Shutdown when not visible"));
+        shutdown_label.set_xalign(0.0);
+        shutdown_label.set_hexpand(true);
+        let shutdown_switch = gtk4::Switch::new();
+        shutdown_switch.set_active(src.shutdown_when_not_visible);
+        shutdown_switch.set_tooltip_text(Some(
+            "Stop this source while it is not visible and recreate it when shown",
+        ));
+        {
+            let app_rc = app_rc.clone();
+            let id = id.clone();
+            shutdown_switch.connect_state_set(move |_, active| {
+                let mut app = app_rc.borrow_mut();
+                let mut changed = false;
+                if let Some(source) = app.profile.source_mut(&id) {
+                    if source.shutdown_when_not_visible != active {
+                        source.shutdown_when_not_visible = active;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    app.commit_profile("Toggle Shutdown When Not Visible");
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        shutdown_row.append(&shutdown_label);
+        shutdown_row.append(&shutdown_switch);
+        ui.inspector_box.append(&shutdown_row);
+    }
+
     // Opacity
     let op_label = gtk4::Label::new(Some("Opacity"));
     op_label.set_xalign(0.0);

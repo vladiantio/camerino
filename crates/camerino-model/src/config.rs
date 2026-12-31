@@ -524,6 +524,23 @@ impl SourceKind {
     pub fn is_audio(&self) -> bool {
         matches!(self, Self::AudioInput { .. } | Self::AudioOutput { .. })
     }
+
+    /// Sources with a live runtime that can be shut down while hidden and
+    /// recreated when shown again.
+    pub fn supports_shutdown_when_not_visible(&self) -> bool {
+        matches!(
+            self,
+            Self::Media { .. }
+                | Self::Browser { .. }
+                | Self::Camera { .. }
+                | Self::Monitor { .. }
+                | Self::Window { .. }
+        )
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_color() -> String {
@@ -552,6 +569,8 @@ fn default_opacity() -> f32 {
 pub struct SourceConfig {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shutdown_when_not_visible: bool,
     #[serde(flatten)]
     pub kind: SourceKind,
 }
@@ -561,8 +580,13 @@ impl SourceConfig {
         Self {
             id: id.into(),
             name: name.into(),
+            shutdown_when_not_visible: false,
             kind,
         }
+    }
+
+    pub fn shuts_down_when_not_visible(&self) -> bool {
+        self.shutdown_when_not_visible && self.kind.supports_shutdown_when_not_visible()
     }
 }
 
@@ -2517,6 +2541,9 @@ impl Profile {
             {
                 *background_removal = background_removal.sanitized();
             }
+            if !source.kind.supports_shutdown_when_not_visible() {
+                source.shutdown_when_not_visible = false;
+            }
         }
         let source_ids: HashSet<String> = self.sources.iter().map(|s| s.id.clone()).collect();
         let solid_sources = solid_color_source_ids(&self.sources);
@@ -3142,6 +3169,76 @@ mod tests {
         let enabled: Profile = toml::from_str(&enabled_text).unwrap();
         assert!(enabled.recording.record_while_streaming);
         assert!(enabled.recording.keep_recording_after_stream);
+    }
+
+    #[test]
+    fn shutdown_when_not_visible_roundtrips_only_for_live_visual_sources() {
+        let media = SourceKind::Media {
+            path: "/tmp/clip.mp4".into(),
+            loop_playback: true,
+        };
+        let mut src = SourceConfig::new("clip", "Clip", media);
+        assert!(!src.shuts_down_when_not_visible());
+        let text = toml::to_string_pretty(&src).unwrap();
+        assert!(!text.contains("shutdown_when_not_visible"));
+
+        src.shutdown_when_not_visible = true;
+        assert!(src.shuts_down_when_not_visible());
+        let text = toml::to_string_pretty(&src).unwrap();
+        assert!(text.contains("shutdown_when_not_visible = true"));
+        let parsed: SourceConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, src);
+
+        for kind in [
+            SourceKind::Browser {
+                mode: BrowserMode::Url,
+                url: "https://example.com".into(),
+                path: String::new(),
+                html: String::new(),
+                css: String::new(),
+                js: String::new(),
+                transparent: false,
+                muted: false,
+                base_width: 640,
+                base_height: 360,
+            },
+            SourceKind::Camera {
+                node_id: 1,
+                node_name: "cam".into(),
+                format: None,
+                controls: BTreeMap::new(),
+                background_removal: BackgroundRemovalConfig::default(),
+            },
+            SourceKind::Monitor {
+                restore_token: None,
+            },
+            SourceKind::Window {
+                restore_token: None,
+            },
+        ] {
+            let mut source = SourceConfig::new("id", "Name", kind);
+            source.shutdown_when_not_visible = true;
+            assert!(source.shuts_down_when_not_visible());
+        }
+
+        let mut profile = Profile::default();
+        let mut solid = SourceConfig::new(
+            "bg",
+            "BG",
+            SourceKind::SolidColor {
+                color: "#112233".into(),
+            },
+        );
+        solid.shutdown_when_not_visible = true;
+        profile.sources.push(solid);
+        let mut mic = SourceConfig::new("mic", "Mic", SourceKind::AudioInput { device: None });
+        mic.shutdown_when_not_visible = true;
+        profile.sources.push(mic);
+        profile.normalize();
+        assert!(profile
+            .sources
+            .iter()
+            .all(|source| !source.shutdown_when_not_visible));
     }
 
     #[test]

@@ -84,6 +84,7 @@ impl Engine {
         if self.profile.studio_mode {
             self.mark_preview_dirty();
             self.preview_scene_id = scene_id.to_string();
+            self.update_source_activity();
             return Ok(());
         }
         if self
@@ -180,6 +181,7 @@ impl Engine {
         self.program_scene_id = scene_id.to_string();
         self.preview_scene_id = scene_id.to_string();
         self.update_audio_scene_mix(self.clock.now());
+        self.update_source_activity();
     }
 
     pub fn cut_to_preview(&mut self) {
@@ -208,6 +210,7 @@ impl Engine {
             self.stinger_uploaded_generation = 0;
         }
         self.update_audio_scene_mix(self.clock.now());
+        self.update_source_activity();
     }
 
     pub fn take_transition(&mut self) -> Result<(), String> {
@@ -307,6 +310,7 @@ impl Engine {
                 }
             }
         }
+        self.update_source_activity();
         Ok(())
     }
 
@@ -328,5 +332,6 @@ impl Engine {
             self.stinger_uploaded_generation = 0;
         }
         self.update_audio_scene_mix(self.clock.now());
+        self.update_source_activity();
     }
 }

@@ -36,6 +36,7 @@ impl Engine {
             adjust_retry_at: None,
             conversion: start.conversion,
         });
+        self.update_source_activity();
         Ok(())
     }
 
@@ -62,6 +63,7 @@ impl Engine {
             .output
             .stop_stream(&self.profile, keep_encoder, healthy);
         self.clear_output_converters_if_idle();
+        self.update_source_activity();
         result
     }
 
