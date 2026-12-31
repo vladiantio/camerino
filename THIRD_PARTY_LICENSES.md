@@ -21,6 +21,17 @@ Background Removal.
 - License: Apache-2.0 (Appendix B)
 - Local notices: `crates/camerino-vision/assets/NOTICE` and `crates/camerino-vision/assets/LICENSE-APACHE-2.0`
 
+### Vendored: loseta components and behaviors
+
+The web control panel vendors generated loseta component CSS and behavior
+modules in the repository and compiles them into the embedded web bundle
+(`web/dist`).
+
+- Locations: `web/src/styles/loseta/` and `web/behaviors/` (generated with loseta 0.25.1)
+- Source: <https://github.com/vladiantio/loseta>
+- Copyright notice: Copyright (c) 2026 loseta contributors
+- License: MIT (Appendix A)
+
 ## Downloaded optional models
 
 ### Downloaded: MODNet ONNX model
@@ -237,6 +248,7 @@ repository holds the authoritative notice.
 | [@jridgewell/resolve-uri](https://github.com/jridgewell/resolve-uri) | 3.1.3 | MIT | Copyright 2019 Justin Ridgewell &lt;jridgewell@google.com&gt; |
 | [@jridgewell/sourcemap-codec](https://github.com/jridgewell/sourcemaps) | 1.6.0 | MIT | Copyright 2024 Justin Ridgewell &lt;justin@ridgewell.name&gt; |
 | [@jridgewell/trace-mapping](https://github.com/jridgewell/sourcemaps) | 0.3.31 | MIT | Copyright 2024 Justin Ridgewell &lt;justin@ridgewell.name&gt; |
+| [@lucide/svelte](https://github.com/lucide-icons/lucide) | 1.98.0 | ISC | Copyright (c) 2026 Lucide Icons and Contributors<br>Copyright (c) 2013-present Cole Bemis |
 | [@rollup/rollup-linux-x64-gnu](https://github.com/rollup/rollup) | 4.71.1 | MIT | Copyright (c) 2017 [these people](https://github.com/rollup/rollup/graphs/contributors) |
 | [@sveltejs/acorn-typescript](https://github.com/sveltejs/acorn-typescript) | 1.0.13 | MIT | Copyright (c) 2022 Tyreal Hu<br>Copyright (c) 2025 The Svelte Team |
 | [@sveltejs/vite-plugin-svelte](https://github.com/sveltejs/vite-plugin-svelte) | 5.1.1 | MIT | Copyright (c) 2021 [these people](https://github.com/sveltejs/vite-plugin-svelte/graphs/contributors) |

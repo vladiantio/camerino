@@ -49,6 +49,10 @@ APPENDICES = [
 # License identifiers referenced by embedded assets and system components.
 REQUIRED_LICENSE_IDS = {"Apache-2.0"}
 
+LOSETA_VERSION = "0.25.1"
+LOSETA_SOURCE = "https://github.com/vladiantio/loseta"
+LOSETA_COPYRIGHT = "Copyright (c) 2026 loseta contributors"
+
 LICENSE_FILE_RE = re.compile(
     r"(?i)^(?:licen[cs]e|copying|notice|unlicense)(?:$|[.\-_])"
 )
@@ -404,6 +408,24 @@ def main() -> None:
         "- Local notices: `crates/camerino-vision/assets/NOTICE` and "
         "`crates/camerino-vision/assets/LICENSE-APACHE-2.0`"
     )
+    lines.append("")
+    lines.append("### Vendored: loseta components and behaviors")
+    lines.append("")
+    lines.append(
+        paragraph(
+            "The web control panel vendors generated loseta component CSS and "
+            "behavior modules in the repository and compiles them into the embedded "
+            "web bundle (`web/dist`)."
+        )
+    )
+    lines.append("")
+    lines.append(
+        f"- Locations: `web/src/styles/loseta/` and `web/behaviors/` "
+        f"(generated with loseta {LOSETA_VERSION})"
+    )
+    lines.append(f"- Source: <{LOSETA_SOURCE}>")
+    lines.append(f"- Copyright notice: {LOSETA_COPYRIGHT}")
+    lines.append(f"- License: MIT ({refs.get('MIT', 'MIT')})")
     lines.append("")
     lines.append("## Downloaded optional models")
     lines.append("")

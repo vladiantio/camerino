@@ -1,0 +1,6 @@
+{
+  "cssDir": "src/styles/loseta",
+  "behaviorDir": "behaviors",
+  "style": "nova",
+  "entrypoint": "src/app.css"
+}

@@ -84,7 +84,7 @@ Action responses use `{"ok":bool,"message":"...","data":...}` with HTTP 200 on s
 
 ## Frontend source and build
 
-The SPA lives in `web/` (Svelte 5 + TypeScript + Vite, managed with pnpm). `web/dist` is committed and embedded into `camerino-host` with `include_bytes!`, so `cargo build` never needs Node or pnpm. After changing files in `web/src`:
+The SPA lives in `web/` (Svelte 5 + TypeScript + Vite, managed with pnpm) and uses vendored loseta CSS components and ESM behaviors (`web/loseta.json`, `web/src/styles/loseta/`, `web/behaviors/`) plus `@lucide/svelte` icons. `web/dist` is committed and embedded into `camerino-host` with `include_bytes!`, so `cargo build` never needs Node or pnpm. After changing files in `web/src` or `web/behaviors`:
 
 ```sh
 cd web

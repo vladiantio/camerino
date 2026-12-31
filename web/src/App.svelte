@@ -1,4 +1,40 @@
 <script lang="ts">
+  import {
+    Activity,
+    ArrowRight,
+    Check,
+    ChevronDown,
+    Circle,
+    CircleCheck,
+    CircleDot,
+    CircleExclamationPoint,
+    Clapperboard,
+    Eye,
+    FolderOpen,
+    Info,
+    Layers,
+    LoaderCircle,
+    LogIn,
+    LogOut,
+    Monitor,
+    MonitorOff,
+    MonitorPlay,
+    Pause,
+    Play,
+    Power,
+    RadioTower,
+    RefreshCw,
+    Scissors,
+    Square,
+    TriangleExclamationPoint,
+    User,
+    Video,
+    Volume2,
+    VolumeX,
+    WifiOff,
+    X,
+  } from '@lucide/svelte';
+
   type Scene = { id: string; name: string; preview: boolean; program: boolean };
   type AudioChannel = {
     id: string;
@@ -42,13 +78,16 @@
     events: AppEvent[];
   };
 
-  type Toast = { id: number; text: string; error: boolean };
   type ModalState = {
     title: string;
     body: string;
     confirmLabel: string;
     destructive: boolean;
     onConfirm: () => void;
+  };
+  type PendingToast = { text: string; error: boolean };
+  type ToasterApi = HTMLOListElement & {
+    addToast?: (options: Record<string, unknown>) => string;
   };
 
   let state: State | null = null;
@@ -64,18 +103,62 @@
   let previewNonce = 0;
   let previewFailed = false;
   let modal: ModalState | null = null;
-  let toasts: Toast[] = [];
-  let toastSeq = 1;
   let selectedProfile = '';
   let pendingAudio: Record<string, boolean> = {};
   let volumeTimers: Record<string, number> = {};
+  let toasterEl: HTMLOListElement | undefined;
+  let toasterFlushTimer = 0;
+  let pendingToasts: PendingToast[] = [];
+
+  function showToast(text: string, error: boolean): boolean {
+    const toaster = toasterEl as ToasterApi | undefined;
+    if (!toaster || typeof toaster.addToast !== 'function') return false;
+    toaster.addToast({
+      description: text,
+      type: error ? 'error' : 'default',
+      timeout: 4500,
+      ...(error ? { priority: 'high' } : {}),
+    });
+    return true;
+  }
+
+  function flushToasts() {
+    toasterFlushTimer = 0;
+    if (pendingToasts.length === 0) return;
+    const remaining: PendingToast[] = [];
+    for (const item of pendingToasts) {
+      if (!showToast(item.text, item.error)) remaining.push(item);
+    }
+    pendingToasts = remaining;
+    if (pendingToasts.length > 0) {
+      toasterFlushTimer = window.setTimeout(flushToasts, 50);
+    }
+  }
 
   function toast(text: string, error = false) {
-    const id = toastSeq++;
-    toasts = [...toasts, { id, text, error }];
-    window.setTimeout(() => {
-      toasts = toasts.filter((t) => t.id !== id);
-    }, 4500);
+    if (showToast(text, error)) return;
+    pendingToasts.push({ text, error });
+    if (!toasterFlushTimer) {
+      toasterFlushTimer = window.setTimeout(flushToasts, 0);
+    }
+  }
+
+  function textValue(node: HTMLElement, value: string) {
+    node.textContent = value;
+    return {
+      update(next: string) {
+        if (node.textContent !== next) node.textContent = next;
+      },
+    };
+  }
+
+  function openDialog(node: HTMLDialogElement) {
+    if (!node.open) node.showModal();
+    return {
+      destroy() {
+        if (node.open) node.close();
+      },
+    };
   }
 
   function formatDuration(ms: number): string {
@@ -244,6 +327,10 @@
     modal = { title, body, confirmLabel, destructive, onConfirm };
   }
 
+  function closeModal() {
+    if (modal) modal = null;
+  }
+
   function confirmModal() {
     const current = modal;
     modal = null;
@@ -338,6 +425,25 @@
     }, 150);
   }
 
+  function clampVolume(value: number): number {
+    return Math.min(1, Math.max(0, value));
+  }
+
+  function handleVolumeChange(channel: AudioChannel, event: Event) {
+    const detail = (event as CustomEvent<{ values?: number[] }>).detail;
+    const value = detail?.values?.[0];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      setVolume(channel, value);
+    }
+  }
+
+  function handleProfileChange(event: Event) {
+    const detail = (event as CustomEvent<{ value?: string }>).detail;
+    if (typeof detail?.value === 'string') {
+      selectedProfile = detail.value;
+    }
+  }
+
   function switchProfile() {
     if (!state || !selectedProfile || selectedProfile === state.profile) return;
     run(() => post('/api/profile', { name: selectedProfile }));
@@ -357,12 +463,8 @@
         state.recording ? ' and finalize the recording' : ''
       }.`;
     }
-    openConfirm(
-      'Quit Camerino?',
-      body,
-      'Quit',
-      true,
-      () => run(() => post('/api/quit', { confirmed: true }, false)),
+    openConfirm('Quit Camerino?', body, 'Quit', true, () =>
+      run(() => post('/api/quit', { confirmed: true }, false)),
     );
   }
 
@@ -376,279 +478,554 @@
   window.addEventListener('beforeunload', () => window.clearInterval(poll));
 </script>
 
-{#if toasts.length > 0}
-  <div class="toasts" aria-live="polite">
-    {#each toasts as item (item.id)}
-      <div class="toast" class:error={item.error}>{item.text}</div>
-    {/each}
-  </div>
-{/if}
-
 {#if modal}
-  <div class="modal-backdrop" role="presentation">
-    <div class="modal" role="dialog" aria-modal="true" aria-label={modal.title}>
-      <h2>{modal.title}</h2>
-      <p>{modal.body}</p>
-      <div class="modal-actions">
-        <button class="secondary" on:click={() => (modal = null)}>Cancel</button>
-        <button class:destructive={modal.destructive} class:primary={!modal.destructive} on:click={confirmModal}>
+  <dialog
+    class="alert-dialog"
+    aria-labelledby="confirm-dialog-title"
+    aria-describedby="confirm-dialog-description"
+    on:close={closeModal}
+    use:openDialog
+  >
+    <div>
+      <header>
+        {#if modal.destructive}
+          <figure data-variant="destructive"><TriangleExclamationPoint aria-hidden="true" /></figure>
+        {:else}
+          <figure><CircleExclamationPoint aria-hidden="true" /></figure>
+        {/if}
+        <h2 data-slot="title" id="confirm-dialog-title">{modal.title}</h2>
+        <p data-slot="description" id="confirm-dialog-description">{modal.body}</p>
+      </header>
+      <footer>
+        <button type="button" class="btn" data-variant="outline" data-close-dialog on:click={closeModal}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="btn"
+          data-variant={modal.destructive ? 'destructive' : 'primary'}
+          data-close-dialog
+          on:click={confirmModal}
+        >
           {modal.confirmLabel}
         </button>
-      </div>
+      </footer>
     </div>
-  </div>
+  </dialog>
 {/if}
 
 {#if authRequired && !state}
   <main class="login">
     <div class="card login-card">
-      <h1>Camerino</h1>
-      <p class="muted">Enter the web token from Preferences → Web to control this instance.</p>
-      <form on:submit|preventDefault={login}>
-        <label for="token">Web token</label>
-        <input
-          id="token"
-          type="password"
-          autocomplete="current-password"
-          bind:value={loginToken}
-          placeholder="Token"
-          disabled={loginBusy}
-        />
-        <label class="checkbox">
-          <input type="checkbox" bind:checked={rememberSession} disabled={loginBusy} />
-          Remember this session
-        </label>
-        <p class="muted hint">Stay signed in on this browser until you log out or the token is regenerated.</p>
-        {#if loginError}
-          <p class="error">{loginError}</p>
-        {/if}
-        <button class="primary" type="submit" disabled={loginBusy || !loginToken.trim()}>
-          {loginBusy ? 'Signing in…' : 'Sign in'}
-        </button>
-      </form>
+      <header>
+        <h1 data-slot="title" class="brand-title"><Clapperboard aria-hidden="true" />Camerino</h1>
+        <p data-slot="description">Enter the web token from Preferences → Web to control this instance.</p>
+      </header>
+      <section>
+        <form class="login-form" on:submit|preventDefault={login}>
+          <div class="field">
+            <label class="label" for="token">Web token</label>
+            <input
+              class="input"
+              id="token"
+              type="password"
+              autocomplete="current-password"
+              bind:value={loginToken}
+              placeholder="Token"
+              disabled={loginBusy}
+              aria-invalid={loginError ? 'true' : undefined}
+            />
+          </div>
+          <div class="field" data-orientation="horizontal">
+            <input
+              class="checkbox"
+              type="checkbox"
+              id="remember-session"
+              bind:checked={rememberSession}
+              disabled={loginBusy}
+            />
+            <section>
+              <label class="label" for="remember-session">Remember this session</label>
+              <p>Stay signed in on this browser until you log out or the token is regenerated.</p>
+            </section>
+          </div>
+          {#if loginError}
+            <div class="alert" data-variant="destructive" role="alert">
+              <CircleExclamationPoint aria-hidden="true" />
+              <section><p>{loginError}</p></section>
+            </div>
+          {/if}
+          <button class="btn" type="submit" disabled={loginBusy || !loginToken.trim()} aria-busy={loginBusy}>
+            {#if loginBusy}
+              <span class="spinner" data-icon="inline-start" aria-hidden="true"></span>
+            {:else}
+              <LogIn aria-hidden="true" data-icon="inline-start" />
+            {/if}
+            {loginBusy ? 'Signing in…' : 'Sign in'}
+          </button>
+        </form>
+      </section>
     </div>
   </main>
 {:else if !state}
   <main class="login">
-    <div class="card login-card">
-      <h1>Camerino</h1>
-      <p class="muted">{connectionError ? 'Cannot reach Camerino.' : 'Connecting…'}</p>
+    <div class="card login-card status-card">
+      <header>
+        <h1 data-slot="title" class="brand-title"><Clapperboard aria-hidden="true" />Camerino</h1>
+      </header>
+      <section>
+        {#if connectionError}
+          <div class="alert" data-variant="destructive" role="alert">
+            <WifiOff aria-hidden="true" />
+            <section><p>Cannot reach Camerino.</p></section>
+          </div>
+        {:else}
+          <div class="connecting" role="status">
+            <span class="spinner" data-size="sm" aria-hidden="true"></span>
+            <span>Connecting…</span>
+          </div>
+        {/if}
+      </section>
     </div>
   </main>
 {:else}
   <main class="shell">
     <header class="topbar">
       <div class="brand">
-        <h1>Camerino</h1>
-        <span class="pill" class:online={!connectionError} class:offline={connectionError}>
+        <h1><Clapperboard aria-hidden="true" />Camerino</h1>
+        <span class="badge" data-variant={connectionError ? 'destructive' : 'secondary'} class:online={!connectionError}>
+          {#if connectionError}
+            <WifiOff aria-hidden="true" data-icon="inline-start" />
+          {:else if state.instance === 'gui'}
+            <Monitor aria-hidden="true" data-icon="inline-start" />
+          {:else}
+            <Activity aria-hidden="true" data-icon="inline-start" />
+          {/if}
           {connectionError ? 'Disconnected' : state.instance === 'gui' ? 'GUI' : 'Background'}
         </span>
       </div>
       <div class="top-actions">
         {#if state.auth_required}
-          <button class="secondary compact" on:click={logout}>Logout</button>
+          <button type="button" class="btn" data-variant="outline" data-size="sm" on:click={logout}>
+            <LogOut aria-hidden="true" data-icon="inline-start" />
+            Logout
+          </button>
         {/if}
       </div>
     </header>
 
-    <section class="preview-card">
-      <div class="preview-head">
-        <div>
-          <h2>Program</h2>
-          <p class="muted">{state.program_scene || '—'}</p>
-        </div>
-        <span class="pill" class:live={state.streaming && state.stream_state === 'live'}>
+    {#if connectionError}
+      <div class="alert" data-variant="destructive" role="alert">
+        <WifiOff aria-hidden="true" />
+        <section><p>Cannot reach Camerino.</p></section>
+      </div>
+    {/if}
+
+    <section class="card preview-card">
+      <header class="preview-head">
+        <h2 data-slot="title" class="card-title"><MonitorPlay aria-hidden="true" />Program</h2>
+        <p data-slot="description">{state.program_scene || '—'}</p>
+        <span
+          class="badge"
+          data-variant={state.streaming ? 'outline' : 'secondary'}
+          data-slot="action"
+          class:live={state.streaming && state.stream_state === 'live'}
+        >
+          {#if state.streaming}
+            {#if state.stream_state === 'reconnecting'}
+              <RefreshCw aria-hidden="true" data-icon="inline-start" />
+            {:else}
+              <RadioTower aria-hidden="true" data-icon="inline-start" />
+            {/if}
+          {:else}
+            <Circle aria-hidden="true" data-icon="inline-start" />
+          {/if}
           {state.streaming
             ? state.stream_state === 'reconnecting'
               ? 'Stream reconnecting'
               : 'Live'
             : 'Idle'}
         </span>
-      </div>
-      <div class="preview-frame">
-        {#if previewFailed}
-          <div class="preview-error">
-            <p>Preview stream unavailable (disconnected or too many viewers).</p>
-            <button class="secondary" on:click={retryPreview}>Retry</button>
-          </div>
-        {/if}
-        <img
-          src={`/preview.mjpeg?t=${previewNonce}`}
-          alt="Program preview"
-          on:error={() => (previewFailed = true)}
-        />
-      </div>
-      <div class="status-row">
-        <span class:active={state.recording}>
-          {#if state.recording}
-            Rec {state.recording_paused ? 'paused' : ''} · {formatDuration(state.recording_elapsed_ms)}
-          {:else}
-            Not recording
+      </header>
+      <section class="card-body preview-body">
+        <div class="preview-frame">
+          {#if previewFailed}
+            <div class="preview-error">
+              <div class="empty">
+                <header>
+                  <figure><MonitorOff aria-hidden="true" /></figure>
+                  <p>Preview stream unavailable (disconnected or too many viewers).</p>
+                </header>
+                <section>
+                  <button type="button" class="btn" data-variant="outline" data-size="sm" on:click={retryPreview}>
+                    <RefreshCw aria-hidden="true" data-icon="inline-start" />
+                    Retry
+                  </button>
+                </section>
+              </div>
+            </div>
           {/if}
-        </span>
-        <span class:active={state.streaming}>
-          {#if state.streaming}
-            {state.stream_state === 'reconnecting' ? 'Reconnecting' : 'Streaming'} · {formatDuration(
-              state.stream_elapsed_ms,
-            )} · {state.stream_bitrate_kbps} kbps
-          {:else}
-            Not streaming
+          {#if !previewFailed}
+            <img
+              src={`/preview.mjpeg?t=${previewNonce}`}
+              alt="Program preview"
+              on:error={() => (previewFailed = true)}
+            />
           {/if}
-        </span>
-      </div>
-      {#if state.recording_file}
-        <p class="file-path">{state.recording_file}</p>
-      {/if}
-      {#if state.web_error}
-        <p class="error">Web server: {state.web_error}</p>
-      {/if}
-    </section>
-
-    <section class="card">
-      <div class="section-head">
-        <h2>Outputs</h2>
-      </div>
-      <div class="button-row">
-        <button
-          class:destructive={state.recording}
-          class:primary={!state.recording}
-          on:click={() => recordAction(state!.recording ? 'stop' : 'start')}
-        >
-          {state.recording ? 'Stop Recording' : 'Start Recording'}
-        </button>
-        {#if state.recording}
-          <button class="secondary" on:click={() => recordAction(state!.recording_paused ? 'resume' : 'pause')}>
-            {state.recording_paused ? 'Resume' : 'Pause'}
-          </button>
-        {/if}
-        <button
-          class:destructive={state.streaming}
-          class:primary={!state.streaming}
-          disabled={state.transition_active}
-          on:click={() => streamAction('toggle')}
-        >
-          {state.streaming ? 'Stop Streaming' : 'Start Streaming'}
-        </button>
-      </div>
-      {#if state.transition_active}
-        <p class="muted">Transition in progress…</p>
-      {/if}
-    </section>
-
-    <section class="card">
-      <div class="section-head">
-        <h2>Scenes</h2>
-        <label class="toggle">
-          <input type="checkbox" checked={state.studio_mode} on:change={toggleStudio} />
-          Studio Mode
-        </label>
-      </div>
-      {#if state.studio_mode}
-        <div class="studio-info">
-          <div>
-            <span class="label">Preview</span>
-            <strong>{state.preview_scene || '—'}</strong>
-          </div>
-          <div>
-            <span class="label">Program</span>
-            <strong>{state.program_scene || '—'}</strong>
-          </div>
         </div>
+        <div class="status-row">
+          <span class="badge" data-variant={state.recording ? 'destructive' : 'secondary'}>
+            {#if state.recording}
+              <CircleDot aria-hidden="true" data-icon="inline-start" />
+            {:else}
+              <Circle aria-hidden="true" data-icon="inline-start" />
+            {/if}
+            {#if state.recording}
+              Rec {state.recording_paused ? 'paused' : ''} · {formatDuration(state.recording_elapsed_ms)}
+            {:else}
+              Not recording
+            {/if}
+          </span>
+          <span
+            class="badge"
+            data-variant={state.streaming ? 'outline' : 'secondary'}
+            class:live={state.streaming && state.stream_state === 'live'}
+          >
+            {#if state.streaming}
+              {#if state.stream_state === 'reconnecting'}
+                <RefreshCw aria-hidden="true" data-icon="inline-start" />
+              {:else}
+                <RadioTower aria-hidden="true" data-icon="inline-start" />
+              {/if}
+            {:else}
+              <Circle aria-hidden="true" data-icon="inline-start" />
+            {/if}
+            {#if state.streaming}
+              {state.stream_state === 'reconnecting' ? 'Reconnecting' : 'Streaming'} · {formatDuration(
+                state.stream_elapsed_ms,
+              )} · {state.stream_bitrate_kbps} kbps
+            {:else}
+              Not streaming
+            {/if}
+          </span>
+        </div>
+        {#if state.recording_file}
+          <p class="file-path">
+            <FolderOpen aria-hidden="true" />
+            <span>{state.recording_file}</span>
+          </p>
+        {/if}
+        {#if state.web_error}
+          <div class="alert" data-variant="destructive" role="alert">
+            <CircleExclamationPoint aria-hidden="true" />
+            <section><p>Web server: {state.web_error}</p></section>
+          </div>
+        {/if}
+      </section>
+    </section>
+
+    <section class="card">
+      <header>
+        <h2 data-slot="title" class="card-title"><Video aria-hidden="true" />Outputs</h2>
+      </header>
+      <section class="card-body">
         <div class="button-row">
-          <button class="primary" on:click={() => run(() => post('/api/studio/take', {}))}>
-            Take ({state.transition_selected})
+          <button
+            type="button"
+            class="btn"
+            data-variant={state.recording ? 'destructive' : 'primary'}
+            on:click={() => recordAction(state!.recording ? 'stop' : 'start')}
+          >
+            {#if state.recording}
+              <Square aria-hidden="true" data-icon="inline-start" />
+            {:else}
+              <CircleDot aria-hidden="true" data-icon="inline-start" />
+            {/if}
+            {state.recording ? 'Stop Recording' : 'Start Recording'}
           </button>
-          <button class="secondary" on:click={() => run(() => post('/api/studio/cut', {}))}>
-            Cut
+          {#if state.recording}
+            <button
+              type="button"
+              class="btn"
+              data-variant="outline"
+              on:click={() => recordAction(state!.recording_paused ? 'resume' : 'pause')}
+            >
+              {#if state.recording_paused}
+                <Play aria-hidden="true" data-icon="inline-start" />
+              {:else}
+                <Pause aria-hidden="true" data-icon="inline-start" />
+              {/if}
+              {state.recording_paused ? 'Resume' : 'Pause'}
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn"
+            data-variant={state.streaming ? 'destructive' : 'primary'}
+            disabled={state.transition_active}
+            on:click={() => streamAction('toggle')}
+          >
+            {#if state.streaming}
+              <Square aria-hidden="true" data-icon="inline-start" />
+            {:else}
+              <RadioTower aria-hidden="true" data-icon="inline-start" />
+            {/if}
+            {state.streaming ? 'Stop Streaming' : 'Start Streaming'}
           </button>
         </div>
-      {/if}
-      <div class="scene-list">
-        {#each state.scenes as scene (scene.id)}
-          <div class="scene-row" class:is-program={scene.program} class:is-preview={scene.preview}>
-            <button class="scene-main" on:click={() => sceneSelect(scene)}>
-              <span class="scene-name">{scene.name}</span>
-              <span class="badges">
-                {#if scene.program}<span class="badge program">Program</span>{/if}
-                {#if state.studio_mode && scene.preview}<span class="badge preview">Preview</span>{/if}
-              </span>
-            </button>
-            <button class="secondary compact" on:click={() => sceneCut(scene)}>Cut</button>
+        {#if state.transition_active}
+          <div class="inline-status" role="status">
+            <span class="spinner" data-size="sm" aria-hidden="true"></span>
+            <span>Transition in progress…</span>
           </div>
-        {/each}
-      </div>
+        {/if}
+      </section>
     </section>
 
     <section class="card">
-      <div class="section-head">
-        <h2>Audio</h2>
-      </div>
-      {#if state.audio_channels.length === 0}
-        <p class="muted">No audio channels in this profile.</p>
-      {:else}
-        <div class="audio-list">
-          {#each state.audio_channels as channel (channel.id)}
-            <div class="audio-row" class:inactive={!channel.active_in_program}>
-              <div class="audio-head">
-                <span class="audio-name">{channel.name}</span>
-                <button
-                  class="secondary compact"
-                  class:muted={channel.muted}
-                  on:click={() => toggleMute(channel)}
-                >
-                  {channel.muted ? 'Unmute' : 'Mute'}
-                </button>
-              </div>
-              <div class="volume-row">
-                <input
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.01"
-                  value={channel.volume}
-                  aria-label={`${channel.name} volume`}
-                  on:input={(event) =>
-                    setVolume(channel, Number((event.currentTarget as HTMLInputElement).value))}
-                />
-                <span class="volume-value">{Math.round(channel.volume * 100)}%</span>
-              </div>
+      <header class="scenes-header">
+        <h2 data-slot="title" class="card-title"><Layers aria-hidden="true" />Scenes</h2>
+        <div data-slot="action" class="header-action">
+          <div class="field" data-orientation="horizontal">
+            <input
+              class="switch"
+              type="checkbox"
+              role="switch"
+              id="studio-mode"
+              checked={state.studio_mode}
+              on:change={toggleStudio}
+            />
+            <label class="label" for="studio-mode">Studio Mode</label>
+          </div>
+        </div>
+      </header>
+      <section class="card-body">
+        {#if state.studio_mode}
+          <div class="studio-info">
+            <div class="studio-stat">
+              <span class="label">Preview</span>
+              <strong>{state.preview_scene || '—'}</strong>
+            </div>
+            <div class="studio-stat">
+              <span class="label">Program</span>
+              <strong>{state.program_scene || '—'}</strong>
+            </div>
+          </div>
+          <div class="button-row">
+            <button type="button" class="btn" on:click={() => run(() => post('/api/studio/take', {}))}>
+              <ArrowRight aria-hidden="true" data-icon="inline-start" />
+              Take ({state.transition_selected})
+            </button>
+            <button type="button" class="btn" data-variant="outline" on:click={() => run(() => post('/api/studio/cut', {}))}>
+              <Scissors aria-hidden="true" data-icon="inline-start" />
+              Cut
+            </button>
+          </div>
+        {/if}
+        <div class="scene-list">
+          {#each state.scenes as scene (scene.id)}
+            <div class="scene-row" class:is-program={scene.program} class:is-preview={scene.preview}>
+              <button type="button" class="btn scene-main" data-variant="outline" on:click={() => sceneSelect(scene)}>
+                <span class="scene-name">{scene.name}</span>
+                {#if scene.program || (state.studio_mode && scene.preview)}
+                  <span class="badges">
+                    {#if scene.program}
+                      <span class="badge" data-variant="destructive">
+                        <RadioTower aria-hidden="true" data-icon="inline-start" />Program
+                      </span>
+                    {/if}
+                    {#if state.studio_mode && scene.preview}
+                      <span class="badge" data-variant="primary">
+                        <Eye aria-hidden="true" data-icon="inline-start" />Preview
+                      </span>
+                    {/if}
+                  </span>
+                {/if}
+              </button>
+              <button type="button" class="btn" data-variant="outline" data-size="sm" on:click={() => sceneCut(scene)}>
+                <Scissors aria-hidden="true" data-icon="inline-start" />
+                Cut
+              </button>
             </div>
           {/each}
         </div>
-      {/if}
+      </section>
     </section>
 
     <section class="card">
-      <div class="section-head">
-        <h2>Profile</h2>
-      </div>
-      <div class="profile-row">
-        <select bind:value={selectedProfile} aria-label="Profile">
-          {#each state.profiles as name (name)}
-            <option value={name} selected={name === state.profile}>{name}</option>
-          {/each}
-        </select>
-        <button
-          class="secondary"
-          disabled={selectedProfile === state.profile || state.recording || state.streaming}
-          on:click={switchProfile}
-        >
-          Switch
-        </button>
-      </div>
-      {#if state.recording || state.streaming}
-        <p class="muted">Profile cannot be switched while recording or streaming.</p>
-      {/if}
+      <header>
+        <h2 data-slot="title" class="card-title"><Volume2 aria-hidden="true" />Audio</h2>
+      </header>
+      <section class="card-body">
+        {#if state.audio_channels.length === 0}
+          <div class="empty">
+            <header>
+              <figure><VolumeX aria-hidden="true" /></figure>
+              <h2>No audio channels in this profile.</h2>
+            </header>
+          </div>
+        {:else}
+          <div class="audio-list">
+            {#each state.audio_channels as channel (channel.id)}
+              <div class="item audio-row" data-variant="outline" class:inactive={!channel.active_in_program}>
+                <section>
+                  <div class="audio-head">
+                    <span class="audio-name">
+                      {#if channel.muted}
+                        <VolumeX aria-hidden="true" />
+                      {:else}
+                        <Volume2 aria-hidden="true" />
+                      {/if}
+                      {channel.name}
+                    </span>
+                    <button
+                      type="button"
+                      class="btn"
+                      data-variant={channel.muted ? 'destructive' : 'outline'}
+                      data-size="sm"
+                      on:click={() => toggleMute(channel)}
+                    >
+                      {#if channel.muted}
+                        <Volume2 aria-hidden="true" data-icon="inline-start" />
+                      {:else}
+                        <VolumeX aria-hidden="true" data-icon="inline-start" />
+                      {/if}
+                      {channel.muted ? 'Unmute' : 'Mute'}
+                    </button>
+                  </div>
+                  <div class="volume-row">
+                    <div
+                      class="slider"
+                      data-step="0.01"
+                      style={`--slider-start: 0; --slider-end: ${clampVolume(channel.volume)}`}
+                      on:change={(event) => handleVolumeChange(channel, event)}
+                    >
+                      <div data-slot="control">
+                        <div data-slot="track">
+                          <div data-slot="range"></div>
+                        </div>
+                        <div
+                          data-slot="thumb"
+                          role="slider"
+                          aria-label={`${channel.name} volume`}
+                          aria-valuemin="0"
+                          aria-valuemax="1"
+                          aria-valuenow={channel.volume}
+                          aria-orientation="horizontal"
+                          tabindex="0"
+                          style={`--slider-ratio: ${clampVolume(channel.volume)}`}
+                        ></div>
+                      </div>
+                    </div>
+                    <span class="volume-value">{Math.round(channel.volume * 100)}%</span>
+                  </div>
+                </section>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
     </section>
 
     <section class="card">
-      <div class="button-row">
-        <button class="secondary" on:click={() => run(() => post('/api/show', {}))}>Show window</button>
-        <button class="destructive" on:click={quit}>Quit Camerino</button>
-      </div>
-      <p class="muted metadata">
-        {state.viewer_count}/{state.max_viewers} preview viewers · rev {state.revision}
-      </p>
+      <header>
+        <h2 data-slot="title" class="card-title"><User aria-hidden="true" />Profile</h2>
+      </header>
+      <section class="card-body">
+        <div class="profile-row">
+          <div class="select profile-select" on:change={handleProfileChange}>
+            <input type="hidden" data-slot="input" name="profile" value={selectedProfile} />
+            <button
+              type="button"
+              role="combobox"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-controls="profile-panel"
+              aria-label="Profile"
+              data-placeholder={!selectedProfile}
+            >
+              <span data-slot="value" use:textValue={selectedProfile || 'Select a profile'}></span>
+              <ChevronDown aria-hidden="true" />
+            </button>
+            <div data-popover data-side="bottom" aria-hidden="true" id="profile-panel">
+              <div role="listbox" aria-label="Profile">
+                {#each state.profiles as name (name)}
+                  <div role="option" aria-selected={name === selectedProfile} data-value={name}>
+                    <span data-slot="text">{name}</span>
+                    <span data-slot="indicator" aria-hidden="true">
+                      <Check aria-hidden="true" />
+                    </span>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn"
+            data-variant="outline"
+            disabled={selectedProfile === state.profile || state.recording || state.streaming}
+            on:click={switchProfile}
+          >
+            <RefreshCw aria-hidden="true" data-icon="inline-start" />
+            Switch
+          </button>
+        </div>
+        {#if state.recording || state.streaming}
+          <p class="note">Profile cannot be switched while recording or streaming.</p>
+        {/if}
+      </section>
+    </section>
+
+    <section class="card">
+      <section class="card-body">
+        <div class="button-row">
+          <button type="button" class="btn" data-variant="outline" on:click={() => run(() => post('/api/show', {}))}>
+            <Monitor aria-hidden="true" data-icon="inline-start" />
+            Show window
+          </button>
+          <button type="button" class="btn" data-variant="destructive" on:click={quit}>
+            <Power aria-hidden="true" data-icon="inline-start" />
+            Quit Camerino
+          </button>
+        </div>
+        <p class="metadata">
+          <Eye aria-hidden="true" />
+          <span>{state.viewer_count}/{state.max_viewers} preview viewers · rev {state.revision}</span>
+        </p>
+      </section>
     </section>
   </main>
 {/if}
+
+<ol class="toaster" bind:this={toasterEl} data-toast-limit="3" role="list" aria-label="Notifications">
+  <template data-slot="toast-template">
+    <li class="toast">
+      <div data-slot="content" role="status" aria-atomic="true">
+        <span data-slot="icon" hidden></span>
+        <section>
+          <p data-slot="title" hidden></p>
+          <p data-slot="description" hidden></p>
+        </section>
+        <button
+          type="button"
+          class="btn"
+          data-variant="outline"
+          data-size="sm"
+          data-slot="action"
+          aria-label="Notification action"
+          hidden
+        ></button>
+        <button type="button" data-slot="close">
+          <X aria-hidden="true" />
+          <span>Dismiss</span>
+        </button>
+      </div>
+    </li>
+  </template>
+  <template data-toast-icon="success"><CircleCheck aria-hidden="true" /></template>
+  <template data-toast-icon="info"><Info aria-hidden="true" /></template>
+  <template data-toast-icon="warning"><TriangleExclamationPoint aria-hidden="true" /></template>
+  <template data-toast-icon="error"><CircleExclamationPoint aria-hidden="true" /></template>
+  <template data-toast-icon="loading"><LoaderCircle aria-hidden="true" /></template>
+</ol>

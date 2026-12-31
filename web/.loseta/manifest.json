@@ -1,0 +1,258 @@
+{
+  "registry": {
+    "url": "https://loseta.vladiantio.com/r",
+    "build": "8707c2d"
+  },
+  "items": [
+    {
+      "name": "alert",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/alert.css",
+          "hash": "b7cff76038cb40342bd4fe0e258458c7b4c0a8773b3b54e042c51752c6ea36ff"
+        }
+      ]
+    },
+    {
+      "name": "alert-dialog",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/alert-dialog.css",
+          "hash": "5987ee7904cbc3d17d1f0a5500df723ba9323db4362c1df48088d52bd10faa69"
+        }
+      ]
+    },
+    {
+      "name": "badge",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/badge.css",
+          "hash": "9a07bae33c3dd303e25fd8fcd5774ada3fd1b36918fab926234fe9e78332e514"
+        }
+      ]
+    },
+    {
+      "name": "base",
+      "files": [
+        {
+          "path": "base.css",
+          "hash": "fe8ede1c615e2bfcd8fa8f28309f5bbb3084b24ea6fcbc81fac208afaed571b9"
+        }
+      ]
+    },
+    {
+      "name": "button",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/button.css",
+          "hash": "e9aee02658f3555cd52ea62b09ae56050419eba64317dc86bddf531966445ed6"
+        }
+      ]
+    },
+    {
+      "name": "card",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/card.css",
+          "hash": "e0c825eb075123ac759e5945350188d1125b9950ba1a58f90cab65de74602687"
+        }
+      ]
+    },
+    {
+      "name": "checkbox",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/checkbox.css",
+          "hash": "dec8518881e65b1d8213f873f7f799f3eb547548daa073da1829afc3efe0e627"
+        }
+      ]
+    },
+    {
+      "name": "dialog-shell",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "primitives/dialog-shell.css",
+          "hash": "9f0fe9be7be841dbbb649304513e7458dfc360342590388bcfca617ec66c512b"
+        }
+      ]
+    },
+    {
+      "name": "empty",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/empty.css",
+          "hash": "d3ec0552d229d419224f7a0dbe4875ca4121a542871f019418bcaba9954f2e7a"
+        }
+      ]
+    },
+    {
+      "name": "field",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/field.css",
+          "hash": "da6f55dfa45d843fabac8af1f544bda7ba8010548032bf1f01feb1e45ae80938"
+        }
+      ]
+    },
+    {
+      "name": "input",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/input.css",
+          "hash": "fe618de0eb1fc34536ac4e96cf6a5a11c3de179b7f0eb25ba032a44e1ed9af51"
+        }
+      ]
+    },
+    {
+      "name": "item",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/item.css",
+          "hash": "a31314759c5589ad357cf414ac8603638a0092d3e2b8d99b144c41d7d8902ae5"
+        }
+      ]
+    },
+    {
+      "name": "label",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/label.css",
+          "hash": "5a8e263029df150d4990ef274eeec0fc4a387bc666b77064663fd03df88c8ca0"
+        }
+      ]
+    },
+    {
+      "name": "listbox",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "primitives/listbox.css",
+          "hash": "94238796eb50e307800a4968cd147a7d2129c043aff73b1f896c224fb2976844"
+        }
+      ]
+    },
+    {
+      "name": "popover-primitive",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "primitives/popover.css",
+          "hash": "5d10a69ad603c98f213cd34c49ba5ca0cf73da1148f8ed05b6df0f07bbd37263"
+        }
+      ]
+    },
+    {
+      "name": "reset",
+      "files": [
+        {
+          "path": "reset.css",
+          "hash": "78ee330487708fe7230537a2674feda5612b9352d27aa60e5cc93af3a1ba52e7"
+        }
+      ]
+    },
+    {
+      "name": "select",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/select.css",
+          "hash": "0f9e29bfb23716aa7b18610911093f72201a0b5c2da09d07054358d140e6e441"
+        }
+      ]
+    },
+    {
+      "name": "separator",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/separator.css",
+          "hash": "bce775245a702dda155b549c2ebc9566f7bf1b334634c7a1f81421b337b916c7"
+        }
+      ]
+    },
+    {
+      "name": "slider",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/slider.css",
+          "hash": "b459f974e9879124c09228a595c0145ab4936b072eae239644963854e778c9c6"
+        }
+      ]
+    },
+    {
+      "name": "spinner",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/spinner.css",
+          "hash": "c324a2d21814e46ebee494760b74ea69dc42c0dffee28e92153bb32167c901dd"
+        }
+      ]
+    },
+    {
+      "name": "switch",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/switch.css",
+          "hash": "78767b972db2026fa282dc3132b2fca1da9a12c1edb06519e8f898dcb331c559"
+        }
+      ]
+    },
+    {
+      "name": "toast",
+      "layout": "merged",
+      "files": [
+        {
+          "path": "components/toast.css",
+          "hash": "448b7318f5220d8223d26e1dc5d199b20beafaaf60f9bb0aa114f38f1eab9643"
+        }
+      ]
+    },
+    {
+      "name": "tokens",
+      "files": [
+        {
+          "path": "tokens.css",
+          "hash": "ff591454cef52c9482092cf02fe09945f5e41a7988ec045c0b2cbf476789beda"
+        }
+      ]
+    },
+    {
+      "name": "utilities",
+      "files": [
+        {
+          "path": "utilities.css",
+          "hash": "c592828a8f0c10980f4f564c398a667f18d0551b94fc019e85aad4ae46f16d85"
+        }
+      ]
+    }
+  ],
+  "behaviors": [
+    "behaviors/core.js",
+    "behaviors/dialog.js",
+    "behaviors/listbox.js",
+    "behaviors/select.js",
+    "behaviors/slider.js",
+    "behaviors/toast.js"
+  ],
+  "behaviorEntries": [
+    "behaviors/dialog.js",
+    "behaviors/select.js",
+    "behaviors/slider.js",
+    "behaviors/toast.js"
+  ]
+}
