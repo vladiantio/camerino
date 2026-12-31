@@ -1255,15 +1255,28 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         }
     }
 
-    // Background Removal error label in the Camera Inspector section
+    // Background Removal status/error label in the Camera Inspector section
     {
         let status_info = ui.inspector_background_status.borrow().clone();
         if let Some((sid, label)) = status_info {
-            let status = app_rc.borrow().engine.background_removal_status(&sid);
+            let (status, downloading) = {
+                let app = app_rc.borrow();
+                (
+                    app.engine.background_removal_status(&sid),
+                    app.engine.background_removal_downloading(&sid),
+                )
+            };
             match status {
-                Some(err) => {
-                    if label.text().as_str() != err {
-                        label.set_text(&err);
+                Some(status) => {
+                    if label.text().as_str() != status {
+                        label.set_text(&status);
+                    }
+                    if downloading {
+                        label.remove_css_class("error");
+                        label.add_css_class("dim-label");
+                    } else {
+                        label.remove_css_class("dim-label");
+                        label.add_css_class("error");
                     }
                     label.set_visible(true);
                 }

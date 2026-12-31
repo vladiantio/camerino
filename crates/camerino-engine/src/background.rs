@@ -1,6 +1,22 @@
 use super::*;
-use camerino_vision::{Session, INPUT_HEIGHT, INPUT_WIDTH, RGB_BYTES};
+use camerino_model::config::BackgroundRemovalModel;
+use camerino_vision::{Model as VisionModel, Session};
+use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
+
+const MODNET_MIN_INTERVAL: Duration = Duration::from_micros(66_700);
+
+fn vision_model(model: BackgroundRemovalModel) -> VisionModel {
+    match model {
+        BackgroundRemovalModel::MediaPipe => VisionModel::MediaPipe,
+        BackgroundRemovalModel::ModNet => VisionModel::ModNet,
+    }
+}
+
+pub(crate) struct ModnetDownload {
+    pub(crate) result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    pub(crate) thread: Option<std::thread::JoinHandle<()>>,
+}
 
 pub(crate) struct ModelInput {
     pub(crate) generation: u64,
@@ -26,50 +42,73 @@ pub(crate) struct BackgroundWorker {
 }
 
 impl BackgroundWorker {
-    pub(crate) fn spawn(session: Arc<Mutex<Session>>) -> Self {
+    pub(crate) fn spawn(session: Arc<Mutex<Session>>, model: VisionModel) -> Self {
         let pending: Arc<(Mutex<Option<ModelInput>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         let output = Arc::new(Mutex::new(MaskOutput::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let min_interval = (model == VisionModel::ModNet).then_some(MODNET_MIN_INTERVAL);
         let worker_pending = pending.clone();
         let worker_output = output.clone();
         let worker_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("camerino-bg".to_string())
-            .spawn(move || loop {
-                let frame = {
-                    let (lock, cv) = &*worker_pending;
-                    let mut guard = lock.lock().unwrap();
-                    while guard.is_none() && !worker_stop.load(Ordering::Acquire) {
-                        let (next, _) = cv.wait_timeout(guard, Duration::from_millis(100)).unwrap();
-                        guard = next;
-                    }
-                    if worker_stop.load(Ordering::Acquire) {
+            .spawn(move || {
+                let mut next_allowed: Option<Instant> = None;
+                loop {
+                    let frame = {
+                        let (lock, cv) = &*worker_pending;
+                        let mut guard = lock.lock().unwrap();
+                        loop {
+                            if worker_stop.load(Ordering::Acquire) {
+                                break None;
+                            }
+                            if guard.is_none() {
+                                let (next, _) =
+                                    cv.wait_timeout(guard, Duration::from_millis(100)).unwrap();
+                                guard = next;
+                                continue;
+                            }
+                            if let Some(deadline) = next_allowed {
+                                let now = Instant::now();
+                                if now < deadline {
+                                    let wait = (deadline - now).min(Duration::from_millis(100));
+                                    let (next, _) = cv.wait_timeout(guard, wait).unwrap();
+                                    guard = next;
+                                    continue;
+                                }
+                            }
+                            match guard.take() {
+                                Some(frame) => break Some(frame),
+                                None => continue,
+                            }
+                        }
+                    };
+                    let Some(frame) = frame else {
                         break;
+                    };
+                    if let Some(interval) = min_interval {
+                        next_allowed = Some(Instant::now() + interval);
                     }
-                    match guard.take() {
-                        Some(frame) => frame,
-                        None => continue,
-                    }
-                };
-                let result = {
-                    let mut sess = session.lock().unwrap();
-                    sess.segment_rgb(&frame.rgb)
-                };
-                match result {
-                    Ok(mask) => {
-                        let mut out = worker_output.lock().unwrap();
-                        out.generation = frame.generation;
-                        out.width = mask.width;
-                        out.height = mask.height;
-                        out.data = mask.data;
-                        out.luma = frame.luma;
-                        out.error = None;
-                    }
-                    Err(e) => {
-                        let mut out = worker_output.lock().unwrap();
-                        out.error = Some(e);
-                        break;
+                    let result = {
+                        let mut sess = session.lock().unwrap();
+                        sess.segment_rgb(&frame.rgb)
+                    };
+                    match result {
+                        Ok(mask) => {
+                            let mut out = worker_output.lock().unwrap();
+                            out.generation = frame.generation;
+                            out.width = mask.width;
+                            out.height = mask.height;
+                            out.data = mask.data;
+                            out.luma = frame.luma;
+                            out.error = None;
+                        }
+                        Err(e) => {
+                            let mut out = worker_output.lock().unwrap();
+                            out.error = Some(e);
+                            break;
+                        }
                     }
                 }
             })
@@ -112,6 +151,7 @@ impl Drop for BackgroundWorker {
 #[derive(Default)]
 pub(crate) struct BackgroundState {
     pub(crate) active: bool,
+    pub(crate) model: Option<VisionModel>,
     pub(crate) worker: Option<BackgroundWorker>,
     pub(crate) mask_texture: u32,
     pub(crate) mask_width: u32,
@@ -120,6 +160,7 @@ pub(crate) struct BackgroundState {
     pub(crate) fed_generation: u64,
     pub(crate) epoch: u64,
     pub(crate) luma: f32,
+    pub(crate) downloading: bool,
     pub(crate) error: Option<String>,
     pub(crate) error_reported: bool,
 }
@@ -137,6 +178,8 @@ pub(crate) struct BackgroundMaskSample {
 impl BackgroundState {
     pub(crate) fn stop(&mut self, gl: &GlEngine) {
         self.worker = None;
+        self.model = None;
+        self.downloading = false;
         if self.mask_texture != 0 {
             gl.texture_destroy(self.mask_texture);
             self.mask_texture = 0;
@@ -196,15 +239,16 @@ pub(crate) fn downscale_to_model_rgb(
     width: u32,
     height: u32,
     bgra: bool,
+    model: VisionModel,
 ) -> Option<(Vec<u8>, f32)> {
     let w = width as usize;
     let h = height as usize;
     if w == 0 || h == 0 || data.len() < w * h * 4 {
         return None;
     }
-    let out_w = INPUT_WIDTH as usize;
-    let out_h = INPUT_HEIGHT as usize;
-    let mut rgb = vec![0u8; RGB_BYTES];
+    let out_w = model.input_width() as usize;
+    let out_h = model.input_height() as usize;
+    let mut rgb = vec![0u8; model.rgb_bytes()];
     let mut luma_sum = 0.0_f32;
     for oy in 0..out_h {
         let sy =
@@ -317,18 +361,118 @@ impl Engine {
         true
     }
 
-    fn ensure_vision_session(&mut self) -> Result<Arc<Mutex<Session>>, String> {
-        if let Some(session) = self.vision_session.as_ref() {
+    fn ensure_vision_session(&mut self, model: VisionModel) -> Result<Arc<Mutex<Session>>, String> {
+        if let Some(session) = self.vision_sessions.get(&model) {
             return Ok(session.clone());
         }
-        match Session::new() {
+        match Session::new(model) {
             Ok(session) => {
                 let session = Arc::new(Mutex::new(session));
-                self.vision_session = Some(session.clone());
+                self.vision_sessions.insert(model, session.clone());
                 Ok(session)
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn start_modnet_download(&mut self) {
+        if self.modnet_download.is_some() {
+            return;
+        }
+        let result: Arc<Mutex<Option<Result<PathBuf, String>>>> = Arc::new(Mutex::new(None));
+        let worker_result = result.clone();
+        let thread = std::thread::Builder::new()
+            .name("camerino-model".to_string())
+            .spawn(move || {
+                let outcome = camerino_vision::download_modnet(false);
+                if let Ok(mut guard) = worker_result.lock() {
+                    *guard = Some(outcome);
+                }
+            });
+        let thread = match thread {
+            Ok(thread) => Some(thread),
+            Err(e) => {
+                if let Ok(mut guard) = result.lock() {
+                    *guard = Some(Err(format!("failed to spawn download thread: {e}")));
+                }
+                None
+            }
+        };
+        self.modnet_download = Some(ModnetDownload { result, thread });
+    }
+
+    fn poll_modnet_download(&mut self) {
+        let outcome = match self.modnet_download.as_ref() {
+            Some(job) => match job.result.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(_) => Some(Err("MODNet model download failed".to_string())),
+            },
+            None => return,
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        if let Some(mut job) = self.modnet_download.take() {
+            if let Some(thread) = job.thread.take() {
+                let _ = thread.join();
+            }
+        }
+        let waiting_ids: Vec<String> = self
+            .sources
+            .iter()
+            .filter(|(_, rt)| {
+                rt.background.active
+                    && rt.background.model == Some(VisionModel::ModNet)
+                    && rt.background.downloading
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        match outcome {
+            Ok(_) => {
+                if waiting_ids.is_empty() {
+                    return;
+                }
+                let session = self.ensure_vision_session(VisionModel::ModNet);
+                for id in waiting_ids {
+                    if let Some(rt) = self.sources.get_mut(&id) {
+                        rt.background.downloading = false;
+                        rt.background.error = None;
+                        rt.background.error_reported = false;
+                        match &session {
+                            Ok(session) => {
+                                rt.background.worker = Some(BackgroundWorker::spawn(
+                                    session.clone(),
+                                    VisionModel::ModNet,
+                                ));
+                            }
+                            Err(e) => {
+                                rt.background.error =
+                                    Some(format!("MODNet model unavailable: {e}"));
+                                rt.background.error_reported = false;
+                            }
+                        }
+                    }
+                }
+                self.mark_preview_dirty();
+                self.program_target_fresh = false;
+            }
+            Err(e) => {
+                for id in waiting_ids {
+                    if let Some(rt) = self.sources.get_mut(&id) {
+                        rt.background.downloading = false;
+                        rt.background.error = Some(format!("Failed to download MODNet model: {e}"));
+                        rt.background.error_reported = false;
+                    }
+                }
+            }
+        }
+        let used: HashSet<VisionModel> = self
+            .sources
+            .values()
+            .filter(|rt| rt.background.worker.is_some())
+            .filter_map(|rt| rt.background.model)
+            .collect();
+        self.vision_sessions.retain(|model, _| used.contains(model));
     }
 
     pub(crate) fn sync_background_removal(&mut self, profile: &Profile) {
@@ -341,16 +485,72 @@ impl Engine {
             .filter(|source| matches!(source.kind, SourceKind::Camera { .. }))
             .map(|source| source.id.clone())
             .collect();
+        let gl = Rc::clone(&self.gl);
         for id in camera_ids {
-            let desired = profile.uses_background_removal(&id);
+            let desired_model = profile
+                .background_removal_config(&id)
+                .map(|config| vision_model(config.model));
             let Some(rt) = self.sources.get(&id) else {
                 continue;
             };
-            if desired == rt.background.active {
+            let active = rt.background.active;
+            if desired_model == rt.background.model && active {
                 continue;
             }
-            let gl = Rc::clone(&self.gl);
-            if !desired {
+            if desired_model.is_none() && !active {
+                continue;
+            }
+            if let Some(model) = desired_model {
+                let was_active = active;
+                self.background_epoch = self.background_epoch.wrapping_add(1).max(1);
+                let epoch = self.background_epoch;
+                if let Some(rt) = self.sources.get_mut(&id) {
+                    rt.background.stop(&gl);
+                    rt.background.active = true;
+                    rt.background.model = Some(model);
+                    rt.background.error = None;
+                    rt.background.error_reported = false;
+                    rt.background.epoch = epoch;
+                }
+                let mut error: Option<String> = None;
+                if !was_active {
+                    if let Err(e) = self.restart_source_capture(&id, true) {
+                        error = Some(format!("Failed to switch camera to CPU capture: {e}"));
+                    }
+                }
+                if error.is_none() {
+                    if model == VisionModel::ModNet && !camerino_vision::modnet_model_present() {
+                        if let Some(rt) = self.sources.get_mut(&id) {
+                            rt.background.downloading = true;
+                        }
+                        self.start_modnet_download();
+                    } else {
+                        match self.ensure_vision_session(model) {
+                            Ok(session) => {
+                                if let Some(rt) = self.sources.get_mut(&id) {
+                                    rt.background.worker =
+                                        Some(BackgroundWorker::spawn(session, model));
+                                }
+                            }
+                            Err(e) => {
+                                error = Some(match model {
+                                    VisionModel::MediaPipe => {
+                                        format!("ONNX Runtime unavailable: {e}")
+                                    }
+                                    VisionModel::ModNet => {
+                                        format!("MODNet model unavailable: {e}")
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = error {
+                    if let Some(rt) = self.sources.get_mut(&id) {
+                        rt.background.error = Some(error);
+                    }
+                }
+            } else {
                 if let Some(rt) = self.sources.get_mut(&id) {
                     rt.background.stop(&gl);
                     rt.background.active = false;
@@ -361,48 +561,20 @@ impl Engine {
                 if let Err(e) = self.restart_source_capture(&id, false) {
                     log::warn!("failed to restore camera capture for '{id}': {e}");
                 }
-            } else {
-                self.background_epoch = self.background_epoch.wrapping_add(1).max(1);
-                let epoch = self.background_epoch;
-                if let Some(rt) = self.sources.get_mut(&id) {
-                    rt.background.stop(&gl);
-                    rt.background.active = true;
-                    rt.background.error = None;
-                    rt.background.error_reported = false;
-                    rt.background.epoch = epoch;
-                }
-                let mut error: Option<String> = None;
-                if let Err(e) = self.restart_source_capture(&id, true) {
-                    error = Some(format!("Failed to switch camera to CPU capture: {e}"));
-                }
-                if error.is_none() {
-                    match self.ensure_vision_session() {
-                        Ok(session) => {
-                            if let Some(rt) = self.sources.get_mut(&id) {
-                                rt.background.worker = Some(BackgroundWorker::spawn(session));
-                            }
-                        }
-                        Err(e) => error = Some(format!("ONNX Runtime unavailable: {e}")),
-                    }
-                }
-                if let Some(error) = error {
-                    if let Some(rt) = self.sources.get_mut(&id) {
-                        rt.background.error = Some(error);
-                    }
-                }
             }
         }
-        if !self
+        let used: HashSet<VisionModel> = self
             .sources
             .values()
-            .any(|rt| rt.background.worker.is_some())
-        {
-            self.vision_session = None;
-        }
+            .filter(|rt| rt.background.worker.is_some())
+            .filter_map(|rt| rt.background.model)
+            .collect();
+        self.vision_sessions.retain(|model, _| used.contains(model));
         self.check_background_errors();
     }
 
     pub(crate) fn check_background_errors(&mut self) {
+        self.poll_modnet_download();
         let ids: Vec<String> = self.sources.keys().cloned().collect();
         let mut newly_reported = false;
         for id in ids {
@@ -445,9 +617,21 @@ impl Engine {
     }
 
     pub fn background_removal_status(&self, source_id: &str) -> Option<String> {
+        self.sources.get(source_id).and_then(|rt| {
+            if let Some(error) = &rt.background.error {
+                Some(error.clone())
+            } else if rt.background.downloading {
+                Some("Downloading MODNet model…".to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn background_removal_downloading(&self, source_id: &str) -> bool {
         self.sources
             .get(source_id)
-            .and_then(|rt| rt.background.error.clone())
+            .is_some_and(|rt| rt.background.downloading)
     }
 
     pub(crate) fn background_filter_input(&self, source_id: &str) -> Option<BackgroundFilterInput> {
@@ -504,6 +688,9 @@ impl Engine {
                 if rt.background.worker.is_none() {
                     continue;
                 }
+                let Some(model) = rt.background.model else {
+                    continue;
+                };
                 let Some(cap) = rt.capture.as_ref() else {
                     continue;
                 };
@@ -511,7 +698,13 @@ impl Engine {
                 if l.generation == rt.background.fed_generation || l.width == 0 || l.height == 0 {
                     Feed::None
                 } else if !l.data.is_empty() && l.dma.is_none() {
-                    match downscale_to_model_rgb(&l.data, l.width, l.height, l.format_code == 0) {
+                    match downscale_to_model_rgb(
+                        &l.data,
+                        l.width,
+                        l.height,
+                        l.format_code == 0,
+                        model,
+                    ) {
                         Some((rgb, luma)) => Feed::Frame {
                             generation: l.generation,
                             rgb,

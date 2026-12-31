@@ -134,7 +134,8 @@ impl Engine {
             backdrop_scratch: RefCell::new(FilterScratch::default()),
             drop_shadow_scratch: RefCell::new(FilterScratch::default()),
             background_state: RefCell::new(HashMap::new()),
-            vision_session: None,
+            vision_sessions: HashMap::new(),
+            modnet_download: None,
             background_epoch: 1,
             gl,
         };

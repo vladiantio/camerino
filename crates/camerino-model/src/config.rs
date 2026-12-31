@@ -377,10 +377,27 @@ pub struct CameraFormat {
     pub fps: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BackgroundRemovalModel {
+    #[default]
+    #[serde(rename = "mediapipe")]
+    MediaPipe,
+    #[serde(rename = "modnet")]
+    ModNet,
+}
+
+impl BackgroundRemovalModel {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BackgroundRemovalConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "BackgroundRemovalModel::is_default")]
+    pub model: BackgroundRemovalModel,
     #[serde(default = "default_background_feather")]
     pub feather: f32,
     #[serde(default = "default_background_smoothing")]
@@ -391,6 +408,7 @@ impl Default for BackgroundRemovalConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            model: BackgroundRemovalModel::default(),
             feather: default_background_feather(),
             smoothing: default_background_smoothing(),
         }
@@ -405,6 +423,7 @@ impl BackgroundRemovalConfig {
     pub fn sanitized(&self) -> Self {
         Self {
             enabled: self.enabled,
+            model: self.model,
             feather: clamp_filter_value(self.feather, 0.0, 100.0, 20.0),
             smoothing: clamp_filter_value(self.smoothing, 0.0, 100.0, 50.0),
         }
@@ -2315,17 +2334,20 @@ impl Profile {
         self.sources.iter_mut().find(|s| s.id == id)
     }
 
+    /// Background Removal configuration of a Camera Source while enabled.
+    pub fn background_removal_config(&self, source_id: &str) -> Option<&BackgroundRemovalConfig> {
+        self.source(source_id)
+            .and_then(|source| match &source.kind {
+                SourceKind::Camera {
+                    background_removal, ..
+                } if background_removal.enabled => Some(background_removal),
+                _ => None,
+            })
+    }
+
     /// True when the Camera Source has Background Removal enabled.
     pub fn uses_background_removal(&self, source_id: &str) -> bool {
-        self.source(source_id).is_some_and(|source| {
-            matches!(
-                &source.kind,
-                SourceKind::Camera {
-                    background_removal,
-                    ..
-                } if background_removal.enabled
-            )
-        })
+        self.background_removal_config(source_id).is_some()
     }
 
     pub fn source_scene_count(&self, source_id: &str) -> usize {
@@ -3141,6 +3163,7 @@ mod tests {
                 controls,
                 background_removal: BackgroundRemovalConfig {
                     enabled: true,
+                    model: BackgroundRemovalModel::ModNet,
                     feather: 25.0,
                     smoothing: 75.0,
                 },
@@ -4002,6 +4025,7 @@ radius = -4.0
     fn camera_background_removal_defaults_roundtrip_clamp_and_profile_query() {
         let defaults = BackgroundRemovalConfig::default();
         assert!(!defaults.enabled);
+        assert_eq!(defaults.model, BackgroundRemovalModel::MediaPipe);
         assert_eq!(defaults.feather, 20.0);
         assert_eq!(defaults.smoothing, 50.0);
         assert!(defaults.is_default());
@@ -4011,7 +4035,7 @@ radius = -4.0
 id = "cam-1"
 name = "Camera"
 type = "camera"
-background_removal = { enabled = true, feather = 999.0, smoothing = -50.0 }
+background_removal = { enabled = true, model = "modnet", feather = 999.0, smoothing = -50.0 }
 
 [[scenes]]
 id = "scene-1"
@@ -4031,12 +4055,43 @@ source_id = "cam-1"
             background_removal,
             &BackgroundRemovalConfig {
                 enabled: true,
+                model: BackgroundRemovalModel::ModNet,
                 feather: 100.0,
                 smoothing: 0.0,
             }
         );
         assert!(profile.uses_background_removal("cam-1"));
         assert!(!profile.uses_background_removal("other"));
+        assert_eq!(
+            profile
+                .background_removal_config("cam-1")
+                .map(|config| config.model),
+            Some(BackgroundRemovalModel::ModNet)
+        );
+
+        let default_model = SourceConfig::new(
+            "cam-2",
+            "Camera",
+            SourceKind::Camera {
+                node_id: 0,
+                node_name: String::new(),
+                format: None,
+                controls: BTreeMap::new(),
+                background_removal: BackgroundRemovalConfig {
+                    enabled: true,
+                    ..BackgroundRemovalConfig::default()
+                },
+            },
+        );
+        let serialized = toml::to_string_pretty(&default_model).unwrap();
+        assert!(serialized.contains("background_removal"));
+        assert!(
+            !serialized.contains("model"),
+            "default model should be omitted: {serialized}"
+        );
+        let roundtrip: SourceConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, default_model);
+
         if let SourceKind::Camera {
             background_removal, ..
         } = &mut profile.sources[0].kind
@@ -4044,6 +4099,7 @@ source_id = "cam-1"
             background_removal.enabled = false;
         }
         assert!(!profile.uses_background_removal("cam-1"));
+        assert!(profile.background_removal_config("cam-1").is_none());
     }
 
     #[test]

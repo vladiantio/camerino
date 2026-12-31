@@ -57,6 +57,11 @@ MODEL_PATH = "crates/camerino-vision/assets/selfie_segmentation_landscape.onnx"
 MODEL_SOURCE = (
     "https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape"
 )
+MODNET_SOURCE = (
+    "https://huggingface.co/Xenova/modnet/resolve/"
+    "fa2fa546052fba4c08921230a26cc69a333fca12/onnx/model.onnx"
+)
+MODNET_SHA256 = "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9"
 
 # (component, how used, project, license)
 SYSTEM_COMPONENTS = [
@@ -162,6 +167,12 @@ SYSTEM_COMPONENTS = [
         "Spawned (media/stinger decoding and probes)",
         "[FFmpeg](https://ffmpeg.org/)",
         "LGPL-2.1-or-later OR GPL-2.0-or-later (build dependent)",
+    ),
+    (
+        "`curl`",
+        "Spawned (optional MODNet model download)",
+        "[curl](https://curl.se/)",
+        "curl license",
     ),
     (
         "`pactl`",
@@ -393,6 +404,26 @@ def main() -> None:
         "- Local notices: `crates/camerino-vision/assets/NOTICE` and "
         "`crates/camerino-vision/assets/LICENSE-APACHE-2.0`"
     )
+    lines.append("")
+    lines.append("## Downloaded optional models")
+    lines.append("")
+    lines.append("### Downloaded: MODNet ONNX model")
+    lines.append("")
+    lines.append(
+        paragraph(
+            "The optional MODNet portrait matting model for Background Removal is not "
+            "embedded in the binary or stored in this repository. It is downloaded on "
+            "demand by `camerino-vision` (automatically when selected or with "
+            "`camerino models download modnet`) through the system `curl`, verified "
+            "against its pinned SHA-256 and installed atomically."
+        )
+    )
+    lines.append("")
+    lines.append(f"- Runtime location: `~/.local/share/camerino/models/modnet.onnx` (`XDG_DATA_HOME` or `CAMERINO_MODELS_DIR`)")
+    lines.append(f"- Source: <{MODNET_SOURCE}> (`Xenova/modnet` `onnx/model.onnx`, fp32)")
+    lines.append(f"- SHA-256: `{MODNET_SHA256}`")
+    lines.append("- Upstream: MODNet (ZHKKKe/MODNet) portrait matting model, converted by Xenova")
+    lines.append(f"- License: Apache-2.0 ({refs.get('Apache-2.0', 'Apache-2.0')})")
     lines.append("")
     lines.append("### Rust crates")
     lines.append("")

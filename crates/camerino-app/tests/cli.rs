@@ -49,13 +49,20 @@ impl TestEnv {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_camerino"))
+        self.run_with_env(args, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_camerino"));
+        command
             .args(args)
             .env("CAMERINO_CONFIG_DIR", &self.config_dir)
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
-            .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
-            .output()
-            .expect("failed to run camerino binary")
+            .env("XDG_CONFIG_HOME", self.root.join("xdg-config"));
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        command.output().expect("failed to run camerino binary")
     }
 }
 
@@ -108,7 +115,42 @@ fn help_flags_print_usage_and_succeed() {
         let out = stdout(&output);
         assert!(out.contains("Usage:"), "args {args:?}: {out}");
         assert!(out.contains("camerino profile list|switch <name>"), "{out}");
+        assert!(out.contains("camerino models download modnet"), "{out}");
     }
+}
+
+#[test]
+fn models_command_help_errors_and_download_failure() {
+    let env = TestEnv::new("models");
+    let output = env.run(&["models", "--help"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("camerino models download modnet [--force]"));
+
+    let output = env.run(&["models", "download", "bogus"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("Unknown model 'bogus'"));
+
+    let output = env.run(&["models"]);
+    assert_eq!(output.status.code(), Some(2));
+
+    let models_dir = env.root.join("models");
+    let output = env.run_with_env(
+        &["models", "download", "modnet"],
+        &[
+            ("CAMERINO_MODELS_DIR", models_dir.to_str().unwrap()),
+            ("PATH", "/nonexistent"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("Failed to download MODNet model"));
+    assert!(!models_dir.join("modnet.onnx").exists());
+    let leftovers: Vec<_> = fs::read_dir(&models_dir)
+        .map(|entries| entries.filter_map(Result::ok).collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "failed download should leave no temp files: {leftovers:?}"
+    );
 }
 
 #[test]

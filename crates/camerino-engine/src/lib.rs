@@ -770,7 +770,8 @@ pub struct Engine {
     backdrop_scratch: RefCell<FilterScratch>,
     drop_shadow_scratch: RefCell<FilterScratch>,
     background_state: RefCell<HashMap<String, BackgroundMaskState>>,
-    vision_session: Option<Arc<Mutex<camerino_vision::Session>>>,
+    vision_sessions: HashMap<camerino_vision::Model, Arc<Mutex<camerino_vision::Session>>>,
+    modnet_download: Option<background::ModnetDownload>,
     background_epoch: u64,
     gl: Rc<GlEngine>,
 }

@@ -2120,14 +2120,16 @@ fn gl_blur_filter_softens_hard_edge() {
 
 #[test]
 fn downscale_to_model_rgb_resizes_respects_channel_order_and_average_luma() {
+    let mediapipe = camerino_vision::Model::MediaPipe;
     let rgba_red = [255u8, 0, 0, 255, 255, 0, 0, 255];
-    let (rgb, luma) = background::downscale_to_model_rgb(&rgba_red, 2, 1, false).unwrap();
+    let (rgb, luma) =
+        background::downscale_to_model_rgb(&rgba_red, 2, 1, false, mediapipe).unwrap();
     assert_eq!(rgb.len(), camerino_vision::RGB_BYTES);
     assert!(rgb[0] > 250 && rgb[1] < 5 && rgb[2] < 5);
     assert!(luma > 0.2 && luma < 0.23, "luma was {luma}");
 
     let bgra_red = [0u8, 0, 255, 255, 0, 0, 255, 255];
-    let (rgb, _) = background::downscale_to_model_rgb(&bgra_red, 2, 1, true).unwrap();
+    let (rgb, _) = background::downscale_to_model_rgb(&bgra_red, 2, 1, true, mediapipe).unwrap();
     assert!(rgb[0] > 250 && rgb[1] < 5 && rgb[2] < 5);
 
     let width = 512u32;
@@ -2143,13 +2145,241 @@ fn downscale_to_model_rgb_resizes_respects_channel_order_and_average_luma() {
             split[i + 3] = 255;
         }
     }
-    let (rgb, luma) = background::downscale_to_model_rgb(&split, width, height, false).unwrap();
-    let out_w = camerino_vision::INPUT_WIDTH as usize;
-    let out_h = camerino_vision::INPUT_HEIGHT as usize;
-    let left = (out_h / 2 * out_w + out_w / 4) * 3;
-    let right = (out_h / 2 * out_w + out_w * 3 / 4) * 3;
-    assert!(rgb[left] > 240 && rgb[right] < 15);
-    assert!(luma > 0.47 && luma < 0.53, "luma was {luma}");
+    for (model, out_w, out_h) in [
+        (
+            camerino_vision::Model::MediaPipe,
+            camerino_vision::INPUT_WIDTH as usize,
+            camerino_vision::INPUT_HEIGHT as usize,
+        ),
+        (
+            camerino_vision::Model::ModNet,
+            camerino_vision::MODNET_INPUT_WIDTH as usize,
+            camerino_vision::MODNET_INPUT_HEIGHT as usize,
+        ),
+    ] {
+        let (rgb, luma) =
+            background::downscale_to_model_rgb(&split, width, height, false, model).unwrap();
+        assert_eq!(rgb.len(), model.rgb_bytes());
+        let left = (out_h / 2 * out_w + out_w / 4) * 3;
+        let right = (out_h / 2 * out_w + out_w * 3 / 4) * 3;
+        assert!(rgb[left] > 240 && rgb[right] < 15);
+        assert!(luma > 0.47 && luma < 0.53, "luma was {luma}");
+    }
+}
+
+#[test]
+fn background_removal_modnet_switches_model_and_produces_mask_when_installed() {
+    let _gl_guard = gl_test_lock();
+    if !camerino_vision::modnet_model_present() {
+        return;
+    }
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    profile.studio_mode = false;
+    let bg_kind = SourceKind::SolidColor {
+        color: "#ff00ff".into(),
+    };
+    let cam_kind = SourceKind::Camera {
+        node_id: 1,
+        node_name: "fake-camera".into(),
+        format: None,
+        controls: Default::default(),
+        background_removal: BackgroundRemovalConfig {
+            enabled: true,
+            model: camerino_model::config::BackgroundRemovalModel::ModNet,
+            feather: 0.0,
+            smoothing: 0.0,
+        },
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("bg", "BG", bg_kind.clone()));
+    profile
+        .sources
+        .push(SourceConfig::new("cam", "Camera", cam_kind.clone()));
+    let mut bg = SourcePlacement::new("bg", &bg_kind, 160, 90);
+    bg.w = 160.0;
+    bg.h = 90.0;
+    let mut cam = SourcePlacement::new("cam", &cam_kind, 160, 90);
+    cam.w = 160.0;
+    cam.h = 90.0;
+    profile.scenes[0].placements.push(bg);
+    profile.scenes[0].placements.push(cam);
+
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        clock,
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture.clone(),
+    ) else {
+        return;
+    };
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/person_256x144.png");
+    let image = camerino_render::render_util::load_image(path).expect("test image");
+    capture.emit_cpu_frame(
+        &image.rgba,
+        image.width,
+        image.height,
+        (image.width * 4) as i32,
+        1,
+    );
+    engine.gl.make_current();
+    let wait_for_mask = |engine: &mut Engine, want_model: camerino_vision::Model| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            engine.upload_pending_frames();
+            let ready = engine.sources.get("cam").is_some_and(|rt| {
+                rt.background.mask_texture != 0
+                    && rt.background.mask_width == want_model.mask_width()
+                    && rt.background.mask_height == want_model.mask_height()
+            });
+            if ready {
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "mask for {want_model:?} was not produced; status={:?}",
+                    engine.background_removal_status("cam")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_for_mask(&mut engine, camerino_vision::Model::ModNet);
+    assert_eq!(engine.background_removal_status("cam"), None);
+
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let corner = [buf[0], buf[1], buf[2], buf[3]];
+    assert!(
+        corner[0] > 200 && corner[2] > 200 && corner[1] < 60,
+        "MODNet background corner should reveal the magenta placement {corner:?}"
+    );
+    let center_i = (45 * 160 + 80) * 4;
+    let center = [
+        buf[center_i],
+        buf[center_i + 1],
+        buf[center_i + 2],
+        buf[center_i + 3],
+    ];
+    assert!(
+        !(center[0] > 200 && center[2] > 200 && center[1] < 60),
+        "MODNet person center should remain visible over the background {center:?}"
+    );
+
+    let mut switched = engine.profile.clone();
+    if let Some(source) = switched
+        .sources
+        .iter_mut()
+        .find(|source| source.id == "cam")
+    {
+        if let SourceKind::Camera {
+            background_removal, ..
+        } = &mut source.kind
+        {
+            background_removal.model = camerino_model::config::BackgroundRemovalModel::MediaPipe;
+        }
+    }
+    engine.apply_profile(&switched);
+    wait_for_mask(&mut engine, camerino_vision::Model::MediaPipe);
+    assert_eq!(engine.background_removal_status("cam"), None);
+}
+
+#[test]
+fn background_removal_modnet_download_failure_reports_error_without_retrying() {
+    let _gl_guard = gl_test_lock();
+    struct ModelsDirGuard(Option<String>);
+    impl Drop for ModelsDirGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("CAMERINO_MODELS_DIR", value),
+                None => std::env::remove_var("CAMERINO_MODELS_DIR"),
+            }
+        }
+    }
+    let _guard = ModelsDirGuard(std::env::var("CAMERINO_MODELS_DIR").ok());
+    std::env::set_var("CAMERINO_MODELS_DIR", "/dev/null/camerino-models-no-dir");
+
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    profile.studio_mode = false;
+    let cam_kind = SourceKind::Camera {
+        node_id: 1,
+        node_name: "fake-camera".into(),
+        format: None,
+        controls: Default::default(),
+        background_removal: BackgroundRemovalConfig {
+            enabled: true,
+            model: camerino_model::config::BackgroundRemovalModel::ModNet,
+            feather: 0.0,
+            smoothing: 0.0,
+        },
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("cam", "Camera", cam_kind.clone()));
+    profile.scenes[0]
+        .placements
+        .push(SourcePlacement::new("cam", &cam_kind, 160, 90));
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let clock = Arc::new(ManualClock::new(Instant::now()));
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        clock,
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture,
+    ) else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        engine.check_background_errors();
+        let status = engine.background_removal_status("cam");
+        if let Some(status) = status {
+            if status.contains("Failed to download MODNet model") {
+                assert!(!engine.background_removal_downloading("cam"));
+                assert!(
+                    engine.events.iter().any(|event| matches!(
+                        event,
+                        EngineEvent::Error(message)
+                            if message.contains("Background Removal 'Camera'")
+                                && message.contains("Failed to download MODNet model")
+                    )),
+                    "download failure should emit an engine error toast: {:?}",
+                    engine.events
+                );
+                break;
+            }
+        }
+        if Instant::now() > deadline {
+            panic!(
+                "MODNet download failure was not reported; status={:?}",
+                engine.background_removal_status("cam")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let event_count = engine.events.len();
+    for _ in 0..5 {
+        engine.check_background_errors();
+    }
+    assert_eq!(
+        engine.events.len(),
+        event_count,
+        "failure must not retry in a loop"
+    );
 }
 
 #[test]
@@ -2227,6 +2457,7 @@ fn background_removal_camera_cuts_out_person_and_uses_cpu_capture() {
         controls: Default::default(),
         background_removal: BackgroundRemovalConfig {
             enabled: true,
+            model: Default::default(),
             feather: 0.0,
             smoothing: 0.0,
         },

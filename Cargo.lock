@@ -150,6 +150,7 @@ dependencies = [
  "camerino-host",
  "camerino-log",
  "camerino-model",
+ "camerino-vision",
  "camerino-web",
  "gio",
  "glib",
@@ -296,6 +297,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "pkg-config",
+ "sha2",
 ]
 
 [[package]]

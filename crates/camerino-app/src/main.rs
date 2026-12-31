@@ -16,6 +16,14 @@ Usage:
   camerino service --help             Show this help
 ";
 
+const MODELS_HELP: &str = "\
+Manage optional Background Removal models.
+
+Usage:
+  camerino models download modnet [--force]  Download MODNet and verify its SHA-256
+  camerino models --help                     Show this help
+";
+
 fn print_usage() {
     println!(
         "Camerino — lightweight capture, recording and streaming\n\n\
@@ -26,6 +34,7 @@ fn print_usage() {
          camerino stream [action]         start | stop | toggle (default: toggle)\n  \
          camerino scene <name|next|prev> [--cut]\n  \
          camerino profile list|switch <name>\n  \
+         camerino models download modnet [--force]\n  \
          camerino status [--json]\n  \
          camerino quit [--force]\n  \
          camerino --help\n"
@@ -78,6 +87,7 @@ fn real_main() -> i32 {
             wiring::run_server(!headless, headless)
         }
         "service" => handle_service(&args[1..]),
+        "models" => handle_models(&args[1..]),
         "show" => {
             if ipc::is_running() {
                 match ipc::send_request(&Request::Show) {
@@ -278,6 +288,40 @@ fn real_main() -> i32 {
         other => {
             eprintln!("Unknown command '{other}'. Run 'camerino --help'.");
             2
+        }
+    }
+}
+
+fn handle_models(args: &[String]) -> i32 {
+    let parts: Vec<&str> = args.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["--help"] | ["-h"] => {
+            print!("{MODELS_HELP}");
+            0
+        }
+        ["download", "modnet"] => download_modnet_command(false),
+        ["download", "modnet", "--force"] => download_modnet_command(true),
+        ["download", "--force", "modnet"] => download_modnet_command(true),
+        ["download", other, ..] if *other != "modnet" && !other.starts_with('-') => {
+            eprintln!("Unknown model '{other}' (available: modnet)");
+            2
+        }
+        _ => {
+            eprint!("{MODELS_HELP}");
+            2
+        }
+    }
+}
+
+fn download_modnet_command(force: bool) -> i32 {
+    match camerino_vision::download_modnet(force) {
+        Ok(path) => {
+            println!("MODNet model ready at {}", path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("Failed to download MODNet model: {e}");
+            1
         }
     }
 }

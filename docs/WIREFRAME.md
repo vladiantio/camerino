@@ -251,7 +251,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   (Image/video path and picker buttons, Media transport and Loop, Browser `Input` selector
   (URL/HTML file/HTML code) with its field and `Choose HTML file…` picker plus page size/CSS/JS/
   transparent background/Mute audio/Apply/Reload/Interact, Monitor/Window pickers, Camera
-  selector, summary and `Camera Settings…`).
+  selector, summary, `Camera Settings…` and `Background Removal` (Enabled, Model, Edge feather,
+  Temporal smoothing, status/error label)).
 - Controls for disabled effects are insensitive while keeping their values; confirming a color
   in the picker is one Undo Step, valid hex applies live, invalid hex shows an error without
   changing the value.

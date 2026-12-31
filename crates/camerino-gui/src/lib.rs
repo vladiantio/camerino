@@ -30,11 +30,11 @@ use camerino_host::secrets;
 use camerino_model::bounds;
 use camerino_model::config::{
     self, lookahead_bounds, max_b_frames, AudioChannelKind, BackdropFilterConfig,
-    BackgroundRemovalConfig, BoundsMode, BrowserMode, CameraFormat, ColorRange, ColorSpace,
-    EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass, EncoderOutput, EncoderPreset,
-    EncoderProfile, EncoderTune, FilterConfig, GlobalConfig, HorizontalAlign, ScaleFilter,
-    ShadowConfig, ShadowKind, SourceKind, SourcePlacement, StrokeAlign, VerticalAlign,
-    VideoFilterConfig, WindowClose, MAX_X264_THREADS,
+    BackgroundRemovalConfig, BackgroundRemovalModel, BoundsMode, BrowserMode, CameraFormat,
+    ColorRange, ColorSpace, EncoderAq, EncoderCodec, EncoderConfig, EncoderMultipass,
+    EncoderOutput, EncoderPreset, EncoderProfile, EncoderTune, FilterConfig, GlobalConfig,
+    HorizontalAlign, ScaleFilter, ShadowConfig, ShadowKind, SourceKind, SourcePlacement,
+    StrokeAlign, VerticalAlign, VideoFilterConfig, WindowClose, MAX_X264_THREADS,
 };
 use camerino_model::snapping::ResizeHandle;
 use gtk4::prelude::*;

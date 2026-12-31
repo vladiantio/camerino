@@ -27,7 +27,8 @@ crates/
   camerino-web/                WPE WebKit platform shim (wpe_platform.c)
   camerino-vision/             person segmentation inference (ONNX Runtime C shim
                                loaded dynamically via dlopen, embedded MediaPipe
-                               Selfie Segmentation model)
+                               Selfie Segmentation model, external MODNet model
+                               downloader with SHA-256 verification)
   camerino-engine/             scene graph runtime, transitions, media/stinger
                                playback, output sessions and tick scheduling;
                                lib.rs facade + lifecycle/sources/transitions/
@@ -68,7 +69,7 @@ The binary name stays `camerino`; only the package location changes (`cargo inst
 | `camerino-audio` | Audio capture/monitoring, mixer thread, gate/compressor/RNNoise filters | Video, scenes, profile storage |
 | `camerino-output` | Video/audio encoders, FLV/MP4 muxing, RTMP transport, recording/stream sinks | UI, scenes, capture, profile storage |
 | `camerino-web` | WPE WebKit platform shim: Browser frame delivery, input/IME events, WPEClipboard bridge, native page-dialog signals and persistent shared WebKit network session | Engine orchestration, outputs, GTK widgets |
-| `camerino-vision` | Dynamic ONNX Runtime C shim and person segmentation session (`Session::segment_rgb`) with the embedded MediaPipe Selfie Segmentation landscape model | GL, profiles, UI, capture protocols, output encoding |
+| `camerino-vision` | Dynamic ONNX Runtime C shim and person segmentation session (`Session::segment_rgb`) with the embedded MediaPipe Selfie Segmentation landscape model plus the external SHA-256-verified MODNet model and its curl-based downloader | GL, profiles, UI, capture protocols, output encoding |
 | `camerino-engine` | Scene graph runtime, transitions, media/stinger playback, tick scheduling, output session orchestration | GTK widgets, host state, IPC/CLI, profile persistence policy |
 | `camerino-host` | `App` state and profile actions, IPC server, tray, metrics/status formatting, secrets adapter, notifications, `GuiBridge` trait | GTK/GLib/libadwaita types, concrete GUI widgets; it talks to the GUI only through `GuiBridge` |
 | `camerino-log` | `log::Log` implementation: file sink with size rotation, `CAMERINO_LOG` filter parsing, UTC line formatting and redaction helpers | GTK/GLib, profiles, engine state; only `camerino-app` depends on it |
@@ -106,4 +107,4 @@ Example: switching profile or applying an edit.
 - Pure rules (validation, geometry, history) live in `camerino-model` and are tested without GTK, GL or hardware libraries.
 - Orchestration state machines (reconnection, adaptive bitrate, transition pacing, output lifecycle) are tested with test doubles for backends and an injectable clock.
 - Platform crates keep integration tests in `tests/`; hardware-independent scenarios spawn the `camerino` binary.
-- `camerino-vision` tests load the system ONNX Runtime library and run the embedded MediaPipe Selfie Segmentation model on synthetic RGB frames; when `CAMERINO_ORT_LIB` names a missing library, session creation reports an error without crashing.
+- `camerino-vision` tests load the system ONNX Runtime library and run the embedded MediaPipe Selfie Segmentation model on synthetic RGB frames; when `CAMERINO_ORT_LIB` names a missing library, session creation reports an error without crashing. Model specification, SHA-256 verification and the atomic download helper (`curl` against a local `file://` source) are tested directly, and the MODNet inference test runs when `modnet.onnx` is present or checks the missing-model error otherwise.

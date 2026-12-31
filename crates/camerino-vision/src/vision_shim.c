@@ -7,11 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CAM_VISION_INPUT_W 256
-#define CAM_VISION_INPUT_H 144
-#define CAM_VISION_INPUT_LEN (3 * CAM_VISION_INPUT_W * CAM_VISION_INPUT_H)
-#define CAM_VISION_MASK_LEN (CAM_VISION_INPUT_W * CAM_VISION_INPUT_H)
-
 static __thread char g_error[1024] = "";
 
 static void set_error(const char *fmt, ...)
@@ -38,6 +33,8 @@ struct CamerinoVisionSession {
     OrtAllocator *allocator;
     char *input_name;
     char *output_name;
+    int input_width;
+    int input_height;
 };
 
 typedef const OrtApiBase *(*OrtGetApiBaseFn)(void);
@@ -104,11 +101,17 @@ static void destroy_partial(struct CamerinoVisionSession *s)
 }
 
 CamerinoVisionSession *camerino_vision_session_create(const uint8_t *model_data,
-                                                      size_t model_len)
+                                                      size_t model_len,
+                                                      int input_width,
+                                                      int input_height)
 {
     g_error[0] = '\0';
     if (!model_data || model_len == 0) {
         set_error("empty model data");
+        return NULL;
+    }
+    if (input_width <= 0 || input_height <= 0) {
+        set_error("invalid model input dimensions (%dx%d)", input_width, input_height);
         return NULL;
     }
     struct CamerinoVisionSession *s = calloc(1, sizeof(*s));
@@ -116,6 +119,8 @@ CamerinoVisionSession *camerino_vision_session_create(const uint8_t *model_data,
         set_error("out of memory");
         return NULL;
     }
+    s->input_width = input_width;
+    s->input_height = input_height;
     s->lib = load_ort_library();
     if (!s->lib)
         goto fail;
@@ -214,14 +219,15 @@ int camerino_vision_session_run(CamerinoVisionSession *s, const float *input,
             snprintf(errbuf, errlen, "%s", g_error);
         return -1;
     }
-    if (!input || input_len != CAM_VISION_INPUT_LEN || !output || output_len != CAM_VISION_MASK_LEN) {
+    size_t pixels = (size_t)s->input_width * (size_t)s->input_height;
+    if (!input || input_len != 3 * pixels || !output || output_len != pixels) {
         set_error("invalid buffer sizes (%zu/%zu)", input_len, output_len);
         if (errbuf && errlen > 0)
             snprintf(errbuf, errlen, "%s", g_error);
         return -1;
     }
-    int64_t in_shape[4] = {1, 3, CAM_VISION_INPUT_H, CAM_VISION_INPUT_W};
-    int64_t out_shape[4] = {1, 1, CAM_VISION_INPUT_H, CAM_VISION_INPUT_W};
+    int64_t in_shape[4] = {1, 3, s->input_height, s->input_width};
+    int64_t out_shape[4] = {1, 1, s->input_height, s->input_width};
     OrtValue *input_value = NULL;
     OrtValue *output_value = NULL;
     OrtStatus *st = s->api->CreateTensorWithDataAsOrtValue(

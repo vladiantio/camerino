@@ -14,6 +14,7 @@ camerino-gui = { path = "../camerino-gui" }
 camerino-host = { path = "../camerino-host" }
 camerino-log = { path = "../camerino-log" }
 camerino-model = { path = "../camerino-model" }
+camerino-vision = { path = "../camerino-vision" }
 camerino-web = { path = "../camerino-web" }
 gio = "0.22"
 glib = "0.22"

@@ -1922,9 +1922,30 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                     glib::Propagation::Proceed
                 });
             }
+            let bg_model =
+                gtk4::DropDown::from_strings(&["MediaPipe (fast)", "MODNet (high quality)"]);
+            bg_model.set_selected(match background_removal.model {
+                BackgroundRemovalModel::MediaPipe => 0,
+                BackgroundRemovalModel::ModNet => 1,
+            });
+            attach_row(&bg_grid, 1, "Model", &bg_model);
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                bg_model.connect_selected_notify(move |dd| {
+                    let model = match dd.selected() {
+                        1 => BackgroundRemovalModel::ModNet,
+                        _ => BackgroundRemovalModel::MediaPipe,
+                    };
+                    let mut app = app_rc.borrow_mut();
+                    if update_background_removal(&mut app, &id, |cfg| cfg.model = model) {
+                        app.commit_profile("Change Background Removal Model");
+                    }
+                });
+            }
             let (feather_scale, feather_spin) = attach_background_removal_slider(
                 &bg_grid,
-                1,
+                2,
                 "Edge feather",
                 background_removal.feather,
                 app_rc,
@@ -1933,7 +1954,7 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             );
             let (smoothing_scale, smoothing_spin) = attach_background_removal_slider(
                 &bg_grid,
-                2,
+                3,
                 "Temporal smoothing",
                 background_removal.smoothing,
                 app_rc,
@@ -1941,6 +1962,7 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 1,
             );
             for widget in [
+                bg_model.upcast_ref::<gtk4::Widget>(),
                 feather_scale.upcast_ref::<gtk4::Widget>(),
                 feather_spin.upcast_ref::<gtk4::Widget>(),
                 smoothing_scale.upcast_ref::<gtk4::Widget>(),
@@ -1952,10 +1974,21 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             let bg_error = gtk4::Label::new(None);
             bg_error.set_xalign(0.0);
             bg_error.set_wrap(true);
-            bg_error.add_css_class("error");
-            if let Some(err) = app_rc.borrow().engine.background_removal_status(&id) {
-                bg_error.set_text(&err);
+            let (bg_status, bg_downloading) = {
+                let app = app_rc.borrow();
+                (
+                    app.engine.background_removal_status(&id),
+                    app.engine.background_removal_downloading(&id),
+                )
+            };
+            if let Some(status) = bg_status {
+                bg_error.set_text(&status);
                 bg_error.set_visible(true);
+                if bg_downloading {
+                    bg_error.add_css_class("dim-label");
+                } else {
+                    bg_error.add_css_class("error");
+                }
             } else {
                 bg_error.set_visible(false);
             }

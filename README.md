@@ -7,7 +7,7 @@ Camerino is a lightweight, OBS-like screen capture, scene composition, recording
 - Monitor/window capture through `xdg-desktop-portal` ScreenCast + PipeWire; cameras and audio directly through PipeWire, with camera formats and controls queried and applied through V4L2 ioctls.
 - Browser sources through WPE WebKit with an application-owned WPE Platform implementation.
 - Stream and Recording video encoding runs in-process through NVENC (`libnvidia-encode` + CUDA) or x264 (`libx264`) behind C shims; Stream and Recording audio encoding, the fragmented MP4 muxer, the RTMP(S) connection and FLV tags also run in-process (`libfdk-aac` and Camerino's own muxer). No output path spawns `ffmpeg`; the system `ffmpeg` process remains only for Media/Stinger decoding and probes (and tests). Stream keys never enter child process arguments or environment.
-- Camera background removal without a green screen (MediaPipe Selfie Segmentation through ONNX Runtime CPU inference) as a Camera Source setting.
+- Camera background removal without a green screen (MediaPipe Selfie Segmentation embedded, or optional MODNet, through ONNX Runtime CPU inference with SHA-256-verified on-demand download) as a Camera Source setting.
 - Single instance with a local CLI control socket, named profiles, Studio Mode, transitions (cut, fade, slide, random, stinger), audio mixer with reorderable filters, a StatusNotifierItem tray icon, and an optional embedded web control panel with live Program MJPEG preview (loopback by default, token-protected beyond localhost).
 
 Design vocabulary and decisions live in [GLOSSARY.md](GLOSSARY.md) and [docs/adr/](docs/adr/).
@@ -16,7 +16,7 @@ Design vocabulary and decisions live in [GLOSSARY.md](GLOSSARY.md) and [docs/adr
 
 Measured on the target machine with the release build:
 
-- Binary: ~9.1 MiB / 9.54 MB (`target/release/camerino`, within the 10 MB budget; includes the embedded ~450 KB MediaPipe Selfie Segmentation model and the embedded web SPA).
+- Binary: ~9.2 MiB / 9.61 MB (`target/release/camerino`, within the 10 MB budget; includes the embedded ~450 KB MediaPipe Selfie Segmentation model and the embedded web SPA; the optional ~25.9 MB MODNet model is kept outside the binary).
 - Idle GUI (no Browser/Media sources): ~70 MB PSS (`/proc/<pid>/smaps_rollup`; RSS is ~165 MB because shared NVIDIA/GTK libraries are counted in full per process).
 - 1080p60 NVENC recording with a static scene: ~7 % of total CPU on the 12-thread i5-11400H (Camerino, previously including its `ffmpeg` child). With a 1080p Camera source and Background Removal active, headless recording measured ~2.9 % total CPU (filter disabled: ~1.8 %) and ~323 MB PSS including recording/NVENC overhead (filter disabled: ~287 MB); an empty headless profile stays at ~62 MB PSS.
 
@@ -32,7 +32,8 @@ Runtime and build dependencies (already present on the target CachyOS install):
 - WPE WebKit 2.54 (`wpe-webkit-2.0`, `wpe-platform-2.0`)
 - RNNoise (`librnnoise`), `libfdk-aac` (`pkg-config fdk-aac`), cairo, pangocairo, gdk-pixbuf
 - NVIDIA driver encode/CUDA libraries (`libnvidia-encode`, `libcuda`) with `ffnvcodec` headers (`pkg-config ffnvcodec`), and `x264` headers/library (`x264.h`, `pkg-config x264`)
-- ONNX Runtime (`pkg-config libonnxruntime` headers and `libonnxruntime.so`, for example the `onnxruntime-cpu` or `onnxruntime-opt-cuda` package), loaded dynamically for Background Removal; the MediaPipe Selfie Segmentation model is embedded in the binary (`crates/camerino-vision/assets/`, Apache-2.0)
+- ONNX Runtime (`pkg-config libonnxruntime` headers and `libonnxruntime.so`, for example the `onnxruntime-cpu` or `onnxruntime-opt-cuda` package), loaded dynamically for Background Removal; the MediaPipe Selfie Segmentation model is embedded in the binary (`crates/camerino-vision/assets/`, Apache-2.0), while the optional MODNet model (~25.9 MB, Apache-2.0) is downloaded on demand to `~/.local/share/camerino/models/modnet.onnx` (`XDG_DATA_HOME` or `CAMERINO_MODELS_DIR`)
+- `curl` (downloads the optional MODNet model)
 - `ffmpeg`/`ffprobe` (Media/Stinger decoding, probes and test validation)
 - `xdg-desktop-portal-gnome` (ScreenCast picker), `notify-send` (libnotify)
 
@@ -92,6 +93,7 @@ Control the running instance over `$XDG_RUNTIME_DIR/camerino.sock`:
 - `camerino stream [start|stop|toggle]`
 - `camerino scene <name|next|prev> [--cut]`
 - `camerino profile list|switch <name>`
+- `camerino models download modnet [--force]` — download and verify the optional MODNet model.
 - `camerino status [--json]`
 - `camerino quit [--force]`
 - `camerino --help`

@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 description = "Person segmentation inference for Camerino background removal"
 
+[dependencies]
+sha2 = "0.11"
+
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"

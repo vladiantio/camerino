@@ -21,6 +21,22 @@ Background Removal.
 - License: Apache-2.0 (Appendix B)
 - Local notices: `crates/camerino-vision/assets/NOTICE` and `crates/camerino-vision/assets/LICENSE-APACHE-2.0`
 
+## Downloaded optional models
+
+### Downloaded: MODNet ONNX model
+
+The optional MODNet portrait matting model for Background Removal is not
+embedded in the binary or stored in this repository. It is downloaded on demand
+by `camerino-vision` (automatically when selected or with `camerino models
+download modnet`) through the system `curl`, verified against its pinned SHA-256
+and installed atomically.
+
+- Runtime location: `~/.local/share/camerino/models/modnet.onnx` (`XDG_DATA_HOME` or `CAMERINO_MODELS_DIR`)
+- Source: <https://huggingface.co/Xenova/modnet/resolve/fa2fa546052fba4c08921230a26cc69a333fca12/onnx/model.onnx> (`Xenova/modnet` `onnx/model.onnx`, fp32)
+- SHA-256: `07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9`
+- Upstream: MODNet (ZHKKKe/MODNet) portrait matting model, converted by Xenova
+- License: Apache-2.0 (Appendix B)
+
 ### Rust crates
 
 Every external package resolved in `Cargo.lock`, including transitive and build
@@ -277,6 +293,7 @@ and are installed by the system package manager. Their own licenses apply:
 | ONNX Runtime (`libonnxruntime.so`) | Loaded with `dlopen` (Background Removal inference) | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | MIT |
 | NVIDIA Management Library (NVML, `libnvidia-ml.so.1`) | Loaded with `dlopen` (VRAM and utilization metrics) | [NVML](https://developer.nvidia.com/nvidia-management-library-nvml) | NVIDIA proprietary license |
 | `ffmpeg`, `ffprobe` | Spawned (media/stinger decoding and probes) | [FFmpeg](https://ffmpeg.org/) | LGPL-2.1-or-later OR GPL-2.0-or-later (build dependent) |
+| `curl` | Spawned (optional MODNet model download) | [curl](https://curl.se/) | curl license |
 | `pactl` | Spawned (audio device enumeration) | [PulseAudio](https://gitlab.freedesktop.org/pulseaudio/pulseaudio) | LGPL-2.1-or-later |
 | `notify-send` | Spawned (desktop notifications) | [libnotify](https://gitlab.gnome.org/GNOME/libnotify) | LGPL-2.1-or-later |
 
