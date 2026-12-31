@@ -818,9 +818,9 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     pause_button.set_visible(false);
     let stream_button = gtk4::Button::with_label("Stream");
     stream_button.set_tooltip_text(Some("Start or stop streaming"));
+    header.pack_start(&stream_button);
     header.pack_start(&record_button);
     header.pack_start(&pause_button);
-    header.pack_start(&stream_button);
 
     let studio_toggle = gtk4::ToggleButton::with_label("Studio Mode");
     studio_toggle.set_active(initial_studio);

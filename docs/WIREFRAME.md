@@ -27,8 +27,8 @@ bar uses fixed-width slots that do not shift when values change. Bracketed label
 
 ## Components
 
-- **(1) Header bar** (`AdwHeaderBar`): Record/Stop, Pause/Resume (visible only while recording),
-  Stream/Stop Stream on the left; centered `Profile: <name>` title; Undo, Redo, Studio Mode
+- **(1) Header bar** (`AdwHeaderBar`): Stream/Stop Stream, Record/Stop, Pause/Resume (visible only while recording)
+  on the left; centered `Profile: <name>` title; Undo, Redo, Studio Mode
   toggle, Canvas preview eye toggle, Preferences and Quit on the right.
 - **(2) Scenes panel**: first column of the bottom dock; `Scenes` heading with add, duplicate,
   rename, remove, move up and move down buttons, then the scene list.
@@ -57,7 +57,7 @@ bar uses fixed-width slots that do not shift when values change. Bracketed label
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [Record] [Stream]                                         Profile: Podcast    [Undo] [Redo] [Studio Mode] [Eye] [Prefs] [Quit] │
+│ [Stream] [Record]                                         Profile: Podcast    [Undo] [Redo] [Studio Mode] [Eye] [Prefs] [Quit] │
 ├──────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────────────────┤
 │ (4) Canvas - Interview                                           │ (7) Logo                                                    │
 │ ┌──────────────────────────────────────────────────────────────┐ │ Used in 2 scenes                                            │
@@ -102,7 +102,7 @@ dock columns scroll vertically on their own when their content exceeds the dock 
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [Record] [Stream]                                         Profile: Podcast   [Undo] [Redo] [Studio Mode*] [Eye] [Prefs] [Quit] │
+│ [Stream] [Record]                                         Profile: Podcast   [Undo] [Redo] [Studio Mode*] [Eye] [Prefs] [Quit] │
 ├──────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────────────────┤
 │ Preview - Interview              Program - Intro                 │ (7) Logo                                                    │
 │ ┌───────────────────────────┐  ┌───────────────────────────┐     │ Used in 2 scenes                                            │
@@ -164,9 +164,9 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 
 ### (1) Header bar
 
-- `Record` toggles Recording and changes to `Stop` with the destructive-action style while
-  active; `Pause` (between Record and Stream) swaps to a play icon while paused; `Stream`
-  changes to `Stop Stream` with the destructive-action style while streaming.
+- `Stream` toggles Streaming and changes to `Stop Stream` with the destructive-action style
+  while active; `Record` toggles Recording and changes to `Stop` with the destructive-action
+  style while active; `Pause` (after Record) swaps to a play icon while paused.
 - The centered title always reads `Profile: <name>` for the active profile.
 - On the right, in visual order: Undo, Redo, Studio Mode, eye toggle, Preferences, Quit. Undo
   and Redo are insensitive when the corresponding stack is empty and their tooltips name the
@@ -339,8 +339,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 
 ## States (described, not drawn)
 
-- **Recording active**: `Record` becomes `Stop`; the Pause button appears between Record and
-  Stream; the status bar's primary slot switches from `Not streaming` to the red Recording
+- **Recording active**: `Record` becomes `Stop`; the Pause button appears after Record;
+  the status bar's primary slot switches from `Not streaming` to the red Recording
   widget with its timer.
 - **Recording paused**: the Pause button and status icon become play icons; status text reads
   `Recording (paused) 00:00:00`.

@@ -787,6 +787,20 @@
           <button
             type="button"
             class="btn"
+            data-variant={state.streaming ? 'destructive' : 'primary'}
+            disabled={state.transition_active}
+            on:click={() => streamAction('toggle')}
+          >
+            {#if state.streaming}
+              <Square aria-hidden="true" data-icon="inline-start" />
+            {:else}
+              <RadioTower aria-hidden="true" data-icon="inline-start" />
+            {/if}
+            {state.streaming ? 'Stop Streaming' : 'Start Streaming'}
+          </button>
+          <button
+            type="button"
+            class="btn"
             data-variant={state.recording ? 'destructive' : 'primary'}
             on:click={() => recordAction(state!.recording ? 'stop' : 'start')}
           >
@@ -812,20 +826,6 @@
               {state.recording_paused ? 'Resume' : 'Pause'}
             </button>
           {/if}
-          <button
-            type="button"
-            class="btn"
-            data-variant={state.streaming ? 'destructive' : 'primary'}
-            disabled={state.transition_active}
-            on:click={() => streamAction('toggle')}
-          >
-            {#if state.streaming}
-              <Square aria-hidden="true" data-icon="inline-start" />
-            {:else}
-              <RadioTower aria-hidden="true" data-icon="inline-start" />
-            {/if}
-            {state.streaming ? 'Stop Streaming' : 'Start Streaming'}
-          </button>
         </div>
         {#if state.transition_active}
           <div class="inline-status" role="status">

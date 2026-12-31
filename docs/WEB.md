@@ -46,7 +46,7 @@ The static SPA assets are public; they contain no secrets.
 The SPA is served in English, is responsive/mobile-first and follows the system light/dark scheme. From top to bottom it shows:
 
 - The live **Program** preview over MJPEG with connection state, Recording status (elapsed, pause/resume, file path), Stream status (idle/live/reconnecting, elapsed, bitrate) and any web server startup error. Its header has an eye toggle to hide/show the preview locally in that browser: hiding replaces the image with a compact **Preview hidden** notice and unmounts `<img>` so no `/preview.mjpeg` connection is opened, keeps the header, toggle and status row, and persists the preference in `localStorage` (read on page load, without live sync between open tabs). When the server disables the preview, the toggle is hidden and a compact **Preview disabled** notice is shown regardless of the browser preference, which is preserved for when the server re-enables it.
-- **Outputs**: Start/Stop Recording, Pause/Resume, Start/Stop Streaming.
+- **Outputs**: Start/Stop Streaming, Start/Stop Recording, Pause/Resume.
 - **Scenes**: Studio Mode toggle; in Studio Mode the current Preview/Program names plus **Take** and **Cut**; scene rows switch the Preview scene in Studio Mode or run the selected Transition otherwise, and each row has its own **Cut** button.
 - **Audio**: mute and volume (0–100 %) per audio channel; volume changes are debounced and persisted.
 - **Profile**: select and switch profiles (disabled and explained while Recording or Streaming is active).
