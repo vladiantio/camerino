@@ -2607,6 +2607,74 @@ fn render_scene_backdrop_filters_paint_under_fill_and_content() {
 }
 
 #[test]
+fn render_scene_rotates_backdrop_filter_clip() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let gray_kind = SourceKind::SolidColor {
+        color: "#808080".into(),
+    };
+    let missing_kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-gray", "Gray", gray_kind.clone()));
+    profile.sources.push(SourceConfig::new(
+        "src-upper",
+        "Upper",
+        missing_kind.clone(),
+    ));
+    let mut lower = SourcePlacement::new("src-gray", &gray_kind, 160, 90);
+    lower.x = 0.0;
+    lower.y = 0.0;
+    lower.w = 160.0;
+    lower.h = 90.0;
+    let mut upper = SourcePlacement::new("src-upper", &missing_kind, 160, 90);
+    upper.x = 40.0;
+    upper.y = 20.0;
+    upper.w = 80.0;
+    upper.h = 40.0;
+    upper.rotation = 90.0;
+    upper
+        .backdrop_filters
+        .push(BackdropFilterConfig::new_color_correction());
+    if let BackdropFilterConfig::ColorCorrection { brightness, .. } = &mut upper.backdrop_filters[0]
+    {
+        *brightness = 100.0;
+    }
+    profile.scenes[0].placements.push(lower);
+    profile.scenes[0].placements.push(upper);
+    let Ok(engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    let scene = engine.profile.scenes[0].clone();
+    let dst = engine.gl.target_new(160, 90);
+    engine.gl.make_current();
+    engine.render_scene(&scene, &dst, 1.0);
+    let mut buf = vec![0u8; 160 * 90 * 4];
+    assert!(engine.gl.read_target(&dst, &mut buf));
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let inside = pixel(80, 10);
+    assert!(
+        inside[0] > 235 && inside[1] > 235 && inside[2] > 235,
+        "rotated backdrop filter should brighten inside the rotated frame {inside:?}"
+    );
+    let outside = pixel(45, 40);
+    assert!(
+        (110..=145).contains(&outside[0])
+            && (110..=145).contains(&outside[1])
+            && (110..=145).contains(&outside[2]),
+        "unrotated footprint should stay outside the rotated backdrop clip {outside:?}"
+    );
+}
+
+#[test]
 fn gl_filter_normalize_flips_swizzles_and_premultiplies() {
     let _gl_guard = gl_test_lock();
     let render_node = if std::path::Path::new("/dev/dri/renderD129").exists() {
@@ -3311,6 +3379,207 @@ fn placement_flip_mirrors_visible_crop_without_mutating_crop() {
     assert_rgb(pixel(&after, 25, 45), [255, 255, 255], "left after flip");
     assert_rgb(pixel(&after, 80, 45), [0, 0, 255], "center after flip");
     assert_rgb(pixel(&after, 135, 45), [0, 255, 0], "right after flip");
+}
+
+#[test]
+fn render_scene_rotates_content_and_fill_geometry() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-1", "Strip", kind.clone()));
+    profile
+        .sources
+        .push(SourceConfig::new("src-fill", "Fill", kind.clone()));
+    let mut placement = SourcePlacement::new("src-1", &kind, 160, 90);
+    placement.x = 40.0;
+    placement.y = 20.0;
+    placement.w = 80.0;
+    placement.h = 40.0;
+    placement.rotation = 90.0;
+    placement.scale_filter = ScaleFilter::Nearest;
+    profile.scenes[0].placements.push(placement);
+    let mut fill = SourcePlacement::new("src-fill", &kind, 160, 90);
+    fill.x = 40.0;
+    fill.y = 20.0;
+    fill.w = 80.0;
+    fill.h = 40.0;
+    fill.rotation = 90.0;
+    fill.fill_enabled = true;
+    fill.fill_color = "#0000ff".into();
+    profile.scenes[0].placements.push(fill);
+    let Ok(mut engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    engine.gl.make_current();
+    let pixels = [
+        255u8, 0, 0, 255, // red left
+        0, 255, 0, 255, // green right
+    ];
+    let texture = engine.gl.texture_create(2, 1, &pixels);
+    let rt = engine.sources.get_mut("src-1").unwrap();
+    rt.texture = SourceTexture::Texture {
+        texture,
+        width: 2,
+        height: 1,
+        flags: FLAG_OPAQUE,
+    };
+    let dst = engine.gl.target_new(160, 90);
+    let render = |engine: &Engine, index: usize| -> Vec<u8> {
+        let mut scene = engine.profile.scenes[0].clone();
+        let chosen = scene.placements[index].clone();
+        scene.placements = vec![chosen];
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        buf
+    };
+    let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    let content = render(&engine, 0);
+    let top = pixel(&content, 80, 15);
+    assert!(
+        top[0] > 240 && top[1] < 15 && top[2] < 15,
+        "clockwise rotation should put the red left half on top {top:?}"
+    );
+    let bottom = pixel(&content, 80, 65);
+    assert!(
+        bottom[1] > 240 && bottom[0] < 20 && bottom[2] < 20,
+        "clockwise rotation should put the green right half on bottom {bottom:?}"
+    );
+    let outside = pixel(&content, 45, 40);
+    assert!(
+        outside[0] < 15 && outside[1] < 15 && outside[2] < 15,
+        "rotated frame should not paint outside its footprint {outside:?}"
+    );
+
+    let filled = render(&engine, 1);
+    let fill_inside = pixel(&filled, 80, 5);
+    assert!(
+        fill_inside[2] > 240 && fill_inside[0] < 15 && fill_inside[1] < 15,
+        "fill should rotate with the placement frame {fill_inside:?}"
+    );
+    let fill_outside = pixel(&filled, 45, 40);
+    assert!(
+        fill_outside[0] < 15 && fill_outside[1] < 15 && fill_outside[2] < 15,
+        "rotated fill should not cover the unrotated footprint {fill_outside:?}"
+    );
+}
+
+#[test]
+fn render_scene_rotates_drop_shadow_and_analytic_shadow_offsets() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    let kind = SourceKind::Image {
+        path: "/nonexistent/camerino-missing.png".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("src-drop", "Cutout", kind.clone()));
+    profile
+        .sources
+        .push(SourceConfig::new("src-shadow", "Shadow", kind.clone()));
+    let mut drop = SourcePlacement::new("src-drop", &kind, 160, 90);
+    drop.x = 40.0;
+    drop.y = 20.0;
+    drop.w = 80.0;
+    drop.h = 50.0;
+    drop.rotation = 90.0;
+    drop.drop_shadow_enabled = true;
+    drop.drop_shadow_color = "#0000ff".into();
+    drop.drop_shadow_offset_x = 30.0;
+    drop.drop_shadow_offset_y = 0.0;
+    drop.drop_shadow_blur = 0.0;
+    profile.scenes[0].placements.push(drop);
+    let mut shadow = SourcePlacement::new("src-shadow", &kind, 160, 90);
+    shadow.x = 40.0;
+    shadow.y = 20.0;
+    shadow.w = 80.0;
+    shadow.h = 40.0;
+    shadow.rotation = 90.0;
+    shadow.fill_enabled = true;
+    shadow.fill_color = "#00ff00".into();
+    shadow.shadows.push(ShadowConfig {
+        color: "#0000ff".into(),
+        offset_x: 30.0,
+        offset_y: 0.0,
+        blur: 0.0,
+        spread: 0.0,
+        ..ShadowConfig::default()
+    });
+    profile.scenes[0].placements.push(shadow);
+    let Ok(mut engine) = Engine::new(profile, PreviewConfig::default()) else {
+        return;
+    };
+    engine.gl.make_current();
+    let texture = engine.gl.texture_create(1, 1, &[0, 255, 0, 255]);
+    let rt = engine.sources.get_mut("src-drop").unwrap();
+    rt.texture = SourceTexture::Texture {
+        texture,
+        width: 1,
+        height: 1,
+        flags: FLAG_OPAQUE,
+    };
+    let dst = engine.gl.target_new(160, 90);
+    let render = |engine: &Engine, index: usize| -> Vec<u8> {
+        let mut scene = engine.profile.scenes[0].clone();
+        let chosen = scene.placements[index].clone();
+        scene.placements = vec![chosen];
+        engine.render_scene(&scene, &dst, 1.0);
+        let mut buf = vec![0u8; 160 * 90 * 4];
+        assert!(engine.gl.read_target(&dst, &mut buf));
+        buf
+    };
+    let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    let drop_buf = render(&engine, 0);
+    let content = pixel(&drop_buf, 80, 10);
+    assert!(
+        content[1] > 240 && content[0] < 20 && content[2] < 20,
+        "rotated content should stay in place {content:?}"
+    );
+    let drop_shadow = pixel(&drop_buf, 80, 88);
+    assert!(
+        drop_shadow[2] > 240 && drop_shadow[0] < 15 && drop_shadow[1] < 15,
+        "drop shadow offset should rotate with the placement {drop_shadow:?}"
+    );
+    let old_offset = pixel(&drop_buf, 115, 45);
+    assert!(
+        old_offset[0] < 15 && old_offset[1] < 15 && old_offset[2] < 15,
+        "unrotated shadow offset should be empty {old_offset:?}"
+    );
+
+    let shadow_buf = render(&engine, 1);
+    let fill = pixel(&shadow_buf, 80, 40);
+    assert!(
+        fill[1] > 240 && fill[0] < 15 && fill[2] < 15,
+        "rotated fill should stay in place {fill:?}"
+    );
+    let analytic = pixel(&shadow_buf, 80, 85);
+    assert!(
+        analytic[2] > 240 && analytic[0] < 15 && analytic[1] < 15,
+        "analytic shadow offset should rotate with the placement {analytic:?}"
+    );
+    let old_analytic = pixel(&shadow_buf, 110, 40);
+    assert!(
+        old_analytic[0] < 15 && old_analytic[1] < 15 && old_analytic[2] < 15,
+        "unrotated analytic shadow offset should be empty {old_analytic:?}"
+    );
 }
 
 #[test]

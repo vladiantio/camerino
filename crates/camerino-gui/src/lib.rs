@@ -85,6 +85,13 @@ enum DragMode {
     None,
     Move,
     Resize(ResizeHandle),
+    Rotate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CanvasHandle {
+    Resize(ResizeHandle),
+    Rotate,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +107,12 @@ const DRAG_START_DISTANCE_PX: f64 = 4.0;
 const HANDLE_SIZE_PX: f64 = 8.0;
 /// Maximum pointer distance in screen pixels from a handle center to grab it.
 const HANDLE_HIT_RADIUS_PX: f64 = 10.0;
+/// Rotate handle circle radius in screen pixels.
+const ROTATE_HANDLE_RADIUS_PX: f64 = 5.0;
+/// Gap between the top edge midpoint and the rotate handle center.
+const ROTATE_HANDLE_GAP_PX: f64 = 24.0;
+/// Rotation snap increment in degrees while Shift is held.
+const ROTATION_SNAP_DEGREES: f32 = 15.0;
 
 struct DragState {
     active: bool,
@@ -109,11 +122,13 @@ struct DragState {
     start_widget: (f64, f64),
     start_canvas: (f32, f32),
     orig: (f32, f32, f32, f32),
+    orig_rotation: f32,
+    start_angle: f32,
     last_canvas: (f32, f32),
     last_ctrl: bool,
     last_shift: bool,
     guides: camerino_model::snapping::SnapGuides,
-    hover_handle: Option<ResizeHandle>,
+    hover_handle: Option<CanvasHandle>,
     cursor: Option<&'static str>,
 }
 
@@ -127,6 +142,8 @@ impl Default for DragState {
             start_widget: (0.0, 0.0),
             start_canvas: (0.0, 0.0),
             orig: (0.0, 0.0, 0.0, 0.0),
+            orig_rotation: 0.0,
+            start_angle: 0.0,
             last_canvas: (0.0, 0.0),
             last_ctrl: false,
             last_shift: false,
@@ -1725,13 +1742,20 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         let drag = ui.drag_state.clone();
         let preview_rect = preview_rect.clone();
         editor_overlay.set_draw_func(move |_, cr, _w, _h| {
-            let (guides, hover_handle, active_resize, orig, drag_active) = {
+            let (guides, hover_handle, active_resize, active_rotate, orig, drag_active) = {
                 let d = drag.borrow();
                 let active = match d.mode {
                     DragMode::Resize(handle) => Some(handle),
                     _ => None,
                 };
-                (d.guides, d.hover_handle, active, d.orig, d.active)
+                (
+                    d.guides,
+                    d.hover_handle,
+                    active,
+                    d.mode == DragMode::Rotate,
+                    d.orig,
+                    d.active,
+                )
             };
             let (placement, canvas_w, canvas_h, preview_enabled, transition_active) = {
                 let app = app_rc.borrow();
@@ -1771,10 +1795,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 return;
             };
             let rect = bounds::placement_box(&src);
-            let x = off_x + rect.x as f64 * scale;
-            let y = off_y + rect.y as f64 * scale;
-            let sw = rect.w as f64 * scale;
-            let sh = rect.h as f64 * scale;
+            let rotation = bounds::normalize_rotation(src.rotation);
             cr.set_source_rgba(0.25, 0.65, 0.98, 0.8);
             cr.set_line_width(1.0);
             if let Some(gx) = guides.x {
@@ -1791,7 +1812,21 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             }
             cr.set_source_rgba(0.25, 0.65, 0.98, 0.95);
             cr.set_line_width(2.0);
-            cr.rectangle(x, y, sw, sh);
+            let corners = [
+                (rect.x, rect.y),
+                (rect.x + rect.w, rect.y),
+                (rect.x + rect.w, rect.y + rect.h),
+                (rect.x, rect.y + rect.h),
+            ];
+            for (index, (lx, ly)) in corners.into_iter().enumerate() {
+                let (sx, sy) = local_point_to_screen(rect, lx, ly, rotation, scale, off_x, off_y);
+                if index == 0 {
+                    cr.move_to(sx, sy);
+                } else {
+                    cr.line_to(sx, sy);
+                }
+            }
+            cr.close_path();
             let _ = cr.stroke();
             if !src.locked {
                 let active_handle = if drag_active {
@@ -1812,11 +1847,11 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 };
                 let half = HANDLE_SIZE_PX / 2.0;
                 for handle in ResizeHandle::ALL {
-                    let (hx, hy) = handle_screen_point(rect, handle, scale, off_x, off_y);
+                    let (hx, hy) = handle_screen_point(rect, handle, scale, off_x, off_y, rotation);
                     let highlighted = if drag_active {
                         active_handle == Some(handle)
                     } else {
-                        hover_handle == Some(handle)
+                        hover_handle == Some(CanvasHandle::Resize(handle))
                     };
                     if highlighted {
                         cr.set_source_rgba(0.55, 0.80, 1.0, 1.0);
@@ -1831,6 +1866,51 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                         cr.rectangle(hx - half, hy - half, HANDLE_SIZE_PX, HANDLE_SIZE_PX);
                         let _ = cr.stroke();
                     }
+                }
+                let (top_x, top_y) = local_point_to_screen(
+                    rect,
+                    rect.x + rect.w * 0.5,
+                    rect.y,
+                    rotation,
+                    scale,
+                    off_x,
+                    off_y,
+                );
+                let (rhx, rhy) = rotate_handle_screen_point(rect, scale, off_x, off_y, rotation);
+                cr.set_source_rgba(0.25, 0.65, 0.98, 0.8);
+                cr.set_line_width(1.0);
+                cr.move_to(top_x, top_y);
+                cr.line_to(rhx, rhy);
+                let _ = cr.stroke();
+                let rotate_highlighted = if drag_active {
+                    active_rotate
+                } else {
+                    hover_handle == Some(CanvasHandle::Rotate)
+                };
+                if rotate_highlighted {
+                    cr.set_source_rgba(0.55, 0.80, 1.0, 1.0);
+                } else {
+                    cr.set_source_rgba(0.25, 0.65, 0.98, 1.0);
+                }
+                cr.arc(
+                    rhx,
+                    rhy,
+                    ROTATE_HANDLE_RADIUS_PX,
+                    0.0,
+                    std::f64::consts::TAU,
+                );
+                let _ = cr.fill();
+                if rotate_highlighted {
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.9);
+                    cr.set_line_width(1.0);
+                    cr.arc(
+                        rhx,
+                        rhy,
+                        ROTATE_HANDLE_RADIUS_PX,
+                        0.0,
+                        std::f64::consts::TAU,
+                    );
+                    let _ = cr.stroke();
                 }
             }
         });
@@ -1866,24 +1946,40 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 };
                 let cx = (px - off_x) / scale;
                 let cy = (py - off_y) / scale;
-                if let Some((id, rect, handle)) =
+                if let Some((id, rect, rotation, handle)) =
                     selected_handle_at(&app, scale, off_x, off_y, px, py)
                 {
                     let mut d = drag_pressed.borrow_mut();
                     d.active = true;
                     d.dragging = false;
-                    d.mode = DragMode::Resize(handle);
                     d.source_id = Some(id);
                     d.start_widget = (px, py);
                     d.start_canvas = (cx as f32, cy as f32);
                     d.orig = (rect.x, rect.y, rect.w, rect.h);
+                    d.orig_rotation = rotation;
                     d.last_canvas = d.start_canvas;
                     d.last_ctrl = ctrl;
                     d.last_shift = shift;
                     d.guides = camerino_model::snapping::SnapGuides::default();
-                    d.hover_handle = Some(handle);
-                    Some(handle_cursor_name(handle))
-                } else if let Some((id, rect)) = placement_hit_at(&app, cx, cy) {
+                    match handle {
+                        CanvasHandle::Resize(resize_handle) => {
+                            d.mode = DragMode::Resize(resize_handle);
+                            d.hover_handle = Some(CanvasHandle::Resize(resize_handle));
+                            d.start_angle = 0.0;
+                            Some(handle_cursor_name(resize_handle, rotation))
+                        }
+                        CanvasHandle::Rotate => {
+                            let center_x = rect.x + rect.w * 0.5;
+                            let center_y = rect.y + rect.h * 0.5;
+                            d.mode = DragMode::Rotate;
+                            d.hover_handle = Some(CanvasHandle::Rotate);
+                            d.start_angle = (cy as f32 - center_y)
+                                .atan2(cx as f32 - center_x)
+                                .to_degrees();
+                            Some("grabbing")
+                        }
+                    }
+                } else if let Some((id, rect, rotation)) = placement_hit_at(&app, cx, cy) {
                     if app.selected_source_id.as_deref() != Some(id.as_str()) {
                         app.history.break_coalesce();
                     }
@@ -1896,6 +1992,8 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     d.start_widget = (px, py);
                     d.start_canvas = (cx as f32, cy as f32);
                     d.orig = (rect.x, rect.y, rect.w, rect.h);
+                    d.orig_rotation = rotation;
+                    d.start_angle = 0.0;
                     d.last_canvas = d.start_canvas;
                     d.last_ctrl = ctrl;
                     d.last_shift = shift;
@@ -1955,10 +2053,10 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     {
                         let cx = (px - off_x) / scale;
                         let cy = (py - off_y) / scale;
-                        if let Some((_, _, handle)) =
+                        if let Some((_, _, rotation, handle)) =
                             selected_handle_at(&app, scale, off_x, off_y, px, py)
                         {
-                            Some(Some(handle))
+                            Some(Some((handle, rotation)))
                         } else if placement_hit_at(&app, cx, cy).is_some() {
                             Some(None)
                         } else {
@@ -1969,7 +2067,15 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                     }
                 };
                 let (new_hover, cursor) = match hover {
-                    Some(Some(handle)) => (Some(handle), Some(handle_cursor_name(handle))),
+                    Some(Some((handle, rotation))) => {
+                        let cursor = match handle {
+                            CanvasHandle::Resize(resize_handle) => {
+                                handle_cursor_name(resize_handle, rotation)
+                            }
+                            CanvasHandle::Rotate => "grab",
+                        };
+                        (Some(handle), Some(cursor))
+                    }
                     Some(None) => (None, Some("move")),
                     None => (None, None),
                 };
@@ -2081,7 +2187,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                                 .placements
                                 .iter()
                                 .find(|p| &p.source_id == id)?;
-                            Some(effective_resize_handle(
+                            Some(CanvasHandle::Resize(effective_resize_handle(
                                 bounds::Rect {
                                     x: orig.0,
                                     y: orig.1,
@@ -2090,10 +2196,10 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                                 },
                                 bounds::placement_box(placement),
                                 handle,
-                            ))
+                            )))
                         })
                     }
-                    DragMode::Move | DragMode::None => None,
+                    DragMode::Rotate | DragMode::Move | DragMode::None => None,
                 }
             } else {
                 None
@@ -2110,6 +2216,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
             if was_active && was_dragging {
                 let label = match mode {
                     DragMode::Resize(_) => "Resize Source",
+                    DragMode::Rotate => "Rotate Source",
                     DragMode::Move | DragMode::None => "Move Source",
                 };
                 app_rc.borrow_mut().commit_profile(label);
@@ -2481,22 +2588,55 @@ mod tests {
             h: 100.0,
         };
         assert_eq!(
-            hit_test_handle(rect, 1.0, 0.0, 0.0, 1.0, 1.0),
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0),
             Some(ResizeHandle::TopLeft)
         );
         assert_eq!(
-            hit_test_handle(rect, 1.0, 0.0, 0.0, 100.0, 0.0),
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 100.0, 0.0, 0.0),
             Some(ResizeHandle::Top)
         );
         assert_eq!(
-            hit_test_handle(rect, 1.0, 0.0, 0.0, 199.0, 49.0),
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 199.0, 49.0, 0.0),
             Some(ResizeHandle::Right)
         );
         assert_eq!(
-            hit_test_handle(rect, 1.0, 0.0, 0.0, 200.0, 99.0),
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 200.0, 99.0, 0.0),
             Some(ResizeHandle::BottomRight)
         );
-        assert_eq!(hit_test_handle(rect, 1.0, 0.0, 0.0, 100.0, 50.0), None);
+        assert_eq!(hit_test_handle(rect, 1.0, 0.0, 0.0, 100.0, 50.0, 0.0), None);
+    }
+
+    #[test]
+    fn rotated_handles_hit_test_positions_and_cursors_follow_rotation() {
+        let rect = bounds::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        assert_eq!(
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 100.0, 150.0, 90.0),
+            Some(ResizeHandle::Right)
+        );
+        assert_eq!(
+            hit_test_handle(rect, 1.0, 0.0, 0.0, 150.0, 50.0, 90.0),
+            Some(ResizeHandle::Top)
+        );
+        assert_eq!(hit_test_handle(rect, 1.0, 0.0, 0.0, 100.0, 0.0, 90.0), None);
+        assert_eq!(handle_cursor_name(ResizeHandle::Right, 90.0), "ns-resize");
+        assert_eq!(handle_cursor_name(ResizeHandle::Top, 90.0), "ew-resize");
+        assert_eq!(
+            handle_cursor_name(ResizeHandle::TopRight, 90.0),
+            "nwse-resize"
+        );
+        assert_eq!(
+            handle_cursor_name(ResizeHandle::TopLeft, 90.0),
+            "nesw-resize"
+        );
+        let (rx, ry) = rotate_handle_screen_point(rect, 1.0, 0.0, 0.0, 90.0);
+        assert!((rx - 174.0).abs() < 1e-3 && (ry - 50.0).abs() < 1e-3);
+        let (rx, ry) = rotate_handle_screen_point(rect, 1.0, 0.0, 0.0, 0.0);
+        assert!((rx - 100.0).abs() < 1e-3 && (ry + 24.0).abs() < 1e-3);
     }
 
     #[test]

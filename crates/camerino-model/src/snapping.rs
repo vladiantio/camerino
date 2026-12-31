@@ -74,6 +74,26 @@ impl ResizeHandle {
         self.moves_x() && self.moves_y()
     }
 
+    /// Local point of the opposite side/corner that stays anchored while this
+    /// handle is dragged.
+    pub fn anchor_point(self, rect: Rect) -> (f32, f32) {
+        let x = if self.moves_right() {
+            rect.x
+        } else if self.moves_left() {
+            rect.x + rect.w
+        } else {
+            rect.x + rect.w * 0.5
+        };
+        let y = if self.moves_bottom() {
+            rect.y
+        } else if self.moves_top() {
+            rect.y + rect.h
+        } else {
+            rect.y + rect.h * 0.5
+        };
+        (x, y)
+    }
+
     pub fn flip_x(self) -> Self {
         match self {
             ResizeHandle::TopLeft => ResizeHandle::TopRight,
@@ -518,6 +538,17 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn resize_handle_anchor_points() {
+        let r = rect(100.0, 100.0, 200.0, 100.0);
+        assert_eq!(ResizeHandle::Right.anchor_point(r), (100.0, 150.0));
+        assert_eq!(ResizeHandle::Left.anchor_point(r), (300.0, 150.0));
+        assert_eq!(ResizeHandle::Top.anchor_point(r), (200.0, 200.0));
+        assert_eq!(ResizeHandle::Bottom.anchor_point(r), (200.0, 100.0));
+        assert_eq!(ResizeHandle::TopLeft.anchor_point(r), (300.0, 200.0));
+        assert_eq!(ResizeHandle::BottomRight.anchor_point(r), (100.0, 100.0));
     }
 
     #[test]

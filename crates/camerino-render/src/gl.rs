@@ -79,6 +79,23 @@ extern "C" {
         a: f32,
         scale: f32,
     );
+    fn camerino_gl_draw_rect_rotated(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
+    );
     fn camerino_gl_draw_rect_stroke(
         gl: *mut CamerinoGL,
         target: *mut CamerinoTarget,
@@ -94,6 +111,25 @@ extern "C" {
         b: f32,
         a: f32,
         scale: f32,
+    );
+    fn camerino_gl_draw_rect_stroke_rotated(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        inner: f32,
+        outer: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
     );
     fn camerino_gl_draw_shadow(
         gl: *mut CamerinoGL,
@@ -113,6 +149,9 @@ extern "C" {
         b: f32,
         a: f32,
         scale: f32,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
     );
     fn camerino_gl_draw_texture(
         gl: *mut CamerinoGL,
@@ -168,6 +207,29 @@ extern "C" {
         flags: c_int,
         scale: f32,
     );
+    fn camerino_gl_draw_texture_filtered_rotated(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        texture: u32,
+        tex_w: f32,
+        tex_h: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner_radius: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        scale_filter: c_int,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
+    );
     fn camerino_gl_draw_target_ex_filtered(
         gl: *mut CamerinoGL,
         target: *mut CamerinoTarget,
@@ -185,6 +247,47 @@ extern "C" {
         flags: c_int,
         scale: f32,
         scale_filter: c_int,
+    );
+    fn camerino_gl_draw_target_ex_filtered_rotated(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        source: *mut CamerinoTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner_radius: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        scale_filter: c_int,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
+    );
+    fn camerino_gl_draw_target_masked(
+        gl: *mut CamerinoGL,
+        target: *mut CamerinoTarget,
+        source: *mut CamerinoTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        mask_x: f32,
+        mask_y: f32,
+        mask_w: f32,
+        mask_h: f32,
+        mask_radius: f32,
+        mask_pivot_x: f32,
+        mask_pivot_y: f32,
+        mask_rot_deg: f32,
     );
     fn camerino_gl_filter_normalize(
         gl: *mut CamerinoGL,
@@ -704,6 +807,45 @@ impl GlEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn draw_rect_rotated(
+        &self,
+        target: &GlTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_rect_rotated(
+                self.ptr,
+                target.ptr,
+                x,
+                y,
+                w,
+                h,
+                radius,
+                r,
+                g,
+                b,
+                a,
+                scale,
+                rot_deg,
+                rot_pivot_x,
+                rot_pivot_y,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_rect_stroke(
         &self,
         target: &GlTarget,
@@ -728,6 +870,49 @@ impl GlEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn draw_rect_stroke_rotated(
+        &self,
+        target: &GlTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        inner: f32,
+        outer: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        scale: f32,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_rect_stroke_rotated(
+                self.ptr,
+                target.ptr,
+                x,
+                y,
+                w,
+                h,
+                radius,
+                inner,
+                outer,
+                r,
+                g,
+                b,
+                a,
+                scale,
+                rot_deg,
+                rot_pivot_x,
+                rot_pivot_y,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_shadow(
         &self,
         target: &GlTarget,
@@ -746,6 +931,9 @@ impl GlEngine {
         b: f32,
         a: f32,
         scale: f32,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
     ) {
         unsafe {
             camerino_gl_draw_shadow(
@@ -766,6 +954,9 @@ impl GlEngine {
                 b,
                 a,
                 scale,
+                rot_deg,
+                rot_pivot_x,
+                rot_pivot_y,
             );
         }
     }
@@ -838,6 +1029,57 @@ impl GlEngine {
                 flags,
                 scale,
                 scale_filter_code(scale_filter),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_texture_filtered_rotated(
+        &self,
+        target: &GlTarget,
+        texture: u32,
+        tex_w: f32,
+        tex_h: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner_radius: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        scale_filter: ScaleFilter,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_texture_filtered_rotated(
+                self.ptr,
+                target.ptr,
+                texture,
+                tex_w,
+                tex_h,
+                x,
+                y,
+                w,
+                h,
+                corner_radius,
+                crop_l,
+                crop_t,
+                crop_r,
+                crop_b,
+                opacity,
+                flags,
+                scale,
+                scale_filter_code(scale_filter),
+                rot_deg,
+                rot_pivot_x,
+                rot_pivot_y,
             );
         }
     }
@@ -1049,6 +1291,98 @@ impl GlEngine {
                 flags,
                 scale,
                 scale_filter_code(scale_filter),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_target_ex_filtered_rotated(
+        &self,
+        target: &GlTarget,
+        source: &GlTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner_radius: f32,
+        crop_l: f32,
+        crop_t: f32,
+        crop_r: f32,
+        crop_b: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        scale_filter: ScaleFilter,
+        rot_deg: f32,
+        rot_pivot_x: f32,
+        rot_pivot_y: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_target_ex_filtered_rotated(
+                self.ptr,
+                target.ptr,
+                source.ptr,
+                x,
+                y,
+                w,
+                h,
+                corner_radius,
+                crop_l,
+                crop_t,
+                crop_r,
+                crop_b,
+                opacity,
+                flags,
+                scale,
+                scale_filter_code(scale_filter),
+                rot_deg,
+                rot_pivot_x,
+                rot_pivot_y,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_target_masked(
+        &self,
+        target: &GlTarget,
+        source: &GlTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        opacity: f32,
+        flags: c_int,
+        scale: f32,
+        mask_x: f32,
+        mask_y: f32,
+        mask_w: f32,
+        mask_h: f32,
+        mask_radius: f32,
+        mask_pivot_x: f32,
+        mask_pivot_y: f32,
+        mask_rot_deg: f32,
+    ) {
+        unsafe {
+            camerino_gl_draw_target_masked(
+                self.ptr,
+                target.ptr,
+                source.ptr,
+                x,
+                y,
+                w,
+                h,
+                opacity,
+                flags,
+                scale,
+                mask_x,
+                mask_y,
+                mask_w,
+                mask_h,
+                mask_radius,
+                mask_pivot_x,
+                mask_pivot_y,
+                mask_rot_deg,
             );
         }
     }

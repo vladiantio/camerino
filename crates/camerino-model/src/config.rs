@@ -766,6 +766,8 @@ pub struct SourcePlacement {
     pub flip_horizontal: bool,
     #[serde(default)]
     pub flip_vertical: bool,
+    #[serde(default)]
+    pub rotation: f32,
     #[serde(default = "default_opacity")]
     pub opacity: f32,
     #[serde(default)]
@@ -859,6 +861,7 @@ impl SourcePlacement {
             crop_bottom: 0.0,
             flip_horizontal: false,
             flip_vertical: false,
+            rotation: 0.0,
             opacity: 1.0,
             scale_filter: ScaleFilter::Bilinear,
             bounds_mode: BoundsMode::Auto,
@@ -2139,7 +2142,7 @@ impl Serialize for PlacementSer<'_> {
         S: Serializer,
     {
         let placement = self.placement;
-        let field_count = if self.include_fill { 35 } else { 33 };
+        let field_count = if self.include_fill { 36 } else { 34 };
         let mut state = serializer.serialize_struct("SourcePlacement", field_count)?;
         state.serialize_field("source_id", &placement.source_id)?;
         state.serialize_field("visible", &placement.visible)?;
@@ -2154,6 +2157,7 @@ impl Serialize for PlacementSer<'_> {
         state.serialize_field("crop_bottom", &placement.crop_bottom)?;
         state.serialize_field("flip_horizontal", &placement.flip_horizontal)?;
         state.serialize_field("flip_vertical", &placement.flip_vertical)?;
+        state.serialize_field("rotation", &placement.rotation)?;
         state.serialize_field("opacity", &placement.opacity)?;
         state.serialize_field("scale_filter", &placement.scale_filter)?;
         state.serialize_field("bounds_mode", &placement.bounds_mode)?;
@@ -2308,6 +2312,7 @@ impl From<ProfileDe> for Profile {
                     crop_bottom: legacy.crop_bottom,
                     flip_horizontal: false,
                     flip_vertical: false,
+                    rotation: 0.0,
                     opacity: legacy.opacity,
                     scale_filter: ScaleFilter::Bilinear,
                     bounds_mode: BoundsMode::Auto,
@@ -2586,6 +2591,7 @@ impl Profile {
                 source_ids.contains(&p.source_id) && seen_in_scene.insert(p.source_id.clone())
             });
             for placement in &mut scene.placements {
+                placement.rotation = crate::bounds::normalize_rotation(placement.rotation);
                 if solid_sources.contains(&placement.source_id) {
                     placement.fill_enabled = false;
                     placement.fill_color = default_placement_color();
@@ -4019,6 +4025,7 @@ mod tests {
         assert_eq!(placement.crop_left, 0.0);
         assert!(!placement.flip_horizontal);
         assert!(!placement.flip_vertical);
+        assert_eq!(placement.rotation, 0.0);
         assert_eq!(placement.bounds_mode, BoundsMode::Auto);
         assert_eq!(placement.bounds_align_x, HorizontalAlign::Center);
         assert_eq!(placement.bounds_align_y, VerticalAlign::Center);
@@ -4104,6 +4111,55 @@ mod tests {
             profile_roundtrip.scenes[0].placements[0],
             profile.scenes[0].placements[0]
         );
+    }
+
+    #[test]
+    fn placement_rotation_defaults_quantizes_and_roundtrips() {
+        let legacy = "source_id = \"src-1\"\n";
+        let parsed: SourcePlacement = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.rotation, 0.0);
+
+        let kind = SourceKind::Image {
+            path: String::new(),
+        };
+        let mut placement = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        placement.rotation = 12.346;
+        let mut profile = Profile::default();
+        profile
+            .sources
+            .push(SourceConfig::new("src-1", "Image", kind.clone()));
+        profile.scenes[0].placements.push(placement);
+        profile.normalize();
+        let normalized = profile.scenes[0].placements[0].rotation;
+        assert!(
+            (normalized - 12.35).abs() < 1e-4,
+            "expected 12.35, got {normalized}"
+        );
+
+        let text = toml::to_string(&profile).unwrap();
+        assert!(text.contains("rotation = 12.35"), "{text}");
+        let roundtrip: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(
+            roundtrip.scenes[0].placements[0].rotation,
+            profile.scenes[0].placements[0].rotation
+        );
+
+        profile.scenes[0].placements[0].rotation = f32::NAN;
+        profile.normalize();
+        assert_eq!(profile.scenes[0].placements[0].rotation, 0.0);
+        profile.scenes[0].placements[0].rotation = 181.0;
+        profile.normalize();
+        assert_eq!(profile.scenes[0].placements[0].rotation, -179.0);
+        profile.scenes[0].placements[0].rotation = -180.0;
+        profile.normalize();
+        assert_eq!(profile.scenes[0].placements[0].rotation, 180.0);
+
+        let mut direct = SourcePlacement::new("src-1", &kind, 1920, 1080);
+        direct.rotation = -45.5;
+        let direct_text = toml::to_string(&direct).unwrap();
+        assert!(direct_text.contains("rotation = -45.5"));
+        let parsed: SourcePlacement = toml::from_str(&direct_text).unwrap();
+        assert_eq!(parsed.rotation, -45.5);
     }
 
     #[test]

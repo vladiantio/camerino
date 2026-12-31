@@ -11,6 +11,137 @@ pub struct Rect {
     pub h: f32,
 }
 
+fn rotation_cos_sin(deg: f32) -> (f32, f32) {
+    if !deg.is_finite() || deg == 0.0 {
+        return (1.0, 0.0);
+    }
+    let rad = deg.to_radians();
+    let mut c = rad.cos();
+    let mut s = rad.sin();
+    if c.abs() < 1e-6 {
+        c = 0.0;
+    }
+    if s.abs() < 1e-6 {
+        s = 0.0;
+    }
+    (c, s)
+}
+
+/// Normalizes a rotation in degrees to the canonical value in `(-180, 180]`,
+/// quantized to 0.01 degrees. Non-finite values become 0.
+pub fn normalize_rotation(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let wrapped = deg.rem_euclid(360.0);
+    let quantized = ((wrapped * 100.0).round() / 100.0).rem_euclid(360.0);
+    let mut out = if quantized > 180.0 {
+        quantized - 360.0
+    } else {
+        quantized
+    };
+    if out <= -180.0 {
+        out = 180.0;
+    }
+    if out == 0.0 {
+        0.0
+    } else {
+        out
+    }
+}
+
+/// Rotates a canvas point clockwise (screen orientation, positive degrees)
+/// around `(pivot_x, pivot_y)`.
+pub fn rotate_point(px: f32, py: f32, pivot_x: f32, pivot_y: f32, deg: f32) -> (f32, f32) {
+    let (c, s) = rotation_cos_sin(deg);
+    let dx = px - pivot_x;
+    let dy = py - pivot_y;
+    (pivot_x + dx * c - dy * s, pivot_y + dx * s + dy * c)
+}
+
+/// Inverse of [`rotate_point`].
+pub fn unrotate_point(px: f32, py: f32, pivot_x: f32, pivot_y: f32, deg: f32) -> (f32, f32) {
+    let (c, s) = rotation_cos_sin(deg);
+    let dx = px - pivot_x;
+    let dy = py - pivot_y;
+    (pivot_x + dx * c + dy * s, pivot_y - dx * s + dy * c)
+}
+
+/// Rotates a direction vector clockwise by `deg`.
+pub fn rotate_vector(dx: f32, dy: f32, deg: f32) -> (f32, f32) {
+    let (c, s) = rotation_cos_sin(deg);
+    (dx * c - dy * s, dx * s + dy * c)
+}
+
+/// Axis-aligned bounding box of `rect` rotated around `(pivot_x, pivot_y)`.
+pub fn rotated_rect_aabb(rect: Rect, pivot_x: f32, pivot_y: f32, deg: f32) -> Rect {
+    let (c, s) = rotation_cos_sin(deg);
+    if c == 1.0 && s == 0.0 {
+        return rect;
+    }
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let (rcx, rcy) = rotate_point(cx, cy, pivot_x, pivot_y, deg);
+    let hw = rect.w.abs() * 0.5;
+    let hh = rect.h.abs() * 0.5;
+    let ex = hw * c.abs() + hh * s.abs();
+    let ey = hw * s.abs() + hh * c.abs();
+    Rect {
+        x: rcx - ex,
+        y: rcy - ey,
+        w: ex * 2.0,
+        h: ey * 2.0,
+    }
+}
+
+/// Center of the placement's unrotated local box.
+pub fn placement_pivot(placement: &SourcePlacement) -> (f32, f32) {
+    let rect = placement_box(placement);
+    (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+}
+
+/// Axis-aligned visual bounds of the rotated Placement Frame, used by snapping.
+pub fn placement_visual_box(placement: &SourcePlacement) -> Rect {
+    let rect = placement_box(placement);
+    let (px, py) = placement_pivot(placement);
+    rotated_rect_aabb(rect, px, py, placement.rotation)
+}
+
+/// Whether a canvas point lies inside the rotated Placement Frame.
+pub fn placement_contains(placement: &SourcePlacement, x: f32, y: f32) -> bool {
+    let rect = placement_box(placement);
+    let (px, py) = placement_pivot(placement);
+    let (lx, ly) = unrotate_point(x, y, px, py, placement.rotation);
+    lx >= rect.x && lx <= rect.x + rect.w && ly >= rect.y && ly <= rect.y + rect.h
+}
+
+/// Translates a locally resized rectangle so `anchor` (a local point preserved
+/// by both rectangles) keeps its original canvas position after rotating
+/// around the new center.
+pub fn keep_anchor_after_resize(
+    orig: Rect,
+    resized: Rect,
+    anchor: (f32, f32),
+    rotation: f32,
+) -> Rect {
+    let (c, s) = rotation_cos_sin(rotation);
+    if c == 1.0 && s == 0.0 {
+        return resized;
+    }
+    let orig_cx = orig.x + orig.w * 0.5;
+    let orig_cy = orig.y + orig.h * 0.5;
+    let new_cx = resized.x + resized.w * 0.5;
+    let new_cy = resized.y + resized.h * 0.5;
+    let (p0x, p0y) = rotate_point(anchor.0, anchor.1, orig_cx, orig_cy, rotation);
+    let (p1x, p1y) = rotate_point(anchor.0, anchor.1, new_cx, new_cy, rotation);
+    Rect {
+        x: resized.x + (p0x - p1x),
+        y: resized.y + (p0y - p1y),
+        w: resized.w,
+        h: resized.h,
+    }
+}
+
 /// Geometry of a Source Placement for one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacementGeometry {
@@ -314,8 +445,9 @@ pub fn rendered_size(
 ///
 /// Entering Bounds seeds its dimensions from the current direct transform size;
 /// leaving Bounds bakes the visible result (including effective bounds clipping)
-/// into the direct `x/y/w/h` transform and manual crop so nothing jumps. Moving
-/// between Bounds modes keeps the bounds box and alignment.
+/// into the direct `x/y/w/h` transform and manual crop so nothing jumps, shifting
+/// the baked frame for rotated placements so its center matches the old rotated
+/// visible center. Moving between Bounds modes keeps the bounds box and alignment.
 pub fn set_bounds_mode(
     placement: &mut SourcePlacement,
     new_mode: BoundsMode,
@@ -335,10 +467,24 @@ pub fn set_bounds_mode(
         let intrinsic = intrinsic_size(kind, placement, runtime_dims);
         match placement_geometry(placement, intrinsic) {
             Some(geometry) => {
-                placement.x = geometry.visible.x;
-                placement.y = geometry.visible.y;
-                placement.w = positive_or(geometry.visible.w, 1.0);
-                placement.h = positive_or(geometry.visible.h, 1.0);
+                let visible = geometry.visible;
+                let rotation = normalize_rotation(placement.rotation);
+                let (mut x, mut y) = (visible.x, visible.y);
+                if rotation != 0.0 {
+                    // Keep the rotated content where it was: the new direct
+                    // frame rotates around its own center, so translate it to
+                    // the old rotated center of the visible rectangle.
+                    let (old_px, old_py) = placement_pivot(placement);
+                    let view_cx = visible.x + visible.w * 0.5;
+                    let view_cy = visible.y + visible.h * 0.5;
+                    let (rot_cx, rot_cy) = rotate_point(view_cx, view_cy, old_px, old_py, rotation);
+                    x += rot_cx - view_cx;
+                    y += rot_cy - view_cy;
+                }
+                placement.x = x;
+                placement.y = y;
+                placement.w = positive_or(visible.w, 1.0);
+                placement.h = positive_or(visible.h, 1.0);
                 placement.crop_left = geometry.crop_left;
                 placement.crop_top = geometry.crop_top;
                 placement.crop_right = geometry.crop_right;
@@ -386,6 +532,114 @@ mod tests {
         SourceKind::Image {
             path: String::new(),
         }
+    }
+
+    #[test]
+    fn normalize_rotation_quantizes_and_wraps() {
+        assert_eq!(normalize_rotation(0.0), 0.0);
+        assert_eq!(normalize_rotation(f32::NAN), 0.0);
+        assert_eq!(normalize_rotation(f32::INFINITY), 0.0);
+        assert_eq!(normalize_rotation(180.0), 180.0);
+        assert_eq!(normalize_rotation(-180.0), 180.0);
+        assert_eq!(normalize_rotation(181.0), -179.0);
+        assert_eq!(normalize_rotation(-181.0), 179.0);
+        assert_eq!(normalize_rotation(360.0), 0.0);
+        assert_eq!(normalize_rotation(359.999), 0.0);
+        approx(normalize_rotation(12.346), 12.35);
+        approx(normalize_rotation(12.344), 12.34);
+        assert_eq!(normalize_rotation(-0.001), 0.0);
+    }
+
+    #[test]
+    fn rotation_geometry_swaps_axes_and_hit_tests_the_rotated_frame() {
+        let mut p = placement();
+        p.x = 100.0;
+        p.y = 50.0;
+        p.w = 200.0;
+        p.h = 100.0;
+        p.rotation = 90.0;
+        let (px, py) = placement_pivot(&p);
+        approx(px, 200.0);
+        approx(py, 100.0);
+        let aabb = placement_visual_box(&p);
+        approx(aabb.x, 150.0);
+        approx(aabb.y, 0.0);
+        approx(aabb.w, 100.0);
+        approx(aabb.h, 200.0);
+        assert!(placement_contains(&p, 200.0, 10.0));
+        assert!(!placement_contains(&p, 110.0, 100.0));
+        assert!(!placement_contains(&p, 251.0, 100.0));
+        assert!(placement_contains(&p, 200.0, 199.0));
+
+        p.rotation = 45.0;
+        let diagonal = placement_visual_box(&p);
+        let expected = (200.0 + 100.0) * std::f32::consts::FRAC_1_SQRT_2;
+        approx(diagonal.w, expected);
+        approx(diagonal.h, expected);
+        let (cx, cy) = placement_pivot(&p);
+        approx(diagonal.x + diagonal.w * 0.5, cx);
+        approx(diagonal.y + diagonal.h * 0.5, cy);
+    }
+
+    #[test]
+    fn keep_anchor_after_resize_holds_opposite_corner_in_canvas() {
+        let orig = Rect {
+            x: 100.0,
+            y: 50.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        let rotation = 90.0;
+        let anchor = (100.0, 100.0);
+        let resized = Rect {
+            x: 100.0,
+            y: 50.0,
+            w: 250.0,
+            h: 100.0,
+        };
+        let (ocx, ocy) = (200.0, 100.0);
+        let original_anchor = rotate_point(anchor.0, anchor.1, ocx, ocy, rotation);
+        let adjusted = keep_anchor_after_resize(orig, resized, anchor, rotation);
+        approx(adjusted.w, 250.0);
+        approx(adjusted.h, 100.0);
+        let tx = adjusted.x - resized.x;
+        let ty = adjusted.y - resized.y;
+        let (ncx, ncy) = (adjusted.x + adjusted.w * 0.5, adjusted.y + adjusted.h * 0.5);
+        let new_anchor = rotate_point(anchor.0 + tx, anchor.1 + ty, ncx, ncy, rotation);
+        approx(new_anchor.0, original_anchor.0);
+        approx(new_anchor.1, original_anchor.1);
+
+        let unrotated = keep_anchor_after_resize(orig, resized, anchor, 0.0);
+        assert_eq!(unrotated, resized);
+    }
+
+    #[test]
+    fn returning_to_auto_preserves_rotated_bounds_visual_center() {
+        let kind = image_kind();
+        let mut p = placement();
+        p.bounds_mode = BoundsMode::Fit;
+        p.bounds_w = 1000.0;
+        p.bounds_h = 1000.0;
+        p.bounds_align_x = HorizontalAlign::Left;
+        p.bounds_align_y = VerticalAlign::Top;
+        p.rotation = 90.0;
+        let before = placement_geometry(&p, Some((1920.0, 1080.0))).unwrap();
+        let (old_px, old_py) = placement_pivot(&p);
+        let view_cx = before.visible.x + before.visible.w * 0.5;
+        let view_cy = before.visible.y + before.visible.h * 0.5;
+        let expected_center = rotate_point(view_cx, view_cy, old_px, old_py, 90.0);
+        assert!(set_bounds_mode(
+            &mut p,
+            BoundsMode::Auto,
+            &kind,
+            Some((1920.0, 1080.0))
+        ));
+        let (new_px, new_py) = placement_pivot(&p);
+        approx(new_px, expected_center.0);
+        approx(new_py, expected_center.1);
+        approx(p.w, before.visible.w);
+        approx(p.h, before.visible.h);
+        assert_eq!(p.rotation, 90.0);
     }
 
     #[test]

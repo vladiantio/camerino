@@ -930,6 +930,10 @@ impl Engine {
     ) {
         let solid = matches!(kind, Some(SourceKind::SolidColor { .. }));
         let background = self.background_filter_input(&placement.source_id);
+        let rotation = bounds::normalize_rotation(placement.rotation);
+        let (frame_pivot_x, frame_pivot_y) = bounds::placement_pivot(placement);
+        let pivot_x = frame_pivot_x - offset_x;
+        let pivot_y = frame_pivot_y - offset_y;
         let mut mirror_flags = 0;
         if placement.flip_horizontal {
             mirror_flags |= FLAG_MIRROR_H;
@@ -980,7 +984,7 @@ impl Engine {
                                 *height,
                                 |filtered| {
                                     self.gl.bind_target(Some(target));
-                                    self.gl.draw_target_ex_filtered(
+                                    self.gl.draw_target_ex_filtered_rotated(
                                         target,
                                         filtered,
                                         x,
@@ -996,6 +1000,9 @@ impl Engine {
                                         FLAG_FLIP | FLAG_PREMULT | mirror_flags,
                                         scale,
                                         placement.scale_filter,
+                                        rotation,
+                                        pivot_x,
+                                        pivot_y,
                                     );
                                 },
                             )
@@ -1003,7 +1010,7 @@ impl Engine {
                         {
                             self.gl.bind_target(Some(target));
                             if zero_crops {
-                                self.gl.draw_texture_filtered(
+                                self.gl.draw_texture_filtered_rotated(
                                     target,
                                     *texture,
                                     1.0,
@@ -1021,9 +1028,12 @@ impl Engine {
                                     *flags | mirror_flags,
                                     scale,
                                     placement.scale_filter,
+                                    rotation,
+                                    pivot_x,
+                                    pivot_y,
                                 );
                             } else {
-                                self.gl.draw_texture_filtered(
+                                self.gl.draw_texture_filtered_rotated(
                                     target,
                                     *texture,
                                     *width as f32,
@@ -1041,6 +1051,9 @@ impl Engine {
                                     *flags | mirror_flags,
                                     scale,
                                     placement.scale_filter,
+                                    rotation,
+                                    pivot_x,
+                                    pivot_y,
                                 );
                             }
                         }
@@ -1071,7 +1084,7 @@ impl Engine {
                                     gpu.target.height,
                                     |filtered| {
                                         self.gl.bind_target(Some(target));
-                                        self.gl.draw_target_ex_filtered(
+                                        self.gl.draw_target_ex_filtered_rotated(
                                             target,
                                             filtered,
                                             x,
@@ -1087,13 +1100,16 @@ impl Engine {
                                             FLAG_FLIP | FLAG_PREMULT | mirror_flags,
                                             scale,
                                             placement.scale_filter,
+                                            rotation,
+                                            pivot_x,
+                                            pivot_y,
                                         );
                                     },
                                 )
                                 .is_none()
                             {
                                 self.gl.bind_target(Some(target));
-                                self.gl.draw_target_ex_filtered(
+                                self.gl.draw_target_ex_filtered_rotated(
                                     target,
                                     &gpu.target,
                                     x,
@@ -1109,6 +1125,9 @@ impl Engine {
                                     FLAG_FLIP | FLAG_PREMULT | mirror_flags,
                                     scale,
                                     placement.scale_filter,
+                                    rotation,
+                                    pivot_x,
+                                    pivot_y,
                                 );
                             }
                         }
@@ -1169,6 +1188,10 @@ impl Engine {
         } else {
             0.0
         };
+        let rotation = bounds::normalize_rotation(placement.rotation);
+        let (pivot_x, pivot_y) = bounds::placement_pivot(placement);
+        let (offset_x, offset_y) = bounds::rotate_vector(offset_x, offset_y, rotation);
+        let aabb = bounds::rotated_rect_aabb(content, pivot_x, pivot_y, rotation);
         let blur = if placement.drop_shadow_blur.is_finite() {
             placement.drop_shadow_blur.clamp(0.0, 1000.0)
         } else {
@@ -1181,10 +1204,10 @@ impl Engine {
         } else {
             16.0 * (sigma * 3.0 / 16.0).max(1.0) + 2.0
         };
-        let fx0 = content.x * scale;
-        let fy0 = content.y * scale;
-        let fx1 = (content.x + content.w) * scale;
-        let fy1 = (content.y + content.h) * scale;
+        let fx0 = aabb.x * scale;
+        let fy0 = aabb.y * scale;
+        let fx1 = (aabb.x + aabb.w) * scale;
+        let fy1 = (aabb.y + aabb.h) * scale;
         let ox = offset_x * scale;
         let oy = offset_y * scale;
         if !(fx0.is_finite()
@@ -1281,6 +1304,9 @@ impl Engine {
         filters: &[BackdropFilterConfig],
         opacity: f32,
         scale: f32,
+        rotation: f32,
+        pivot_x: f32,
+        pivot_y: f32,
     ) {
         if !(scale.is_finite() && scale > 0.0) {
             return;
@@ -1305,10 +1331,11 @@ impl Engine {
             }
         }
         let pad_px = pad_canvas * scale + 2.0;
-        let fx0 = frame.x * scale;
-        let fy0 = frame.y * scale;
-        let fx1 = (frame.x + frame.w) * scale;
-        let fy1 = (frame.y + frame.h) * scale;
+        let aabb = bounds::rotated_rect_aabb(frame, pivot_x, pivot_y, rotation);
+        let fx0 = aabb.x * scale;
+        let fy0 = aabb.y * scale;
+        let fx1 = (aabb.x + aabb.w) * scale;
+        let fy1 = (aabb.y + aabb.h) * scale;
         if !(fx0.is_finite() && fy0.is_finite() && fx1.is_finite() && fy1.is_finite()) {
             return;
         }
@@ -1378,23 +1405,45 @@ impl Engine {
             let crop_r = rx1 as f32 - fx1;
             let crop_b = ry1 as f32 - fy1;
             self.gl.bind_target(Some(target));
-            self.gl.draw_target_ex_filtered(
-                target,
-                result,
-                frame.x,
-                frame.y,
-                frame.w,
-                frame.h,
-                radius,
-                crop_l,
-                crop_t,
-                crop_r,
-                crop_b,
-                opacity,
-                FLAG_FLIP | FLAG_PREMULT,
-                scale,
-                ScaleFilter::Bilinear,
-            );
+            if rotation == 0.0 {
+                self.gl.draw_target_ex_filtered(
+                    target,
+                    result,
+                    frame.x,
+                    frame.y,
+                    frame.w,
+                    frame.h,
+                    radius,
+                    crop_l,
+                    crop_t,
+                    crop_r,
+                    crop_b,
+                    opacity,
+                    FLAG_FLIP | FLAG_PREMULT,
+                    scale,
+                    ScaleFilter::Bilinear,
+                );
+            } else {
+                self.gl.draw_target_masked(
+                    target,
+                    result,
+                    rx0 as f32 / scale,
+                    ry0 as f32 / scale,
+                    rw as f32 / scale,
+                    rh as f32 / scale,
+                    opacity,
+                    FLAG_FLIP | FLAG_PREMULT,
+                    scale,
+                    frame.x,
+                    frame.y,
+                    frame.w,
+                    frame.h,
+                    radius,
+                    pivot_x,
+                    pivot_y,
+                    rotation,
+                );
+            }
         }
     }
 
@@ -1413,6 +1462,8 @@ impl Engine {
                 continue;
             }
             let opacity = placement.opacity.clamp(0.0, 1.0);
+            let rotation = bounds::normalize_rotation(placement.rotation);
+            let (pivot_x, pivot_y) = bounds::placement_pivot(placement);
             let kind = self
                 .profile
                 .source(&placement.source_id)
@@ -1430,7 +1481,8 @@ impl Engine {
                 for shadow in &placement.shadows {
                     if shadow.kind == ShadowKind::Outer {
                         draw_placement_shadow(
-                            &self.gl, target, silhouette, radius, shadow, opacity, scale,
+                            &self.gl, target, silhouette, radius, shadow, opacity, scale, rotation,
+                            pivot_x, pivot_y,
                         );
                     }
                 }
@@ -1446,6 +1498,9 @@ impl Engine {
                         &placement.backdrop_filters,
                         opacity,
                         scale,
+                        rotation,
+                        pivot_x,
+                        pivot_y,
                     );
                 }
             }
@@ -1453,7 +1508,7 @@ impl Engine {
                 if let Some(frame) = frame {
                     let [r, g, b, a] = color_to_rgb(&placement.fill_color);
                     let radius = bounds::clamped_corner_radius(placement.corner_radius, frame);
-                    self.gl.draw_rect(
+                    self.gl.draw_rect_rotated(
                         target,
                         frame.x,
                         frame.y,
@@ -1465,6 +1520,9 @@ impl Engine {
                         b as f32 / 255.0,
                         (a as f32 / 255.0) * opacity,
                         scale,
+                        rotation,
+                        pivot_x,
+                        pivot_y,
                     );
                 }
             }
@@ -1475,7 +1533,8 @@ impl Engine {
                 for shadow in &placement.shadows {
                     if shadow.kind == ShadowKind::Inner {
                         draw_placement_shadow(
-                            &self.gl, target, silhouette, radius, shadow, opacity, scale,
+                            &self.gl, target, silhouette, radius, shadow, opacity, scale, rotation,
+                            pivot_x, pivot_y,
                         );
                     }
                 }
@@ -1487,7 +1546,7 @@ impl Engine {
                 ) {
                     let [r, g, b, a] = color_to_rgb(&placement.stroke_color);
                     let radius = bounds::clamped_corner_radius(placement.corner_radius, frame);
-                    self.gl.draw_rect_stroke(
+                    self.gl.draw_rect_stroke_rotated(
                         target,
                         frame.x,
                         frame.y,
@@ -1501,6 +1560,9 @@ impl Engine {
                         b as f32 / 255.0,
                         (a as f32 / 255.0) * opacity,
                         scale,
+                        rotation,
+                        pivot_x,
+                        pivot_y,
                     );
                 }
             }

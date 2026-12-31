@@ -1304,6 +1304,7 @@ fn placement_visible_content_rect(
     bounds::placement_geometry(placement, intrinsic).map(|geometry| geometry.visible)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_placement_shadow(
     gl: &GlEngine,
     target: &GlTarget,
@@ -1312,6 +1313,9 @@ fn draw_placement_shadow(
     shadow: &ShadowConfig,
     opacity: f32,
     scale: f32,
+    rotation: f32,
+    pivot_x: f32,
+    pivot_y: f32,
 ) {
     if !shadow.enabled {
         return;
@@ -1338,6 +1342,9 @@ fn draw_placement_shadow(
         b as f32 / 255.0,
         alpha,
         scale,
+        rotation,
+        pivot_x,
+        pivot_y,
     );
 }
 

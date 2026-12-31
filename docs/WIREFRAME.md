@@ -48,7 +48,7 @@ bar uses fixed-width slots that do not shift when values change. Bracketed label
   stacked audio channel blocks separated by horizontal rules, and the Output meter pinned
   below a separator.
 - **(9) Status bar**: Output status widgets on the left, process/render metrics on the right.
-- **(10) Canvas selection overlay**: eight resize handles on the selected unlocked placement.
+- **(10) Canvas selection overlay**: eight resize handles and a circular rotate handle above the top edge midpoint on the selected unlocked placement, following its rotation.
 - **(11) Bottom dock**: full-width panel above the status bar, separated from the main area by
   a draggable vertical `GtkPaned` handle; contains the Scenes, Sources and Audio Mixer columns
   from left to right with independent vertical scrolling.
@@ -215,7 +215,11 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   resize both axes, edge midpoints one, the opposite side/corner stays anchored. Dragging past
   the anchor flips geometrically without mirroring content; `Shift` preserves the starting aspect
   ratio on corners; `Ctrl` inverts snapping (Preferences → Snapping) with temporary alignment
-  guides; minimum side 16 px.
+  guides; minimum side 16 px. The selection outline, handles and hit-testing follow a rotated
+  placement's frame; the circular rotate handle above the top edge midpoint rotates around the
+  center (snapping to 15° with `Shift`), resizing works in local rotated axes with the opposite
+  side/corner fixed in the canvas and does not snap, and moving snaps the visual AABB with
+  rotated placements as snap targets through their AABB.
 - While Bounds is active, dragging moves the Bounds box and all handles resize it (including its
   position when dragging left/top edges); Transform Width/Height become read-only in the
   Inspector.
@@ -247,8 +251,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - Top to bottom for a visual Source Placement: Source heading, optional `Used in N scenes`
   caption, Source name entry, `Visible`, `Locked`, optional `Shutdown when not visible` (Media,
   Browser, Camera, Monitor and Window only), optional `Wait until loaded before scene change`
-  (shown while shutdown is enabled), `Opacity`, `Transform` (X, Y, Width, Height), `Flip
-  horizontal` and `Flip vertical` toggles (disabled for Solid Color),
+  (shown while shutdown is enabled), `Opacity`, `Transform` (X, Y, Width, Height, `Rotation`),
+  `Flip horizontal` and `Flip vertical` toggles (disabled for Solid Color),
   `Bounds` (Mode, 3×3 Alignment, Width, Height, `Crop to bounds`), `Crop (px)` (Left, Top, Right,
   Bottom), `Scaling filter`, `Fill` (Enabled, Color), `Stroke` (Enabled, Color, Width,
   Alignment), `Corners` (Radius), `Drop Shadow` (Enabled, Color, Offset X, Offset Y, Blur), `Shadows` (list plus `Add shadow`), `Video Filters…`, `Backdrop Filters…`, and type-specific settings
@@ -313,11 +317,13 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 
 ### (10) Canvas selection overlay
 
-- Eight fixed 8 px square handles (four corners, four edge midpoints) on the selected unlocked
-  placement, with hover highlight, directional resize cursors and a move cursor over the body.
-- Handles take priority over placement bodies and other placements. A locked placement selected
-  from the Sources list shows only a selection outline, no handles. Hidden and locked
-  placements are skipped by canvas hit-testing.
+- Eight fixed 8 px square resize handles (four corners, four edge midpoints) and a circular
+  ~10 px rotate handle above the top edge midpoint with a short stem, all positioned on the
+  rotated frame of the selected unlocked placement, with hover highlight, directional resize
+  cursors (nearest of the 8 directions) and a move cursor over the body.
+- Handles (including the rotate handle) take priority over placement bodies and other
+  placements. A locked placement selected from the Sources list shows only a selection outline,
+  no handles. Hidden and locked placements are skipped by canvas hit-testing.
 
 ### (11) Bottom dock
 
@@ -397,7 +403,7 @@ State read by the main window:
 - `scenes[]` (`id`, `name`), active preview/program Scene ids; per-Scene `placements` (stored
   bottom-to-top, listed topmost first) with `visible` and `locked`.
 - `sources[]` (`id`, `name`, `kind`) and per-placement properties: `x`, `y`, `w`, `h`,
-  `flip_horizontal`, `flip_vertical`, `bounds_mode`, bounds alignment and box size, crop edges,
+  `rotation`, `flip_horizontal`, `flip_vertical`, `bounds_mode`, bounds alignment and box size, crop edges,
   `scale_filter`, opacity, fill, stroke, corners, drop shadow, shadows, video filters;
   type-specific fields.
 - Transition kind, duration and Stinger settings; undo/redo availability and step tooltips.

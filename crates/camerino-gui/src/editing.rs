@@ -617,15 +617,69 @@ pub(crate) fn handle_canvas_point(rect: bounds::Rect, handle: ResizeHandle) -> (
     (x, y)
 }
 
+pub(crate) fn local_point_to_screen(
+    rect: bounds::Rect,
+    local_x: f32,
+    local_y: f32,
+    rotation: f32,
+    scale: f64,
+    off_x: f64,
+    off_y: f64,
+) -> (f64, f64) {
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let (x, y) = bounds::rotate_point(local_x, local_y, cx, cy, rotation);
+    (off_x + x as f64 * scale, off_y + y as f64 * scale)
+}
+
 pub(crate) fn handle_screen_point(
     rect: bounds::Rect,
     handle: ResizeHandle,
     scale: f64,
     off_x: f64,
     off_y: f64,
+    rotation: f32,
 ) -> (f64, f64) {
     let (x, y) = handle_canvas_point(rect, handle);
-    (off_x + x as f64 * scale, off_y + y as f64 * scale)
+    local_point_to_screen(rect, x, y, rotation, scale, off_x, off_y)
+}
+
+pub(crate) fn rotate_handle_screen_point(
+    rect: bounds::Rect,
+    scale: f64,
+    off_x: f64,
+    off_y: f64,
+    rotation: f32,
+) -> (f64, f64) {
+    let (lx, ly) = handle_canvas_point(rect, ResizeHandle::Top);
+    let (sx, sy) = local_point_to_screen(rect, lx, ly, rotation, scale, off_x, off_y);
+    let (dx, dy) = bounds::rotate_vector(0.0, -1.0, rotation);
+    (
+        sx + dx as f64 * ROTATE_HANDLE_GAP_PX,
+        sy + dy as f64 * ROTATE_HANDLE_GAP_PX,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn point_hits_handle(
+    rect: bounds::Rect,
+    scale: f64,
+    off_x: f64,
+    off_y: f64,
+    px: f64,
+    py: f64,
+    rotation: f32,
+    handle: CanvasHandle,
+) -> bool {
+    let (hx, hy) = match handle {
+        CanvasHandle::Resize(handle) => {
+            handle_screen_point(rect, handle, scale, off_x, off_y, rotation)
+        }
+        CanvasHandle::Rotate => rotate_handle_screen_point(rect, scale, off_x, off_y, rotation),
+    };
+    let dx = px - hx;
+    let dy = py - hy;
+    dx * dx + dy * dy <= HANDLE_HIT_RADIUS_PX * HANDLE_HIT_RADIUS_PX
 }
 
 pub(crate) fn hit_test_handle(
@@ -635,11 +689,12 @@ pub(crate) fn hit_test_handle(
     off_y: f64,
     px: f64,
     py: f64,
+    rotation: f32,
 ) -> Option<ResizeHandle> {
     let radius = HANDLE_HIT_RADIUS_PX;
     let mut best: Option<(f64, ResizeHandle)> = None;
     for handle in ResizeHandle::ALL {
-        let (hx, hy) = handle_screen_point(rect, handle, scale, off_x, off_y);
+        let (hx, hy) = handle_screen_point(rect, handle, scale, off_x, off_y, rotation);
         let dx = px - hx;
         let dy = py - hy;
         let dist2 = dx * dx + dy * dy;
@@ -660,7 +715,7 @@ pub(crate) fn selected_handle_at(
     off_y: f64,
     px: f64,
     py: f64,
-) -> Option<(String, bounds::Rect, ResizeHandle)> {
+) -> Option<(String, bounds::Rect, f32, CanvasHandle)> {
     let scene_id = app.editor_scene_id();
     let selected = app.selected_source_id.as_ref()?;
     let scene = app.profile.scene(&scene_id)?;
@@ -676,11 +731,28 @@ pub(crate) fn selected_handle_at(
         return None;
     }
     let rect = bounds::placement_box(placement);
-    let handle = hit_test_handle(rect, scale, off_x, off_y, px, py)?;
-    Some((placement.source_id.clone(), rect, handle))
+    let rotation = bounds::normalize_rotation(placement.rotation);
+    let handle = if let Some(handle) = hit_test_handle(rect, scale, off_x, off_y, px, py, rotation)
+    {
+        CanvasHandle::Resize(handle)
+    } else if point_hits_handle(
+        rect,
+        scale,
+        off_x,
+        off_y,
+        px,
+        py,
+        rotation,
+        CanvasHandle::Rotate,
+    ) {
+        CanvasHandle::Rotate
+    } else {
+        return None;
+    };
+    Some((placement.source_id.clone(), rect, rotation, handle))
 }
 
-pub(crate) fn placement_hit_at(app: &App, cx: f64, cy: f64) -> Option<(String, bounds::Rect)> {
+pub(crate) fn placement_hit_at(app: &App, cx: f64, cy: f64) -> Option<(String, bounds::Rect, f32)> {
     let scene_id = app.editor_scene_id();
     let scene = app.profile.scene(&scene_id)?;
     for placement in scene.placements.iter().rev() {
@@ -694,13 +766,12 @@ pub(crate) fn placement_hit_at(app: &App, cx: f64, cy: f64) -> Option<(String, b
         {
             continue;
         }
-        let rect = bounds::placement_box(placement);
-        if cx >= rect.x as f64
-            && cx <= (rect.x + rect.w) as f64
-            && cy >= rect.y as f64
-            && cy <= (rect.y + rect.h) as f64
-        {
-            return Some((placement.source_id.clone(), rect));
+        if bounds::placement_contains(placement, cx as f32, cy as f32) {
+            return Some((
+                placement.source_id.clone(),
+                bounds::placement_box(placement),
+                bounds::normalize_rotation(placement.rotation),
+            ));
         }
     }
     None
@@ -745,12 +816,24 @@ pub(crate) fn effective_resize_handle(
     effective
 }
 
-pub(crate) fn handle_cursor_name(handle: ResizeHandle) -> &'static str {
-    match handle {
-        ResizeHandle::Top | ResizeHandle::Bottom => "ns-resize",
-        ResizeHandle::Left | ResizeHandle::Right => "ew-resize",
-        ResizeHandle::TopLeft | ResizeHandle::BottomRight => "nwse-resize",
-        ResizeHandle::TopRight | ResizeHandle::BottomLeft => "nesw-resize",
+pub(crate) fn handle_cursor_name(handle: ResizeHandle, rotation: f32) -> &'static str {
+    let base = match handle {
+        ResizeHandle::Right => 0.0,
+        ResizeHandle::BottomRight => 45.0,
+        ResizeHandle::Bottom => 90.0,
+        ResizeHandle::BottomLeft => 135.0,
+        ResizeHandle::Left => 180.0,
+        ResizeHandle::TopLeft => 225.0,
+        ResizeHandle::Top => 270.0,
+        ResizeHandle::TopRight => 315.0,
+    };
+    let deg = (base + rotation).rem_euclid(360.0);
+    let octant = ((deg / 45.0).round() as i32).rem_euclid(8);
+    match octant {
+        0 | 4 => "ew-resize",
+        2 | 6 => "ns-resize",
+        1 | 5 => "nwse-resize",
+        _ => "nesw-resize",
     }
 }
 
@@ -779,7 +862,7 @@ pub(crate) fn apply_drag_at(
         shift,
         finalize,
     } = modifiers;
-    let (mode, id, start, orig) = {
+    let (mode, id, start, orig, orig_rotation, start_angle) = {
         let d = drag.borrow();
         if !d.active || !d.dragging || d.mode == DragMode::None {
             return false;
@@ -787,7 +870,14 @@ pub(crate) fn apply_drag_at(
         let Some(id) = d.source_id.clone() else {
             return false;
         };
-        (d.mode, id, d.start_canvas, d.orig)
+        (
+            d.mode,
+            id,
+            d.start_canvas,
+            d.orig,
+            d.orig_rotation,
+            d.start_angle,
+        )
     };
     let mut app = app_rc.borrow_mut();
     if !app.global.preview.enabled || app.engine.transition_active() {
@@ -813,7 +903,7 @@ pub(crate) fn apply_drag_at(
         if let Some(scene) = app.profile.scene(&scene_id) {
             for p in &scene.placements {
                 if p.source_id != id && p.visible && !audio_ids.contains(&p.source_id) {
-                    placements.push(bounds::placement_box(p));
+                    placements.push(bounds::placement_visual_box(p));
                 }
             }
         }
@@ -827,67 +917,117 @@ pub(crate) fn apply_drag_at(
         w: orig.2,
         h: orig.3,
     };
-    let result = match mode {
-        DragMode::Move => {
-            let raw = bounds::Rect {
-                x: orig.0 + dx,
-                y: orig.1 + dy,
-                w: orig.2,
-                h: orig.3,
-            };
-            if snap_enabled {
-                camerino_model::snapping::snap_rect(
-                    raw,
-                    camerino_model::snapping::SnapMode::Move,
-                    (cw as f32, ch as f32),
-                    &placements,
-                    threshold,
-                    snapping_cfg.snap_to_canvas,
-                    snapping_cfg.snap_to_placements,
-                )
-            } else {
-                camerino_model::snapping::SnapResult {
-                    rect: raw,
-                    guides: camerino_model::snapping::SnapGuides::default(),
+    let rotation = bounds::normalize_rotation(orig_rotation);
+    let pivot_x = orig_rect.x + orig_rect.w * 0.5;
+    let pivot_y = orig_rect.y + orig_rect.h * 0.5;
+    let orig_aabb = bounds::rotated_rect_aabb(orig_rect, pivot_x, pivot_y, rotation);
+    let (changed, guides) = if mode == DragMode::Rotate {
+        let current_angle = (cy - pivot_y).atan2(cx - pivot_x).to_degrees();
+        let mut angle = orig_rotation + (current_angle - start_angle);
+        if shift {
+            angle = (angle / ROTATION_SNAP_DEGREES).round() * ROTATION_SNAP_DEGREES;
+        }
+        let angle = bounds::normalize_rotation(angle);
+        let changed = update_placement(&mut app, &id, |p| p.rotation = angle);
+        (changed, camerino_model::snapping::SnapGuides::default())
+    } else {
+        let result = match mode {
+            DragMode::Move => {
+                let raw = bounds::Rect {
+                    x: orig_aabb.x + dx,
+                    y: orig_aabb.y + dy,
+                    w: orig_aabb.w,
+                    h: orig_aabb.h,
+                };
+                if snap_enabled {
+                    camerino_model::snapping::snap_rect(
+                        raw,
+                        camerino_model::snapping::SnapMode::Move,
+                        (cw as f32, ch as f32),
+                        &placements,
+                        threshold,
+                        snapping_cfg.snap_to_canvas,
+                        snapping_cfg.snap_to_placements,
+                    )
+                } else {
+                    camerino_model::snapping::SnapResult {
+                        rect: raw,
+                        guides: camerino_model::snapping::SnapGuides::default(),
+                    }
                 }
             }
-        }
-        DragMode::Resize(handle) => camerino_model::snapping::resize_rect(
-            orig_rect,
-            camerino_model::snapping::ResizeSpec {
-                handle,
-                dx,
-                dy,
-                keep_aspect: shift && handle.is_corner(),
-                finalize,
-            },
-            camerino_model::snapping::SnapContext {
-                canvas: (cw as f32, ch as f32),
-                placements: &placements,
-                threshold,
-                snap_to_canvas: snap_enabled && snapping_cfg.snap_to_canvas,
-                snap_to_placements: snap_enabled && snapping_cfg.snap_to_placements,
-            },
-        ),
-        DragMode::None => unreachable!(),
-    };
-    let changed = match mode {
-        DragMode::Move => update_placement(&mut app, &id, |p| {
-            p.x = result.rect.x;
-            p.y = result.rect.y;
-        }),
-        DragMode::Resize(_) => update_placement(&mut app, &id, |p| {
-            p.x = result.rect.x;
-            p.y = result.rect.y;
-            if p.bounds_mode.is_active() {
-                p.bounds_w = result.rect.w;
-                p.bounds_h = result.rect.h;
-            } else {
-                p.w = result.rect.w;
-                p.h = result.rect.h;
+            DragMode::Resize(handle) => {
+                if rotation == 0.0 {
+                    camerino_model::snapping::resize_rect(
+                        orig_rect,
+                        camerino_model::snapping::ResizeSpec {
+                            handle,
+                            dx,
+                            dy,
+                            keep_aspect: shift && handle.is_corner(),
+                            finalize,
+                        },
+                        camerino_model::snapping::SnapContext {
+                            canvas: (cw as f32, ch as f32),
+                            placements: &placements,
+                            threshold,
+                            snap_to_canvas: snap_enabled && snapping_cfg.snap_to_canvas,
+                            snap_to_placements: snap_enabled && snapping_cfg.snap_to_placements,
+                        },
+                    )
+                } else {
+                    let (local_dx, local_dy) = bounds::rotate_vector(dx, dy, -rotation);
+                    let resized = camerino_model::snapping::resize_rect(
+                        orig_rect,
+                        camerino_model::snapping::ResizeSpec {
+                            handle,
+                            dx: local_dx,
+                            dy: local_dy,
+                            keep_aspect: shift && handle.is_corner(),
+                            finalize,
+                        },
+                        camerino_model::snapping::SnapContext {
+                            canvas: (cw as f32, ch as f32),
+                            placements: &[],
+                            threshold: 0.0,
+                            snap_to_canvas: false,
+                            snap_to_placements: false,
+                        },
+                    );
+                    let anchor = handle.anchor_point(orig_rect);
+                    let adjusted =
+                        bounds::keep_anchor_after_resize(orig_rect, resized.rect, anchor, rotation);
+                    camerino_model::snapping::SnapResult {
+                        rect: adjusted,
+                        guides: resized.guides,
+                    }
+                }
             }
-        }),
-        DragMode::None => false,
+            DragMode::None | DragMode::Rotate => unreachable!(),
+        };
+        let changed = match mode {
+            DragMode::Move => {
+                let applied_x = result.rect.x - orig_aabb.x;
+                let applied_y = result.rect.y - orig_aabb.y;
+                update_placement(&mut app, &id, |p| {
+                    p.x = orig.0 + applied_x;
+                    p.y = orig.1 + applied_y;
+                })
+            }
+            DragMode::Resize(_) => update_placement(&mut app, &id, |p| {
+                p.x = result.rect.x;
+                p.y = result.rect.y;
+                if p.bounds_mode.is_active() {
+                    p.bounds_w = result.rect.w;
+                    p.bounds_h = result.rect.h;
+                } else {
+                    p.w = result.rect.w;
+                    p.h = result.rect.h;
+                }
+            }),
+            _ => false,
+        };
+        (changed, result.guides)
     };
     if changed {
         let profile = app.profile.clone();
@@ -898,6 +1038,6 @@ pub(crate) fn apply_drag_at(
     d.last_canvas = (cx, cy);
     d.last_ctrl = ctrl;
     d.last_shift = shift;
-    d.guides = result.guides;
+    d.guides = guides;
     changed
 }

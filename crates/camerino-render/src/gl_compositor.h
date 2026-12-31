@@ -55,15 +55,25 @@ void camerino_gl_clear(CamerinoGL *gl, float r, float g, float b, float a);
 void camerino_gl_draw_rect(CamerinoGL *gl, CamerinoTarget *target,
                            float x, float y, float w, float h, float radius,
                            float r, float g, float b, float a, float scale);
+void camerino_gl_draw_rect_rotated(CamerinoGL *gl, CamerinoTarget *target,
+                                   float x, float y, float w, float h, float radius,
+                                   float r, float g, float b, float a, float scale,
+                                   float rot_deg, float rot_pivot_x, float rot_pivot_y);
 void camerino_gl_draw_rect_stroke(CamerinoGL *gl, CamerinoTarget *target,
                                   float x, float y, float w, float h, float radius,
                                   float inner, float outer,
                                   float r, float g, float b, float a, float scale);
+void camerino_gl_draw_rect_stroke_rotated(CamerinoGL *gl, CamerinoTarget *target,
+                                          float x, float y, float w, float h, float radius,
+                                          float inner, float outer,
+                                          float r, float g, float b, float a, float scale,
+                                          float rot_deg, float rot_pivot_x, float rot_pivot_y);
 void camerino_gl_draw_shadow(CamerinoGL *gl, CamerinoTarget *target,
                              float x, float y, float w, float h, float radius,
                              int inner, float offset_x, float offset_y,
                              float blur, float spread,
-                             float r, float g, float b, float a, float scale);
+                             float r, float g, float b, float a, float scale,
+                             float rot_deg, float rot_pivot_x, float rot_pivot_y);
 void camerino_gl_draw_texture(CamerinoGL *gl, CamerinoTarget *target,
                               uint32_t texture, float tex_w, float tex_h,
                               float x, float y, float w, float h,
@@ -74,6 +84,13 @@ void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
                                        float x, float y, float w, float h, float corner_radius,
                                        float crop_l, float crop_t, float crop_r, float crop_b,
                                        float opacity, int flags, float scale, int scale_filter);
+void camerino_gl_draw_texture_filtered_rotated(CamerinoGL *gl, CamerinoTarget *target,
+                                               uint32_t texture, float tex_w, float tex_h,
+                                               float x, float y, float w, float h,
+                                               float corner_radius,
+                                               float crop_l, float crop_t, float crop_r, float crop_b,
+                                               float opacity, int flags, float scale, int scale_filter,
+                                               float rot_deg, float rot_pivot_x, float rot_pivot_y);
 void camerino_gl_draw_target(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
                              float x, float y, float w, float h, float opacity, float scale);
 void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,
@@ -85,6 +102,23 @@ void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
                                          float x, float y, float w, float h, float corner_radius,
                                          float crop_l, float crop_t, float crop_r, float crop_b,
                                          float opacity, int flags, float scale, int scale_filter);
+void camerino_gl_draw_target_ex_filtered_rotated(CamerinoGL *gl, CamerinoTarget *target,
+                                                 CamerinoTarget *source,
+                                                 float x, float y, float w, float h,
+                                                 float corner_radius,
+                                                 float crop_l, float crop_t, float crop_r,
+                                                 float crop_b,
+                                                 float opacity, int flags, float scale,
+                                                 int scale_filter,
+                                                 float rot_deg, float rot_pivot_x,
+                                                 float rot_pivot_y);
+void camerino_gl_draw_target_masked(CamerinoGL *gl, CamerinoTarget *target,
+                                    CamerinoTarget *source,
+                                    float x, float y, float w, float h,
+                                    float opacity, int flags, float scale,
+                                    float mask_x, float mask_y, float mask_w, float mask_h,
+                                    float mask_radius, float mask_pivot_x, float mask_pivot_y,
+                                    float mask_rot_deg);
 
 void camerino_gl_filter_normalize(CamerinoGL *gl, CamerinoTarget *dst, uint32_t texture, int flags);
 void camerino_gl_filter_copy_region(CamerinoGL *gl, CamerinoTarget *dst,

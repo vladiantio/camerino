@@ -90,6 +90,12 @@ struct CamerinoGL {
     GLint u_rect_size;
     GLint u_radius;
     GLint u_corner_aa;
+    GLint u_mask_mode;
+    GLint u_mask_pivot;
+    GLint u_mask_rot;
+    GLint u_mask_rect_min;
+    GLint u_mask_rect_size;
+    GLint u_mask_radius;
     GLuint vbo;
     GLuint shape_prog;
     GLint shape_a_pos;
@@ -223,6 +229,12 @@ static int init_shader(CamerinoGL *gl)
         "uniform vec2 u_rect_size;\n"
         "uniform float u_radius;\n"
         "uniform float u_corner_aa;\n"
+        "uniform float u_mask_mode;\n"
+        "uniform vec2 u_mask_pivot;\n"
+        "uniform vec2 u_mask_rot;\n"
+        "uniform vec2 u_mask_rect_min;\n"
+        "uniform vec2 u_mask_rect_size;\n"
+        "uniform float u_mask_radius;\n"
         "uniform float u_swizzle;\n"
         "uniform float u_opacity;\n"
         "uniform float u_premult;\n"
@@ -310,7 +322,17 @@ static int init_shader(CamerinoGL *gl)
         "  }\n"
         "  c.rgb = mix(c.rgb, c.bgr, u_swizzle);\n"
         "  float cov = 1.0;\n"
-        "  if (u_radius > 0.0) {\n"
+        "  if (u_mask_mode > 0.5) {\n"
+        "    vec2 dm = v_canvas - u_mask_pivot;\n"
+        "    vec2 pm = u_mask_pivot + vec2(dm.x * u_mask_rot.x + dm.y * u_mask_rot.y,\n"
+        "                                  -dm.x * u_mask_rot.y + dm.y * u_mask_rot.x);\n"
+        "    vec2 half_size = u_mask_rect_size * 0.5;\n"
+        "    vec2 center = u_mask_rect_min + half_size;\n"
+        "    float mr = clamp(u_mask_radius, 0.0, min(half_size.x, half_size.y));\n"
+        "    vec2 q = abs(pm - center) - (half_size - vec2(mr));\n"
+        "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - mr;\n"
+        "    cov = 1.0 - smoothstep(-u_corner_aa, u_corner_aa, d);\n"
+        "  } else if (u_radius > 0.0) {\n"
         "    vec2 half_size = u_rect_size * 0.5;\n"
         "    vec2 center = u_rect_min + half_size;\n"
         "    float r = min(u_radius, min(half_size.x, half_size.y));\n"
@@ -365,6 +387,12 @@ static int init_shader(CamerinoGL *gl)
     gl->u_rect_size = glGetUniformLocation(gl->prog, "u_rect_size");
     gl->u_radius = glGetUniformLocation(gl->prog, "u_radius");
     gl->u_corner_aa = glGetUniformLocation(gl->prog, "u_corner_aa");
+    gl->u_mask_mode = glGetUniformLocation(gl->prog, "u_mask_mode");
+    gl->u_mask_pivot = glGetUniformLocation(gl->prog, "u_mask_pivot");
+    gl->u_mask_rot = glGetUniformLocation(gl->prog, "u_mask_rot");
+    gl->u_mask_rect_min = glGetUniformLocation(gl->prog, "u_mask_rect_min");
+    gl->u_mask_rect_size = glGetUniformLocation(gl->prog, "u_mask_rect_size");
+    gl->u_mask_radius = glGetUniformLocation(gl->prog, "u_mask_radius");
     glGenBuffers(1, &gl->vbo);
     return 1;
 }
@@ -1141,12 +1169,43 @@ void camerino_gl_clear(CamerinoGL *gl, float r, float g, float b, float a)
     glClear(GL_COLOR_BUFFER_BIT);
 }
 
+static void rotation_cos_sin(float deg, float *c, float *s)
+{
+    if (!isfinite(deg) || deg == 0.0f) {
+        *c = 1.0f;
+        *s = 0.0f;
+        return;
+    }
+    float rad = deg * 0.017453292519943295f;
+    *c = cosf(rad);
+    *s = sinf(rad);
+}
+
+static void rotate_canvas_point(float x, float y, float px, float py,
+                                float c, float s, float *ox, float *oy)
+{
+    if ((c == 1.0f && s == 0.0f) || !isfinite(px) || !isfinite(py) ||
+        !isfinite(x) || !isfinite(y)) {
+        *ox = x;
+        *oy = y;
+        return;
+    }
+    float dx = x - px;
+    float dy = y - py;
+    *ox = px + dx * c - dy * s;
+    *oy = py + dx * s + dy * c;
+}
+
 static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
                       uint32_t texture, float tex_w, float tex_h,
                       float x, float y, float w, float h, float corner_radius,
                       float crop_l, float crop_t, float crop_r, float crop_b,
                       float opacity, float swizzle, float premult, float opaque, int flip,
-                      int copy, int mirror_h, int mirror_v, float scale, int scale_filter)
+                      int copy, int mirror_h, int mirror_v, float scale, int scale_filter,
+                      float rot_deg, float rot_pivot_x, float rot_pivot_y,
+                      int mask_mode, float mask_x, float mask_y, float mask_w, float mask_h,
+                      float mask_radius, float mask_rot_deg,
+                      float mask_pivot_x, float mask_pivot_y)
 {
     if (!target || target->w <= 0 || target->h <= 0)
         return;
@@ -1155,14 +1214,6 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     float radius = (isfinite(corner_radius) && corner_radius > 0.0f) ? corner_radius : 0.0f;
     float tw = (float)target->w;
     float th = (float)target->h;
-    float dx0 = x * scale;
-    float dy0 = y * scale;
-    float dx1 = (x + w) * scale;
-    float dy1 = (y + h) * scale;
-    float nx0 = dx0 / tw * 2.0f - 1.0f;
-    float nx1 = dx1 / tw * 2.0f - 1.0f;
-    float ny0 = 1.0f - dy0 / th * 2.0f;
-    float ny1 = 1.0f - dy1 / th * 2.0f;
 
     float sx0 = crop_l;
     float sy0 = crop_t;
@@ -1199,12 +1250,25 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
         v_bot = tmp;
     }
 
-    float verts[24] = {
-        nx0, ny0, u0, v_top, x, y,
-        nx1, ny0, u1, v_top, x + w, y,
-        nx0, ny1, u0, v_bot, x, y + h,
-        nx1, ny1, u1, v_bot, x + w, y + h,
-    };
+    float px[4] = {x, x + w, x, x + w};
+    float py[4] = {y, y, y + h, y + h};
+    float uu[4] = {u0, u1, u0, u1};
+    float vv[4] = {v_top, v_top, v_bot, v_bot};
+    float rc, rs;
+    rotation_cos_sin(rot_deg, &rc, &rs);
+    float verts[24];
+    for (int i = 0; i < 4; i++) {
+        float rx, ry;
+        rotate_canvas_point(px[i], py[i], rot_pivot_x, rot_pivot_y, rc, rs, &rx, &ry);
+        float sx = rx * scale;
+        float sy = ry * scale;
+        verts[i * 6 + 0] = sx / tw * 2.0f - 1.0f;
+        verts[i * 6 + 1] = 1.0f - sy / th * 2.0f;
+        verts[i * 6 + 2] = uu[i];
+        verts[i * 6 + 3] = vv[i];
+        verts[i * 6 + 4] = px[i];
+        verts[i * 6 + 5] = py[i];
+    }
 
     glUseProgram(gl->prog);
     glBindBuffer(GL_ARRAY_BUFFER, gl->vbo);
@@ -1233,6 +1297,14 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     glUniform2f(gl->u_rect_size, w, h);
     glUniform1f(gl->u_radius, radius);
     glUniform1f(gl->u_corner_aa, 0.5f / (scale > 0.0f ? scale : 1.0f));
+    float mc, ms;
+    rotation_cos_sin(mask_rot_deg, &mc, &ms);
+    glUniform1f(gl->u_mask_mode, mask_mode ? 1.0f : 0.0f);
+    glUniform2f(gl->u_mask_pivot, mask_pivot_x, mask_pivot_y);
+    glUniform2f(gl->u_mask_rot, mc, ms);
+    glUniform2f(gl->u_mask_rect_min, mask_x, mask_y);
+    glUniform2f(gl->u_mask_rect_size, mask_w, mask_h);
+    glUniform1f(gl->u_mask_radius, mask_radius);
     glUniform1f(gl->u_swizzle, swizzle);
     glUniform1f(gl->u_opacity, opacity);
     glUniform1f(gl->u_premult, premult);
@@ -1254,11 +1326,13 @@ static void draw_quad(CamerinoGL *gl, CamerinoTarget *target,
     glDisable(GL_BLEND);
 }
 
-void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
-                                       uint32_t texture, float tex_w, float tex_h,
-                                       float x, float y, float w, float h, float corner_radius,
-                                       float crop_l, float crop_t, float crop_r, float crop_b,
-                                       float opacity, int flags, float scale, int scale_filter)
+void camerino_gl_draw_texture_filtered_rotated(CamerinoGL *gl, CamerinoTarget *target,
+                                               uint32_t texture, float tex_w, float tex_h,
+                                               float x, float y, float w, float h,
+                                               float corner_radius,
+                                               float crop_l, float crop_t, float crop_r, float crop_b,
+                                               float opacity, int flags, float scale, int scale_filter,
+                                               float rot_deg, float rot_pivot_x, float rot_pivot_y)
 {
     (void)gl;
     draw_quad(gl, target, texture, tex_w, tex_h, x, y, w, h, corner_radius,
@@ -1271,13 +1345,29 @@ void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
               (flags & CAM_FLAG_COPY) ? 1 : 0,
               (flags & CAM_FLAG_MIRROR_H) ? 1 : 0,
               (flags & CAM_FLAG_MIRROR_V) ? 1 : 0,
-              scale, scale_filter);
+              scale, scale_filter,
+              rot_deg, rot_pivot_x, rot_pivot_y,
+              0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+void camerino_gl_draw_texture_filtered(CamerinoGL *gl, CamerinoTarget *target,
+                                       uint32_t texture, float tex_w, float tex_h,
+                                       float x, float y, float w, float h, float corner_radius,
+                                       float crop_l, float crop_t, float crop_r, float crop_b,
+                                       float opacity, int flags, float scale, int scale_filter)
+{
+    camerino_gl_draw_texture_filtered_rotated(gl, target, texture, tex_w, tex_h,
+                                              x, y, w, h, corner_radius,
+                                              crop_l, crop_t, crop_r, crop_b,
+                                              opacity, flags, scale, scale_filter,
+                                              0.0f, 0.0f, 0.0f);
 }
 
 static void draw_shape(CamerinoGL *gl, CamerinoTarget *target,
                        float x, float y, float w, float h, float radius,
                        float inner, float outer, int hollow,
-                       float r, float g, float b, float a, float scale)
+                       float r, float g, float b, float a, float scale,
+                       float rot_deg, float rot_pivot_x, float rot_pivot_y)
 {
     if (!gl || !gl->shape_prog || !target || target->w <= 0 || target->h <= 0)
         return;
@@ -1297,21 +1387,19 @@ static void draw_shape(CamerinoGL *gl, CamerinoTarget *target,
     float qh = h + expand * 2.0f;
     float tw = (float)target->w;
     float th = (float)target->h;
-    float dx0 = qx * scale;
-    float dy0 = qy * scale;
-    float dx1 = (qx + qw) * scale;
-    float dy1 = (qy + qh) * scale;
-    float nx0 = dx0 / tw * 2.0f - 1.0f;
-    float nx1 = dx1 / tw * 2.0f - 1.0f;
-    float ny0 = 1.0f - dy0 / th * 2.0f;
-    float ny1 = 1.0f - dy1 / th * 2.0f;
-
-    float verts[16] = {
-        nx0, ny0, qx, qy,
-        nx1, ny0, qx + qw, qy,
-        nx0, ny1, qx, qy + qh,
-        nx1, ny1, qx + qw, qy + qh,
-    };
+    float px[4] = {qx, qx + qw, qx, qx + qw};
+    float py[4] = {qy, qy, qy + qh, qy + qh};
+    float rc, rs;
+    rotation_cos_sin(rot_deg, &rc, &rs);
+    float verts[16];
+    for (int i = 0; i < 4; i++) {
+        float rx, ry;
+        rotate_canvas_point(px[i], py[i], rot_pivot_x, rot_pivot_y, rc, rs, &rx, &ry);
+        verts[i * 4 + 0] = rx * scale / tw * 2.0f - 1.0f;
+        verts[i * 4 + 1] = 1.0f - ry * scale / th * 2.0f;
+        verts[i * 4 + 2] = px[i];
+        verts[i * 4 + 3] = py[i];
+    }
 
     glUseProgram(gl->shape_prog);
     glBindBuffer(GL_ARRAY_BUFFER, gl->vbo);
@@ -1339,11 +1427,31 @@ static void draw_shape(CamerinoGL *gl, CamerinoTarget *target,
     glDisable(GL_BLEND);
 }
 
+void camerino_gl_draw_rect_rotated(CamerinoGL *gl, CamerinoTarget *target,
+                                   float x, float y, float w, float h, float radius,
+                                   float r, float g, float b, float a, float scale,
+                                   float rot_deg, float rot_pivot_x, float rot_pivot_y)
+{
+    draw_shape(gl, target, x, y, w, h, radius, 0.0f, 0.0f, 0, r, g, b, a, scale,
+               rot_deg, rot_pivot_x, rot_pivot_y);
+}
+
 void camerino_gl_draw_rect(CamerinoGL *gl, CamerinoTarget *target,
                            float x, float y, float w, float h, float radius,
                            float r, float g, float b, float a, float scale)
 {
-    draw_shape(gl, target, x, y, w, h, radius, 0.0f, 0.0f, 0, r, g, b, a, scale);
+    camerino_gl_draw_rect_rotated(gl, target, x, y, w, h, radius, r, g, b, a, scale,
+                                  0.0f, 0.0f, 0.0f);
+}
+
+void camerino_gl_draw_rect_stroke_rotated(CamerinoGL *gl, CamerinoTarget *target,
+                                          float x, float y, float w, float h, float radius,
+                                          float inner, float outer,
+                                          float r, float g, float b, float a, float scale,
+                                          float rot_deg, float rot_pivot_x, float rot_pivot_y)
+{
+    draw_shape(gl, target, x, y, w, h, radius, inner, outer, 1, r, g, b, a, scale,
+               rot_deg, rot_pivot_x, rot_pivot_y);
 }
 
 void camerino_gl_draw_rect_stroke(CamerinoGL *gl, CamerinoTarget *target,
@@ -1351,14 +1459,16 @@ void camerino_gl_draw_rect_stroke(CamerinoGL *gl, CamerinoTarget *target,
                                   float inner, float outer,
                                   float r, float g, float b, float a, float scale)
 {
-    draw_shape(gl, target, x, y, w, h, radius, inner, outer, 1, r, g, b, a, scale);
+    camerino_gl_draw_rect_stroke_rotated(gl, target, x, y, w, h, radius, inner, outer,
+                                         r, g, b, a, scale, 0.0f, 0.0f, 0.0f);
 }
 
 void camerino_gl_draw_shadow(CamerinoGL *gl, CamerinoTarget *target,
                              float x, float y, float w, float h, float radius,
                              int inner, float offset_x, float offset_y,
                              float blur, float spread,
-                             float r, float g, float b, float a, float scale)
+                             float r, float g, float b, float a, float scale,
+                             float rot_deg, float rot_pivot_x, float rot_pivot_y)
 {
     if (!gl || !gl->shadow_prog || !target || target->w <= 0 || target->h <= 0)
         return;
@@ -1407,21 +1517,19 @@ void camerino_gl_draw_shadow(CamerinoGL *gl, CamerinoTarget *target,
     }
     float tw = (float)target->w;
     float th = (float)target->h;
-    float dx0 = qx * scale;
-    float dy0 = qy * scale;
-    float dx1 = (qx + qw) * scale;
-    float dy1 = (qy + qh) * scale;
-    float nx0 = dx0 / tw * 2.0f - 1.0f;
-    float nx1 = dx1 / tw * 2.0f - 1.0f;
-    float ny0 = 1.0f - dy0 / th * 2.0f;
-    float ny1 = 1.0f - dy1 / th * 2.0f;
-
-    float verts[16] = {
-        nx0, ny0, qx, qy,
-        nx1, ny0, qx + qw, qy,
-        nx0, ny1, qx, qy + qh,
-        nx1, ny1, qx + qw, qy + qh,
-    };
+    float px[4] = {qx, qx + qw, qx, qx + qw};
+    float py[4] = {qy, qy, qy + qh, qy + qh};
+    float rc, rs;
+    rotation_cos_sin(rot_deg, &rc, &rs);
+    float verts[16];
+    for (int i = 0; i < 4; i++) {
+        float rx, ry;
+        rotate_canvas_point(px[i], py[i], rot_pivot_x, rot_pivot_y, rc, rs, &rx, &ry);
+        verts[i * 4 + 0] = rx * scale / tw * 2.0f - 1.0f;
+        verts[i * 4 + 1] = 1.0f - ry * scale / th * 2.0f;
+        verts[i * 4 + 2] = px[i];
+        verts[i * 4 + 3] = py[i];
+    }
 
     glUseProgram(gl->shadow_prog);
     glBindBuffer(GL_ARRAY_BUFFER, gl->vbo);
@@ -1468,14 +1576,21 @@ void camerino_gl_draw_target(CamerinoGL *gl, CamerinoTarget *target, CamerinoTar
         return;
     draw_quad(gl, target, source->tex, (float)source->w, (float)source->h,
               x, y, w, h, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, opacity,
-              0.0f, 0.0f, 1.0f, 1, 0, 0, 0, scale, CAM_SCALE_BILINEAR);
+              0.0f, 0.0f, 1.0f, 1, 0, 0, 0, scale, CAM_SCALE_BILINEAR,
+              0.0f, 0.0f, 0.0f,
+              0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
-                                         CamerinoTarget *source,
-                                         float x, float y, float w, float h, float corner_radius,
-                                         float crop_l, float crop_t, float crop_r, float crop_b,
-                                         float opacity, int flags, float scale, int scale_filter)
+void camerino_gl_draw_target_ex_filtered_rotated(CamerinoGL *gl, CamerinoTarget *target,
+                                                 CamerinoTarget *source,
+                                                 float x, float y, float w, float h,
+                                                 float corner_radius,
+                                                 float crop_l, float crop_t, float crop_r,
+                                                 float crop_b,
+                                                 float opacity, int flags, float scale,
+                                                 int scale_filter,
+                                                 float rot_deg, float rot_pivot_x,
+                                                 float rot_pivot_y)
 {
     if (!source)
         return;
@@ -1488,7 +1603,45 @@ void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
               (flags & CAM_FLAG_COPY) ? 1 : 0,
               (flags & CAM_FLAG_MIRROR_H) ? 1 : 0,
               (flags & CAM_FLAG_MIRROR_V) ? 1 : 0,
-              scale, scale_filter);
+              scale, scale_filter,
+              rot_deg, rot_pivot_x, rot_pivot_y,
+              0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+void camerino_gl_draw_target_ex_filtered(CamerinoGL *gl, CamerinoTarget *target,
+                                         CamerinoTarget *source,
+                                         float x, float y, float w, float h, float corner_radius,
+                                         float crop_l, float crop_t, float crop_r, float crop_b,
+                                         float opacity, int flags, float scale, int scale_filter)
+{
+    camerino_gl_draw_target_ex_filtered_rotated(
+        gl, target, source, x, y, w, h, corner_radius, crop_l, crop_t, crop_r, crop_b,
+        opacity, flags, scale, scale_filter, 0.0f, 0.0f, 0.0f);
+}
+
+void camerino_gl_draw_target_masked(CamerinoGL *gl, CamerinoTarget *target,
+                                    CamerinoTarget *source,
+                                    float x, float y, float w, float h,
+                                    float opacity, int flags, float scale,
+                                    float mask_x, float mask_y, float mask_w, float mask_h,
+                                    float mask_radius, float mask_pivot_x, float mask_pivot_y,
+                                    float mask_rot_deg)
+{
+    if (!source)
+        return;
+    draw_quad(gl, target, source->tex, (float)source->w, (float)source->h,
+              x, y, w, h, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, opacity,
+              (flags & CAM_FLAG_SWIZZLE) ? 1.0f : 0.0f,
+              (flags & CAM_FLAG_PREMULT) ? 1.0f : 0.0f,
+              (flags & CAM_FLAG_OPAQUE) ? 1.0f : 0.0f,
+              (flags & CAM_FLAG_FLIP) ? 1 : 0,
+              (flags & CAM_FLAG_COPY) ? 1 : 0,
+              (flags & CAM_FLAG_MIRROR_H) ? 1 : 0,
+              (flags & CAM_FLAG_MIRROR_V) ? 1 : 0,
+              scale, CAM_SCALE_BILINEAR,
+              0.0f, 0.0f, 0.0f,
+              1, mask_x, mask_y, mask_w, mask_h, mask_radius, mask_rot_deg,
+              mask_pivot_x, mask_pivot_y);
 }
 
 void camerino_gl_draw_target_ex(CamerinoGL *gl, CamerinoTarget *target, CamerinoTarget *source,

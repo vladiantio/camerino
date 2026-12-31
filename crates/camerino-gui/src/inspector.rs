@@ -503,6 +503,32 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
             });
         }
     }
+    let rotation_spin = spin_new(-180.0, 180.0, 1.0, 2);
+    rotation_spin.set_value(placement.rotation as f64);
+    rotation_spin.set_tooltip_text(Some("Degrees, clockwise"));
+    attach_row(&grid, 4, "Rotation", &rotation_spin);
+    break_coalesce_on_focus_leave(&rotation_spin, app_rc);
+    {
+        let app_rc = app_rc.clone();
+        let id = id.clone();
+        let syncing = Cell::new(false);
+        rotation_spin.connect_value_changed(move |s| {
+            if syncing.get() {
+                return;
+            }
+            let raw = s.value() as f32;
+            let value = bounds::normalize_rotation(raw);
+            let mut app = app_rc.borrow_mut();
+            update_placement(&mut app, &id, |p| p.rotation = value);
+            let key = format!("rotation:{}:{id}", app.editor_scene_id());
+            app.apply_live("Rotate Source", Some(&key));
+            if (raw - value).abs() > 1e-4 {
+                syncing.set(true);
+                s.set_value(value as f64);
+                syncing.set(false);
+            }
+        });
+    }
     ui.inspector_box.append(&grid);
 
     // Flip toggles
