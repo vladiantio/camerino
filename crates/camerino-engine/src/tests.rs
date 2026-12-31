@@ -254,6 +254,369 @@ fn shutdown_when_not_visible_destroys_and_recreates_capture_runtime() {
     );
 }
 
+fn wait_scene_profile(studio_mode: bool) -> Profile {
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    profile.studio_mode = studio_mode;
+    let bg_kind = SourceKind::SolidColor {
+        color: "#112233".into(),
+    };
+    let cam_kind = SourceKind::Camera {
+        node_id: 1,
+        node_name: "fake-camera".into(),
+        format: None,
+        controls: Default::default(),
+        background_removal: BackgroundRemovalConfig::default(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("bg", "BG", bg_kind.clone()));
+    let mut camera = SourceConfig::new("cam", "Camera", cam_kind.clone());
+    camera.shutdown_when_not_visible = true;
+    camera.wait_until_loaded = true;
+    profile.sources.push(camera);
+    profile.scenes[0]
+        .placements
+        .push(SourcePlacement::new("bg", &bg_kind, 160, 90));
+    let mut camera_scene = SceneConfig::new("scene-2", "Camera");
+    camera_scene
+        .placements
+        .push(SourcePlacement::new("cam", &cam_kind, 160, 90));
+    profile.scenes.push(camera_scene);
+    profile
+}
+
+#[test]
+fn wait_until_loaded_holds_scene_change_until_preloaded_source_has_frame() {
+    let _gl_guard = gl_test_lock();
+    let profile = wait_scene_profile(false);
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        Arc::new(ManualClock::new(Instant::now())),
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture.clone(),
+    ) else {
+        return;
+    };
+    engine.set_preview_active(true);
+    let now = Instant::now();
+    let name = engine.scene_change("scene-2", true).unwrap();
+    assert_eq!(name, "Camera");
+    assert_eq!(engine.pending_scene_id(), Some("scene-2"));
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert_eq!(engine.preview_scene_id, "scene-1");
+    assert_eq!(capture.starts(), 1, "pending target source preloads");
+    engine.tick(now + Duration::from_millis(16));
+    assert_eq!(engine.pending_scene_id(), Some("scene-2"));
+
+    capture.emit_rgba_frame(4, 4, [0, 255, 0, 255]);
+    engine.tick(now + Duration::from_millis(32));
+    assert!(!engine.scene_change_pending());
+    assert_eq!(engine.program_scene_id, "scene-2");
+    assert_eq!(engine.preview_scene_id, "scene-2");
+    assert!(engine.sources.contains_key("cam"));
+
+    engine.cut_to("scene-1");
+    assert!(!engine.sources.contains_key("cam"));
+    assert_eq!(capture.stops(), 1);
+
+    // Requesting the current Scene while another target is pending cancels
+    // the wait and shuts down what was only preloaded for that target.
+    engine.scene_change("scene-2", true).unwrap();
+    assert_eq!(engine.pending_scene_id(), Some("scene-2"));
+    assert_eq!(capture.starts(), 2);
+    engine.scene_change("scene-1", true).unwrap();
+    assert!(!engine.scene_change_pending());
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert_eq!(capture.stops(), 2);
+    assert!(!engine.sources.contains_key("cam"));
+}
+
+#[test]
+fn wait_until_loaded_scene_selection_runs_selected_transition_after_preload() {
+    let _gl_guard = gl_test_lock();
+    let profile = wait_scene_profile(false);
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        Arc::new(ManualClock::new(Instant::now())),
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture.clone(),
+    ) else {
+        return;
+    };
+    engine.set_preview_active(true);
+    engine.select_scene_preview("scene-2").unwrap();
+    assert_eq!(engine.pending_scene_id(), Some("scene-2"));
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert_eq!(capture.starts(), 1);
+    capture.emit_rgba_frame(4, 4, [0, 255, 0, 255]);
+    let now = Instant::now();
+    engine.tick(now);
+    assert!(!engine.scene_change_pending());
+    assert!(engine.transition_active());
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert_eq!(engine.preview_scene_id, "scene-2");
+    let started = engine.transition.as_ref().unwrap().started;
+    engine.tick(started + Duration::from_millis(301));
+    assert!(!engine.transition_active());
+    assert_eq!(engine.program_scene_id, "scene-2");
+    assert_eq!(engine.preview_scene_id, "scene-2");
+    assert!(engine.sources.contains_key("cam"));
+}
+
+#[test]
+fn wait_until_loaded_blocks_studio_take_cut_and_applies_preview_when_ready() {
+    let _gl_guard = gl_test_lock();
+    let profile = wait_scene_profile(true);
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        Arc::new(ManualClock::new(Instant::now())),
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture.clone(),
+    ) else {
+        return;
+    };
+    engine.set_preview_active(true);
+    engine.select_scene_preview("scene-2").unwrap();
+    assert_eq!(engine.pending_scene_id(), Some("scene-2"));
+    assert_eq!(engine.preview_scene_id, "scene-1");
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert_eq!(capture.starts(), 1);
+    assert!(engine.take_transition().unwrap_err().contains("pending"));
+    assert!(engine.cut_to_preview().unwrap_err().contains("pending"));
+
+    capture.emit_rgba_frame(4, 4, [0, 255, 0, 255]);
+    engine.tick(Instant::now() + Duration::from_millis(16));
+    assert!(!engine.scene_change_pending());
+    assert_eq!(engine.preview_scene_id, "scene-2");
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert!(!engine.transition_active());
+    assert!(engine.sources.contains_key("cam"));
+}
+
+#[test]
+fn wait_until_loaded_rejects_unconfigured_sources_and_cancels_failed_media() {
+    let _gl_guard = gl_test_lock();
+    let mut profile = Profile::default();
+    profile.canvas.width = 160;
+    profile.canvas.height = 90;
+    profile.canvas.fps = 30;
+    profile.studio_mode = false;
+    let bg_kind = SourceKind::SolidColor {
+        color: "#112233".into(),
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("bg", "BG", bg_kind.clone()));
+    profile.scenes[0]
+        .placements
+        .push(SourcePlacement::new("bg", &bg_kind, 160, 90));
+    let empty_cam_kind = SourceKind::Camera {
+        node_id: 0,
+        node_name: String::new(),
+        format: None,
+        controls: Default::default(),
+        background_removal: BackgroundRemovalConfig::default(),
+    };
+    let mut empty_cam = SourceConfig::new("empty-cam", "Empty Camera", empty_cam_kind.clone());
+    empty_cam.shutdown_when_not_visible = true;
+    empty_cam.wait_until_loaded = true;
+    profile.sources.push(empty_cam);
+    let mut empty_scene = SceneConfig::new("scene-empty", "Empty Camera");
+    empty_scene
+        .placements
+        .push(SourcePlacement::new("empty-cam", &empty_cam_kind, 160, 90));
+    profile.scenes.push(empty_scene);
+
+    let missing_kind = SourceKind::Media {
+        path: "/tmp/definitely-missing-camerino-clip.mp4".into(),
+        loop_playback: true,
+    };
+    let mut missing = SourceConfig::new("missing", "Missing Media", missing_kind.clone());
+    missing.shutdown_when_not_visible = true;
+    missing.wait_until_loaded = true;
+    profile.sources.push(missing);
+    let mut missing_scene = SceneConfig::new("scene-missing", "Missing Media");
+    missing_scene
+        .placements
+        .push(SourcePlacement::new("missing", &missing_kind, 160, 90));
+    profile.scenes.push(missing_scene);
+
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        Arc::new(ManualClock::new(Instant::now())),
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture.clone(),
+    ) else {
+        return;
+    };
+    engine.set_preview_active(true);
+    let err = engine.scene_change("scene-empty", true).unwrap_err();
+    assert!(err.contains("no camera selected"), "{err}");
+    assert!(!engine.scene_change_pending());
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert_eq!(capture.starts(), 0);
+
+    engine.scene_change("scene-missing", true).unwrap();
+    assert_eq!(engine.pending_scene_id(), Some("scene-missing"));
+    engine.tick(Instant::now() + Duration::from_millis(16));
+    assert!(!engine.scene_change_pending());
+    assert_eq!(engine.program_scene_id, "scene-1");
+    assert!(!engine.sources.contains_key("missing"));
+    assert!(engine.events.iter().any(|event| matches!(
+        event,
+        EngineEvent::Error(message)
+            if message.contains("Scene change to 'Missing Media' cancelled")
+    )));
+}
+
+#[test]
+fn wait_until_loaded_preloads_media_at_first_frame_and_resumes_after_switch() {
+    let _gl_guard = gl_test_lock();
+    let dir = std::env::temp_dir().join(format!("camerino-wait-media-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("clip.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=30",
+            "-t",
+            "2",
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "5",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&path)
+        .status();
+    if !status.map(|s| s.success()).unwrap_or(false) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let mut profile = Profile::default();
+    profile.canvas.width = 64;
+    profile.canvas.height = 64;
+    profile.canvas.fps = 30;
+    profile.studio_mode = false;
+    let bg_kind = SourceKind::SolidColor {
+        color: "#112233".into(),
+    };
+    let media_kind = SourceKind::Media {
+        path: path.to_string_lossy().into_owned(),
+        loop_playback: true,
+    };
+    profile
+        .sources
+        .push(SourceConfig::new("bg", "BG", bg_kind.clone()));
+    let mut media = SourceConfig::new("clip", "Clip", media_kind.clone());
+    media.shutdown_when_not_visible = true;
+    media.wait_until_loaded = true;
+    profile.sources.push(media);
+    profile
+        .audio_channels
+        .push(camerino_model::config::AudioChannelConfig::new(
+            "audio-clip".into(),
+            "Clip".into(),
+            camerino_model::config::AudioChannelKind::Media,
+            None,
+            Some("clip".into()),
+        ));
+    profile.scenes[0]
+        .placements
+        .push(SourcePlacement::new("bg", &bg_kind, 64, 64));
+    let mut clip_scene = SceneConfig::new("scene-2", "Clip");
+    clip_scene
+        .placements
+        .push(SourcePlacement::new("clip", &media_kind, 64, 64));
+    profile.scenes.push(clip_scene);
+
+    let capture = Arc::new(camerino_testkit::FakeCaptureBackend::new());
+    let Ok(mut engine) = Engine::new_with_deps(
+        profile,
+        PreviewConfig::default(),
+        Arc::new(ManualClock::new(Instant::now())),
+        Box::new(camerino_testkit::FakeOutputBackend::new()),
+        capture,
+    ) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    engine.set_preview_active(true);
+    engine.scene_change("scene-2", true).unwrap();
+    assert_eq!(engine.pending_scene_id(), Some("scene-2"));
+    let media_playing = |engine: &Engine| {
+        engine
+            .sources
+            .get("clip")
+            .and_then(|rt| rt.media.as_ref())
+            .map(|media| media.is_playing())
+    };
+    assert_eq!(media_playing(&engine), Some(false));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine
+        .sources
+        .get("clip")
+        .and_then(|rt| rt.media.as_ref())
+        .map(|media| media.latest_generation())
+        .unwrap_or(0)
+        == 0
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(media_playing(&engine), Some(false));
+    assert_eq!(engine.pending_scene_id(), Some("scene-2"));
+
+    engine.tick(Instant::now());
+    assert!(!engine.scene_change_pending());
+    assert_eq!(engine.program_scene_id, "scene-2");
+    assert_eq!(media_playing(&engine), Some(true));
+
+    // A user-paused Media stays paused after being preloaded and shown again.
+    engine.media_pause("clip");
+    engine.cut_to("scene-1");
+    assert!(!engine.sources.contains_key("clip"));
+    engine.scene_change("scene-2", true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine
+        .sources
+        .get("clip")
+        .and_then(|rt| rt.media.as_ref())
+        .map(|media| media.latest_generation())
+        .unwrap_or(0)
+        == 0
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    engine.tick(Instant::now());
+    assert_eq!(engine.program_scene_id, "scene-2");
+    assert_eq!(engine.media_is_playing("clip"), Some(false));
+    engine.media_resume("clip");
+    assert_eq!(engine.media_is_playing("clip"), Some(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn dmabuf_export_roundtrip_preserves_orientation() {
     let _gl_guard = gl_test_lock();

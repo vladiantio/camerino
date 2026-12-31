@@ -115,6 +115,27 @@ struct ActiveTransition {
     started: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingSceneAction {
+    SceneChange { cut: bool },
+    SelectPreview,
+    TakeTransition,
+    CutToPreview,
+}
+
+struct PendingSceneChange {
+    target_scene: String,
+    action: PendingSceneAction,
+    wait_sources: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SourceLoadStatus {
+    Ready,
+    Pending,
+    Failed(String),
+}
+
 impl ActiveTransition {
     pub(crate) fn elapsed_ms(&self, now: Instant) -> u64 {
         now.saturating_duration_since(self.started).as_millis() as u64
@@ -164,6 +185,7 @@ struct BrowserShared {
     width: u32,
     height: u32,
     seq: u64,
+    load_state: u8,
     needed: bool,
     events: Vec<BrowserWebEvent>,
 }
@@ -750,6 +772,7 @@ pub struct Engine {
     pub preview_scene_id: String,
     pub program_scene_id: String,
     transition: Option<ActiveTransition>,
+    pending_scene_change: Option<PendingSceneChange>,
     last_random_kind: Option<String>,
     stinger_texture: u32,
     stinger_tex_w: u32,
@@ -845,6 +868,22 @@ fn preview_box_dims(canvas_w: u32, canvas_h: u32, max_width: u32, max_height: u3
 
 fn web_preview_dims(canvas_w: u32, canvas_h: u32, max: (u32, u32)) -> (u32, u32) {
     preview_box_dims(canvas_w, canvas_h, max.0, max.1)
+}
+
+extern "C" fn browser_load_state_callback(user: *mut c_void, state: c_int) {
+    if user.is_null() {
+        return;
+    }
+    let shared_cell = unsafe { &*(user as *const RefCell<BrowserShared>) };
+    if let Ok(mut gpu) = shared_cell.try_borrow_mut() {
+        gpu.load_state = if state == 1 {
+            1
+        } else if state == 2 {
+            2
+        } else {
+            0
+        };
+    }
 }
 
 extern "C" fn browser_frame_callback(
@@ -1097,6 +1136,16 @@ impl Engine {
         }
     }
 
+    pub fn scene_change_pending(&self) -> bool {
+        self.pending_scene_change.is_some()
+    }
+
+    pub fn pending_scene_id(&self) -> Option<&str> {
+        self.pending_scene_change
+            .as_ref()
+            .map(|pending| pending.target_scene.as_str())
+    }
+
     /// Whether the GUI Preview/Program panes are visible and enabled, so
     /// Sources configured to shut down while hidden can run.
     pub fn set_preview_active(&mut self, active: bool) {
@@ -1128,8 +1177,18 @@ impl Engine {
         self.poll_stream(now);
         self.audio.poll_devices();
         self.check_background_errors();
-        let outputs_active = self.has_active_outputs();
 
+        // Check transition completion and pending Scene changes before
+        // uploading frames so newly activated Sources are ready for the first
+        // rendered Output frame.
+        let transition_done = self.transition.as_ref().is_some_and(|t| t.is_finished(now));
+        if transition_done {
+            self.finish_transition();
+        }
+        self.advance_pending_scene_change();
+        self.update_audio_scene_mix(now);
+
+        let outputs_active = self.has_active_outputs();
         if outputs_active {
             self.gl.make_current();
             if self.upload_pending_frames() {
@@ -1137,14 +1196,6 @@ impl Engine {
             }
             self.update_stinger_texture();
         }
-
-        // Check transition completion.
-        let transition_done = self.transition.as_ref().is_some_and(|t| t.is_finished(now));
-        if transition_done {
-            self.finish_transition();
-        }
-        self.update_audio_scene_mix(now);
-
         if !outputs_active {
             self.program_target_fresh = false;
             return;

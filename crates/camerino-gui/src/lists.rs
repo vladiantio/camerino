@@ -16,17 +16,22 @@ pub(crate) fn source_icon_name(kind: &SourceKind) -> &'static str {
 }
 
 pub(crate) fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
-    let (profile, preview_id, program_id, selected_source_now) = {
+    let (profile, preview_id, program_id, selected_source_now, pending_scene_id) = {
         let app = app_rc.borrow();
         (
             app.profile.clone(),
             app.engine.preview_scene_id.clone(),
             app.engine.program_scene_id.clone(),
             app.selected_source_id.clone(),
+            app.engine.pending_scene_id().map(str::to_string),
         )
     };
     let editor_scene_id = preview_id.clone();
-    let selected_scene = editor_scene_id.clone();
+    // Keep the clicked target selected while its Sources preload instead of
+    // snapping the row selection back to the outgoing Scene.
+    let selected_scene = pending_scene_id
+        .clone()
+        .unwrap_or_else(|| editor_scene_id.clone());
 
     ui.syncing_lists.set(true);
     // Scenes list
@@ -40,6 +45,10 @@ pub(crate) fn rebuild_lists(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         label.set_margin_bottom(6);
         label.set_margin_start(8);
         label.set_margin_end(8);
+        if pending_scene_id.as_deref() == Some(scene.id.as_str()) {
+            label.add_css_class("pending-scene");
+            label.set_tooltip_text(Some("Waiting for sources to load"));
+        }
         row.set_child(Some(&label));
         ui.scenes_list.append(&row);
         scene_ids.push(scene.id.clone());

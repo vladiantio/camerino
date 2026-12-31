@@ -59,7 +59,7 @@ A viewer that does not accept data for about 2 seconds is disconnected and its s
 
 ## HTTP API
 
-State is polled from `GET /api/state` about every 500 ms; mutations are JSON POSTs. The state includes the CLI status fields plus `scenes`, `preview_scene_id`/`program_scene_id`, `profiles`, `audio_channels`, `transition_selected`/`transition_active`, confirmation flags, `auth_required`, `web_error`, `viewer_count`/`max_viewers`, a `revision` counter and recent `events` with ids.
+State is polled from `GET /api/state` about every 500 ms; mutations are JSON POSTs. The state includes the CLI status fields plus `scenes`, `preview_scene_id`/`program_scene_id`, `pending_scene`/`pending_scene_id` (`null` when no Scene change is waiting), `profiles`, `audio_channels`, `transition_selected`/`transition_active`, confirmation flags, `auth_required`, `web_error`, `viewer_count`/`max_viewers`, a `revision` counter and recent `events` with ids. Each entry in `scenes` also has a `pending` flag for the Scene waiting to load; while a Scene change is pending, `POST /api/scene`, `/api/studio/preview`, `/api/studio/take` and `/api/studio/cut` respond immediately with `Scene change pending: <name>` and the operation applies once the target's wait-enabled shut-down Sources are ready (another Scene request supersedes the wait, requesting the current Scene cancels it, and Take/Cut/Studio Mode changes are rejected while pending).
 
 | Endpoint | Purpose |
 |---|---|

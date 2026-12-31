@@ -70,7 +70,18 @@ impl Engine {
         for id in &self.portal_selection_pending {
             ids.insert(id.clone());
         }
+        if let Some(pending) = self.pending_scene_change.as_ref() {
+            for id in &pending.wait_sources {
+                ids.insert(id.clone());
+            }
+        }
         ids
+    }
+
+    pub(crate) fn is_preloading_source(&self, source_id: &str) -> bool {
+        self.pending_scene_change
+            .as_ref()
+            .is_some_and(|pending| pending.wait_sources.iter().any(|id| id == source_id))
     }
 
     fn shutdown_runtimes_out_of_sync(&self) -> bool {
@@ -103,21 +114,35 @@ impl Engine {
             self.program_target_fresh = false;
         }
         let needed = self.active_video_sources();
+        let preloading: HashSet<String> = self
+            .pending_scene_change
+            .as_ref()
+            .map(|pending| pending.wait_sources.iter().cloned().collect())
+            .unwrap_or_default();
         for (id, rt) in self.sources.iter_mut() {
             let active = needed.contains(id);
+            let producing = active || preloading.contains(id);
             // Media decoders stay running while hidden: Media audio is global,
             // and restarting ffmpeg on scene activation adds startup latency and
             // an initial burst of frames. Hidden Media frames are simply not
             // uploaded or composed.
             if let Some(capture) = rt.capture.as_ref() {
-                capture.wanted.store(active, Ordering::Relaxed);
+                capture.wanted.store(producing, Ordering::Relaxed);
             }
             let Some(browser) = rt.browser.as_mut() else {
                 continue;
             };
-            if browser.visible != active {
-                browser.view.set_visible(active);
-                browser.visible = active;
+            if browser.visible != producing {
+                browser.view.set_visible(producing);
+                browser.visible = producing;
+            }
+            let configured_muted = self.profile.source(id).is_some_and(|source| {
+                matches!(source.kind, SourceKind::Browser { muted: true, .. })
+            });
+            let desired_muted = configured_muted || preloading.contains(id);
+            if browser.muted != desired_muted {
+                browser.view.set_muted(desired_muted);
+                browser.muted = desired_muted;
             }
             if browser.shared_needed != browser.visible {
                 let synced = {

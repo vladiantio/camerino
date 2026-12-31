@@ -854,6 +854,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         rev,
         preview_id,
         program_id,
+        pending_scene_id,
         studio,
         transition_active,
         selected_source,
@@ -866,6 +867,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
             app.profile_rev,
             app.engine.preview_scene_id.clone(),
             app.engine.program_scene_id.clone(),
+            app.engine.pending_scene_id().map(str::to_string),
             app.profile.studio_mode,
             app.engine.transition_active(),
             app.selected_source_id.clone(),
@@ -892,6 +894,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     let need_lists = rev_changed
         || preview_id != ui.last_preview_scene
         || program_id != ui.last_program_scene
+        || pending_scene_id != ui.last_pending_scene
         || editor_scene_id != ui.last_editor_scene
         || editor_sources != ui.last_editor_scene_sources
         || studio != ui.last_studio
@@ -916,6 +919,7 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
         ui.last_rev = rev;
         ui.last_preview_scene = preview_id.clone();
         ui.last_program_scene = program_id.clone();
+        ui.last_pending_scene = pending_scene_id.clone();
         ui.last_editor_scene = editor_scene_id.clone();
         ui.last_editor_scene_sources = editor_sources.clone();
         ui.last_studio = studio;
@@ -961,13 +965,18 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     ui.program_pane.set_visible(studio);
     ui.cut_button.set_visible(studio);
     ui.transition_button.set_visible(studio);
-    ui.studio_toggle.set_sensitive(!transition_active);
+    let scene_change_locked = transition_active || pending_scene_id.is_some();
+    ui.studio_toggle.set_sensitive(!scene_change_locked);
+    ui.cut_button.set_sensitive(!scene_change_locked);
+    ui.transition_button.set_sensitive(!scene_change_locked);
     if transition_active != ui.last_transition_active {
         ui.last_transition_active = transition_active;
         ui.editor_overlay.queue_draw();
     }
     let studio_tip = if transition_active {
         "Studio Mode is locked during a transition"
+    } else if pending_scene_id.is_some() {
+        "Studio Mode is locked while a scene change is pending"
     } else {
         "Toggle Preview/Program studio mode"
     };
@@ -1162,6 +1171,19 @@ pub fn tick_ui(app_rc: &Rc<RefCell<App>>, now: Instant) {
     let profile_text = format!("Profile: {profile_name}");
     if ui.profile_label.text() != profile_text {
         ui.profile_label.set_text(&profile_text);
+    }
+    let pending_text = pending_scene_id
+        .as_ref()
+        .and_then(|id| profile_snapshot.scene(id))
+        .map(|scene| format!("Waiting for {}…", scene.name));
+    let pending_visible = pending_text.is_some();
+    if let Some(text) = pending_text {
+        if ui.pending_status.text() != text {
+            ui.pending_status.set_text(&text);
+        }
+    }
+    if ui.pending_status.is_visible() != pending_visible {
+        ui.pending_status.set_visible(pending_visible);
     }
 
     // Render/process metrics (status bar, right side): sampled at 1 Hz only while visible.

@@ -44,6 +44,7 @@ pub type WebAuthCallback = extern "C" fn(
 );
 pub type WebFileChooserCallback =
     extern "C" fn(user: *mut c_void, id: c_int, select_multiple: c_int);
+pub type WebLoadStateCallback = extern "C" fn(user: *mut c_void, state: c_int);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -53,6 +54,7 @@ pub struct WebCallbacks {
     pub script_dialog: Option<WebScriptDialogCallback>,
     pub auth: Option<WebAuthCallback>,
     pub file_chooser: Option<WebFileChooserCallback>,
+    pub load_state: Option<WebLoadStateCallback>,
     pub user: *mut c_void,
 }
 
@@ -64,6 +66,7 @@ impl Default for WebCallbacks {
             script_dialog: None,
             auth: None,
             file_chooser: None,
+            load_state: None,
             user: std::ptr::null_mut(),
         }
     }

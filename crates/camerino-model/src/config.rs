@@ -571,6 +571,8 @@ pub struct SourceConfig {
     pub name: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub shutdown_when_not_visible: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wait_until_loaded: bool,
     #[serde(flatten)]
     pub kind: SourceKind,
 }
@@ -581,12 +583,17 @@ impl SourceConfig {
             id: id.into(),
             name: name.into(),
             shutdown_when_not_visible: false,
+            wait_until_loaded: false,
             kind,
         }
     }
 
     pub fn shuts_down_when_not_visible(&self) -> bool {
         self.shutdown_when_not_visible && self.kind.supports_shutdown_when_not_visible()
+    }
+
+    pub fn waits_until_loaded(&self) -> bool {
+        self.wait_until_loaded && self.shuts_down_when_not_visible()
     }
 }
 
@@ -2541,8 +2548,12 @@ impl Profile {
             {
                 *background_removal = background_removal.sanitized();
             }
+            if !source.shuts_down_when_not_visible() {
+                source.wait_until_loaded = false;
+            }
             if !source.kind.supports_shutdown_when_not_visible() {
                 source.shutdown_when_not_visible = false;
+                source.wait_until_loaded = false;
             }
         }
         let source_ids: HashSet<String> = self.sources.iter().map(|s| s.id.clone()).collect();
@@ -3186,8 +3197,25 @@ mod tests {
         assert!(src.shuts_down_when_not_visible());
         let text = toml::to_string_pretty(&src).unwrap();
         assert!(text.contains("shutdown_when_not_visible = true"));
+        assert!(!text.contains("wait_until_loaded"));
+        src.wait_until_loaded = true;
+        assert!(src.waits_until_loaded());
+        let text = toml::to_string_pretty(&src).unwrap();
+        assert!(text.contains("wait_until_loaded = true"));
         let parsed: SourceConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed, src);
+
+        let mut no_shutdown = src.clone();
+        no_shutdown.shutdown_when_not_visible = false;
+        assert!(!no_shutdown.waits_until_loaded());
+        let kind = no_shutdown.kind.clone();
+        let mut profile = Profile::default();
+        profile.sources.push(no_shutdown);
+        profile.scenes[0]
+            .placements
+            .push(SourcePlacement::new("clip", &kind, 1920, 1080));
+        profile.normalize();
+        assert!(!profile.sources[0].wait_until_loaded);
 
         for kind in [
             SourceKind::Browser {
@@ -3230,15 +3258,17 @@ mod tests {
             },
         );
         solid.shutdown_when_not_visible = true;
+        solid.wait_until_loaded = true;
         profile.sources.push(solid);
         let mut mic = SourceConfig::new("mic", "Mic", SourceKind::AudioInput { device: None });
         mic.shutdown_when_not_visible = true;
+        mic.wait_until_loaded = true;
         profile.sources.push(mic);
         profile.normalize();
         assert!(profile
             .sources
             .iter()
-            .all(|source| !source.shutdown_when_not_visible));
+            .all(|source| !source.shutdown_when_not_visible && !source.wait_until_loaded));
     }
 
     #[test]

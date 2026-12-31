@@ -104,6 +104,7 @@ impl Engine {
             preview_scene_id: first_scene.clone(),
             program_scene_id: first_scene,
             transition: None,
+            pending_scene_change: None,
             last_random_kind: None,
             stinger_texture: 0,
             stinger_tex_w: 0,
@@ -452,6 +453,7 @@ impl Engine {
 
     pub fn reset_for_profile(&mut self, profile: &Profile) {
         self.cancel_transition();
+        self.pending_scene_change = None;
         self.browser_interactions.clear();
         self.browser_interactions_open.clear();
         self.portal_selection_pending.clear();
@@ -562,13 +564,21 @@ impl Engine {
                     }
                     _ => {}
                 }
-            } else if let Some(rt) = self.sources.get_mut(&src.id) {
+            } else {
                 // Browser mute can change without recreating the view.
-                if let SourceKind::Browser { muted, .. } = &src.kind {
+                let desired_muted = match &src.kind {
+                    SourceKind::Browser { muted, .. } => {
+                        Some(*muted || self.is_preloading_source(&src.id))
+                    }
+                    _ => None,
+                };
+                if let (Some(desired_muted), Some(rt)) =
+                    (desired_muted, self.sources.get_mut(&src.id))
+                {
                     if let Some(browser) = rt.browser.as_mut() {
-                        if browser.muted != *muted {
-                            browser.view.set_muted(*muted);
-                            browser.muted = *muted;
+                        if browser.muted != desired_muted {
+                            browser.view.set_muted(desired_muted);
+                            browser.muted = desired_muted;
                         }
                     }
                 }
@@ -672,7 +682,8 @@ impl Engine {
                     .map(|c| c.id.clone());
                 let ring = channel_id.and_then(|cid| self.audio.ring_for_channel(&cid));
                 if !path.is_empty() {
-                    let start_paused = self.media_paused_sources.contains(&src.id);
+                    let start_paused = self.media_paused_sources.contains(&src.id)
+                        || self.is_preloading_source(&src.id);
                     match MediaRuntime::new(
                         src.id.clone(),
                         path.clone(),
@@ -747,6 +758,7 @@ impl Engine {
                         width: w,
                         height: h,
                         seq: 0,
+                        load_state: 0,
                         needed: true,
                         events: Vec::new(),
                     }));
@@ -757,10 +769,21 @@ impl Engine {
                         script_dialog: Some(crate::browser::browser_script_dialog_callback),
                         auth: Some(crate::browser::browser_auth_callback),
                         file_chooser: Some(crate::browser::browser_file_chooser_callback),
+                        load_state: Some(browser_load_state_callback),
                         user: shared_ptr,
                     };
+                    let desired_muted = *muted || self.is_preloading_source(&src.id);
                     match unsafe {
-                        WebView::new(&initial_url, w, h, *transparent, css, js, *muted, callbacks)
+                        WebView::new(
+                            &initial_url,
+                            w,
+                            h,
+                            *transparent,
+                            css,
+                            js,
+                            desired_muted,
+                            callbacks,
+                        )
                     } {
                         Some(view) => {
                             if let Some(content) = inline_html {
@@ -769,7 +792,7 @@ impl Engine {
                             rt.browser = Some(BrowserRuntime {
                                 view,
                                 shared,
-                                muted: *muted,
+                                muted: desired_muted,
                                 visible: true,
                                 shared_needed: true,
                             });

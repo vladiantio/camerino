@@ -228,6 +228,9 @@ fn real_main() -> i32 {
                                     "Program:    {}",
                                     data["program_scene"].as_str().unwrap_or("?")
                                 );
+                                if let Some(pending) = data["pending_scene"].as_str() {
+                                    println!("Pending:    {pending}");
+                                }
                                 println!(
                                     "Tray icon:  {}",
                                     if data["tray_visible"].as_bool().unwrap_or(false) {

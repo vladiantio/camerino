@@ -210,6 +210,7 @@ pub struct Ui {
     status_idle: StatusIndicator,
     status_recording: StatusIndicator,
     status_streaming: StatusIndicator,
+    pending_status: gtk4::Label,
     primary_status_slot: gtk4::Box,
     metric_fps: StatusIndicator,
     metric_gpu: StatusIndicator,
@@ -271,6 +272,7 @@ pub struct Ui {
     last_studio: bool,
     last_preview_enabled: bool,
     last_transition_active: bool,
+    last_pending_scene: Option<String>,
     dmabuf_disabled: bool,
     dmabuf_warned: bool,
     last_meter_tick: Instant,
@@ -768,6 +770,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
              .status-icon.streaming { color: #9141ac; }\n\
              .status-icon.reconnecting { color: #e5a50a; }\n\
              .field-error { color: #e01b24; }\n\
+             .pending-scene { color: #e5a50a; font-weight: 600; }\n\
              .browser-interact-picture { background-color: #202020; }\n\
              .source-row-button { min-height: 0; min-width: 0; padding: 4px; }\n\
              .mixer-row-button { min-height: 0; min-width: 0; padding: 4px; }",
@@ -1108,10 +1111,15 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         "Reconnecting 00:00:00 · 60000 kbps",
     ]);
     status_streaming.set_visible(false);
+    let pending_status = gtk4::Label::new(None);
+    pending_status.set_xalign(0.0);
+    pending_status.add_css_class("dim-label");
+    pending_status.set_visible(false);
     let left_widgets = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     left_widgets.set_hexpand(true);
     left_widgets.append(&primary_status_slot);
     left_widgets.append(&status_streaming.root);
+    left_widgets.append(&pending_status);
 
     let metric_fps = StatusIndicator::new("video-display-symbolic", None, true);
     metric_fps.fix_label_width(&["FPS 240.0/240.0", "FPS —/240.0"]);
@@ -1167,6 +1175,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         status_idle,
         status_recording,
         status_streaming,
+        pending_status,
         primary_status_slot,
         metric_fps,
         metric_gpu,
@@ -1228,6 +1237,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
         last_studio: !initial_studio,
         last_preview_enabled: initial_preview_enabled,
         last_transition_active: false,
+        last_pending_scene: None,
         dmabuf_disabled: std::env::var("GSK_RENDERER")
             .map(|r| r.eq_ignore_ascii_case("cairo"))
             .unwrap_or(false),
@@ -1301,7 +1311,7 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
                 return;
             }
             let mut app = app_rc.borrow_mut();
-            if app.engine.transition_active() {
+            if app.engine.transition_active() || app.engine.scene_change_pending() {
                 syncing.set(true);
                 btn.set_active(app.profile.studio_mode);
                 syncing.set(false);
@@ -1674,11 +1684,20 @@ pub fn build_ui(app_rc: &Rc<RefCell<App>>) -> Ui {
     }
     {
         let app_rc = app_rc.clone();
+        let overlay = toast_overlay.clone();
         cut_button.connect_clicked(move |_| {
-            let mut app = app_rc.borrow_mut();
-            app.history.break_coalesce();
-            app.engine.cut_to_preview();
-            app.profile_rev = app.profile_rev.wrapping_add(1);
+            let res = {
+                let mut app = app_rc.borrow_mut();
+                app.history.break_coalesce();
+                let res = app.engine.cut_to_preview();
+                if res.is_ok() {
+                    app.profile_rev = app.profile_rev.wrapping_add(1);
+                }
+                res
+            };
+            if let Err(e) = res {
+                toast(&overlay, &e);
+            }
         });
     }
     {

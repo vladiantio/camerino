@@ -20,6 +20,8 @@ typedef void (*CamerinoWebScriptDialogCb)(void *user, int id, int type, const ch
 typedef void (*CamerinoWebAuthCb)(void *user, int id, const char *host, int port,
                                   const char *realm, int is_proxy, int retry);
 typedef void (*CamerinoWebFileChooserCb)(void *user, int id, int select_multiple);
+/* state: 0 = load started, 1 = load finished, 2 = load failed */
+typedef void (*CamerinoWebLoadStateCb)(void *user, int state);
 
 typedef struct {
     CamerinoWebFrameCb frame;
@@ -27,6 +29,7 @@ typedef struct {
     CamerinoWebScriptDialogCb script_dialog;
     CamerinoWebAuthCb auth;
     CamerinoWebFileChooserCb file_chooser;
+    CamerinoWebLoadStateCb load_state;
     void *user;
 } CamerinoWebCallbacks;
 

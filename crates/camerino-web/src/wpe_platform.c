@@ -545,6 +545,12 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
 {
     (void)view;
     CamerinoWeb *web = data;
+    if (web && web->callbacks.load_state) {
+        if (event == WEBKIT_LOAD_STARTED)
+            web->callbacks.load_state(web->callbacks.user, 0);
+        else if (event == WEBKIT_LOAD_FINISHED)
+            web->callbacks.load_state(web->callbacks.user, 1);
+    }
     if (event == WEBKIT_LOAD_FINISHED && web && web->wpe_view) {
         WPEView *wv = WPE_VIEW(web->wpe_view);
         double x = (double)wpe_view_get_width(wv) - 2.0;
@@ -566,7 +572,10 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
 
 static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event, const char *uri, GError *error, gpointer data)
 {
-    (void)view; (void)event; (void)data;
+    (void)view; (void)event;
+    CamerinoWeb *web = data;
+    if (web && web->callbacks.load_state)
+        web->callbacks.load_state(web->callbacks.user, 2);
     fprintf(stderr, "camerino[wpe]: load failed uri=%s: %s\n", uri ? uri : "?", error ? error->message : "?");
     return FALSE;
 }
@@ -715,7 +724,7 @@ CamerinoWeb *camerino_web_new(const char *url, int width, int height, int transp
     mv->user = web->callbacks.user;
 
     g_signal_connect(view, "load-changed", G_CALLBACK(on_load_changed), web);
-    g_signal_connect(view, "load-failed", G_CALLBACK(on_load_failed), NULL);
+    g_signal_connect(view, "load-failed", G_CALLBACK(on_load_failed), web);
     g_signal_connect(view, "script-dialog", G_CALLBACK(on_script_dialog), web);
     g_signal_connect(view, "authenticate", G_CALLBACK(on_authenticate), web);
     g_signal_connect(view, "run-file-chooser", G_CALLBACK(on_run_file_chooser), web);

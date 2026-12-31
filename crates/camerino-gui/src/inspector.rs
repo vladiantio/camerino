@@ -363,6 +363,9 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
                 if let Some(source) = app.profile.source_mut(&id) {
                     if source.shutdown_when_not_visible != active {
                         source.shutdown_when_not_visible = active;
+                        if !active {
+                            source.wait_until_loaded = false;
+                        }
                         changed = true;
                     }
                 }
@@ -375,6 +378,41 @@ pub(crate) fn rebuild_inspector(ui: &Ui, app_rc: &Rc<RefCell<App>>) {
         shutdown_row.append(&shutdown_label);
         shutdown_row.append(&shutdown_switch);
         ui.inspector_box.append(&shutdown_row);
+
+        if src.shutdown_when_not_visible {
+            let wait_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let wait_label = gtk4::Label::new(Some("Wait until loaded before scene change"));
+            wait_label.set_xalign(0.0);
+            wait_label.set_hexpand(true);
+            wait_label.set_wrap(true);
+            let wait_switch = gtk4::Switch::new();
+            wait_switch.set_active(src.wait_until_loaded);
+            wait_switch.set_valign(gtk4::Align::Center);
+            wait_switch.set_tooltip_text(Some(
+                "Wait for this source to be loaded before applying a scene change",
+            ));
+            {
+                let app_rc = app_rc.clone();
+                let id = id.clone();
+                wait_switch.connect_state_set(move |_, active| {
+                    let mut app = app_rc.borrow_mut();
+                    let mut changed = false;
+                    if let Some(source) = app.profile.source_mut(&id) {
+                        if source.wait_until_loaded != active {
+                            source.wait_until_loaded = active;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        app.commit_profile("Toggle Wait Until Loaded");
+                    }
+                    glib::Propagation::Proceed
+                });
+            }
+            wait_row.append(&wait_label);
+            wait_row.append(&wait_switch);
+            ui.inspector_box.append(&wait_row);
+        }
     }
 
     // Opacity

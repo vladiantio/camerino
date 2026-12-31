@@ -787,6 +787,14 @@ impl App {
         probe_video_size(path)
     }
 
+    fn scene_change_is_pending(&self, name: &str) -> bool {
+        self.engine.pending_scene_id().is_some_and(|id| {
+            self.profile
+                .scene(id)
+                .is_some_and(|scene| scene.name == name)
+        })
+    }
+
     pub fn status_json(&self) -> serde_json::Value {
         let rec_elapsed = self
             .engine
@@ -824,6 +832,11 @@ impl App {
             .scene(&self.engine.program_scene_id)
             .map(|s| s.name.clone())
             .unwrap_or_default();
+        let pending_scene_id = self.engine.pending_scene_id().map(str::to_string);
+        let pending_scene = pending_scene_id
+            .as_ref()
+            .and_then(|id| self.profile.scene(id))
+            .map(|scene| scene.name.clone());
         let want_tray = should_show_tray(
             self.global.tray.always,
             self.has_window,
@@ -848,6 +861,8 @@ impl App {
             "studio_mode": self.profile.studio_mode,
             "preview_scene": preview_name,
             "program_scene": program_name,
+            "pending_scene": pending_scene,
+            "pending_scene_id": pending_scene_id,
             "window_visible": self.window_visible,
             "tray_visible": want_tray,
         })
@@ -886,6 +901,7 @@ impl App {
             .sources
             .iter()
             .any(|source| matches!(source.kind, SourceKind::Browser { .. }));
+        let pending_scene_id = self.engine.pending_scene_id();
         let scenes: Vec<serde_json::Value> = self
             .profile
             .scenes
@@ -896,6 +912,7 @@ impl App {
                     "name": scene.name,
                     "preview": scene.id == self.engine.preview_scene_id,
                     "program": scene.id == self.engine.program_scene_id,
+                    "pending": pending_scene_id == Some(scene.id.as_str()),
                 })
             })
             .collect();
@@ -1059,7 +1076,11 @@ impl App {
                 match self.engine.scene_change(target, cut) {
                     Ok(name) => {
                         self.profile_rev = self.profile_rev.wrapping_add(1);
-                        Ok(format!("Scene: {name}"))
+                        if self.scene_change_is_pending(&name) {
+                            Ok(format!("Scene change pending: {name}"))
+                        } else {
+                            Ok(format!("Scene: {name}"))
+                        }
                     }
                     Err(e) => Err(e),
                 }
@@ -1070,6 +1091,8 @@ impl App {
                 };
                 if self.engine.transition_active() {
                     Err("Cannot change Studio Mode during a transition".to_string())
+                } else if self.engine.scene_change_pending() {
+                    Err("Cannot change Studio Mode while a scene change is pending".to_string())
                 } else {
                     if self.profile.studio_mode != enabled {
                         self.profile.studio_mode = enabled;
@@ -1101,7 +1124,11 @@ impl App {
                 match self.engine.select_scene_preview(&scene.id) {
                     Ok(()) => {
                         self.profile_rev = self.profile_rev.wrapping_add(1);
-                        Ok(format!("Preview scene: {}", scene.name))
+                        if self.scene_change_is_pending(&scene.name) {
+                            Ok(format!("Scene change pending: {}", scene.name))
+                        } else {
+                            Ok(format!("Preview scene: {}", scene.name))
+                        }
                     }
                     Err(e) => Err(e),
                 }
@@ -1114,7 +1141,16 @@ impl App {
                 match self.engine.take_transition() {
                     Ok(()) => {
                         self.profile_rev = self.profile_rev.wrapping_add(1);
-                        Ok("Take started".to_string())
+                        let preview_name = self
+                            .profile
+                            .scene(&self.engine.preview_scene_id)
+                            .map(|scene| scene.name.clone())
+                            .unwrap_or_default();
+                        if self.scene_change_is_pending(&preview_name) {
+                            Ok(format!("Scene change pending: {preview_name}"))
+                        } else {
+                            Ok("Take started".to_string())
+                        }
                     }
                     Err(e) => Err(e),
                 }
@@ -1124,14 +1160,25 @@ impl App {
                     return Response::err("Studio Mode is not enabled");
                 }
                 self.history.break_coalesce();
-                self.engine.cut_to_preview();
+                if let Err(e) = self.engine.cut_to_preview() {
+                    return Response::err(e);
+                }
                 self.profile_rev = self.profile_rev.wrapping_add(1);
-                let name = self
+                let preview_name = self
                     .profile
-                    .scene(&self.engine.program_scene_id)
+                    .scene(&self.engine.preview_scene_id)
                     .map(|scene| scene.name.clone())
                     .unwrap_or_default();
-                Ok(format!("Program scene: {name}"))
+                if self.scene_change_is_pending(&preview_name) {
+                    Ok(format!("Scene change pending: {preview_name}"))
+                } else {
+                    let name = self
+                        .profile
+                        .scene(&self.engine.program_scene_id)
+                        .map(|scene| scene.name.clone())
+                        .unwrap_or_default();
+                    Ok(format!("Program scene: {name}"))
+                }
             }
             "/api/profile" => {
                 let Some(name) = body.get("name").and_then(|v| v.as_str()) else {
@@ -1317,13 +1364,26 @@ impl App {
                 Err(e) => Response::err(e),
             },
             Request::Scene { target, cut } => {
-                let result = { app_rc.borrow_mut().engine.scene_change(&target, cut) };
+                let (result, pending) = {
+                    let mut app = app_rc.borrow_mut();
+                    let result = app.engine.scene_change(&target, cut);
+                    let pending = result
+                        .as_ref()
+                        .ok()
+                        .is_some_and(|name| app.scene_change_is_pending(name));
+                    (result, pending)
+                };
                 match result {
                     Ok(name) => {
                         let mut app = app_rc.borrow_mut();
                         app.profile_rev = app.profile_rev.wrapping_add(1);
-                        notify("Scene changed", &name);
-                        Response::ok(format!("Scene: {name}"))
+                        if pending {
+                            log::info!("scene change pending: {name}");
+                            Response::ok(format!("Scene change pending: {name}"))
+                        } else {
+                            notify("Scene changed", &name);
+                            Response::ok(format!("Scene: {name}"))
+                        }
                     }
                     Err(e) => Response::err(e),
                 }

@@ -245,7 +245,8 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
 - With no selection it shows `Select a source to edit its properties.`
 - Top to bottom for a visual Source Placement: Source heading, optional `Used in N scenes`
   caption, Source name entry, `Visible`, `Locked`, optional `Shutdown when not visible` (Media,
-  Browser, Camera, Monitor and Window only), `Opacity`, `Transform` (X, Y, Width, Height),
+  Browser, Camera, Monitor and Window only), optional `Wait until loaded before scene change`
+  (shown while shutdown is enabled), `Opacity`, `Transform` (X, Y, Width, Height),
   `Bounds` (Mode, 3×3 Alignment, Width, Height, `Crop to bounds`), `Crop (px)` (Left, Top, Right,
   Bottom), `Scaling filter`, `Fill` (Enabled, Color), `Stroke` (Enabled, Color, Width,
   Alignment), `Corners` (Radius), `Drop Shadow` (Enabled, Color, Offset X, Offset Y, Blur), `Shadows` (list plus `Add shadow`), `Video Filters…`, `Backdrop Filters…`, and type-specific settings
@@ -298,6 +299,9 @@ Camerino is a desktop-only GTK application, so no mobile or tablet breakpoints a
   `Streaming 00:00:00 · 60000 kbps` or amber `Reconnecting 00:00:00 · 60000 kbps` with its own
   timer and total Stream bitrate (video + audio). Recording and Streaming widgets sit side by
   side when both Outputs are active; the primary slot keeps its width so Streaming never shifts.
+- Left, after the Streaming widget: `Waiting for <scene>…` appears while a Scene change is
+  pending the loading of shut-down Sources; the target Scene row is highlighted in amber in the
+  Scenes list.
 - Right: `FPS 59.9/60.0` (measured frames for active Outputs versus configured Canvas FPS;
   `FPS —/60.0` while idle), `GPU 3%` (NVML per-process SM utilization summed for Camerino plus
   all its descendant processes; hidden without a gap when unavailable), `VRAM 420 MB`
