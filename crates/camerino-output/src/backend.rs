@@ -1,22 +1,24 @@
 use crate::output::{
-    self, OutputHandle, RecordingSink, SharedVideoEncoder, StreamSinkHandle, VideoSpec,
+    self, OutputHandle, RecordingSink, SharedAudioEncoder, SharedVideoEncoder, StreamSinkHandle,
+    VideoSpec,
 };
 use camerino_contracts::clock::Clock;
 use camerino_contracts::frame::VideoFrame;
 use camerino_contracts::output::{
-    OutputBackend, OutputKind, RecordingStart, StreamSignals, StreamStart,
+    OutputBackend, OutputKind, RecordingStart, StreamAudio, StreamSignals, StreamStart,
 };
 use camerino_model::config::{Profile, RecordingConfig, YuvConversionSpec};
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct RealOutputBackend {
     own_recording: Option<OutputHandle>,
     shared_recording: Option<RecordingSink>,
+    shared_recording_paused: bool,
     recording_conversion: Option<YuvConversionSpec>,
     shared_encoder: Option<SharedVideoEncoder>,
+    shared_audio_encoder: Option<SharedAudioEncoder>,
     stream_sink: Option<StreamSinkHandle>,
     stream_conversion: Option<YuvConversionSpec>,
     stream_active: bool,
@@ -34,8 +36,10 @@ impl RealOutputBackend {
         Self {
             own_recording: None,
             shared_recording: None,
+            shared_recording_paused: false,
             recording_conversion: None,
             shared_encoder: None,
+            shared_audio_encoder: None,
             stream_sink: None,
             stream_conversion: None,
             stream_active: false,
@@ -47,6 +51,32 @@ impl RealOutputBackend {
         let id = self.next_sink_id;
         self.next_sink_id += 1;
         id
+    }
+
+    /// Ensures a healthy shared AAC encoder exists, recreating it after an
+    /// encoding failure. Returns true when a new encoder was created.
+    fn ensure_shared_audio(&mut self, bitrate_kbps: u32) -> Result<bool, String> {
+        let needs_new = self
+            .shared_audio_encoder
+            .as_ref()
+            .is_none_or(|audio| audio.error().is_some());
+        if !needs_new {
+            return Ok(false);
+        }
+        if let Some(old) = self.shared_audio_encoder.take() {
+            old.shutdown();
+        }
+        self.shared_audio_encoder = Some(SharedAudioEncoder::new(bitrate_kbps)?);
+        Ok(true)
+    }
+
+    fn stop_shared_encoders(&mut self) {
+        if let Some(mut encoder) = self.shared_encoder.take() {
+            encoder.finish();
+        }
+        if let Some(audio) = self.shared_audio_encoder.take() {
+            audio.shutdown();
+        }
     }
 }
 
@@ -84,6 +114,7 @@ impl OutputBackend for RealOutputBackend {
             kind,
             conversion,
             audio_txs,
+            mixed_feed_id: output::next_audio_feed_id(),
             uses_stream_encoder: false,
         })
     }
@@ -99,21 +130,19 @@ impl OutputBackend for RealOutputBackend {
         if let Some(sink) = self.shared_recording.take() {
             let path = sink.path.clone();
             if let Some(encoder) = self.shared_encoder.as_ref() {
-                if self.stream_sink.is_none() {
-                    if let Some(mut encoder) = self.shared_encoder.take() {
-                        encoder.finish();
-                        sink.stop(&encoder);
-                        self.recording_conversion = None;
-                        return Ok(Some(path));
-                    }
-                } else {
-                    sink.stop(encoder);
-                    self.recording_conversion = None;
-                    return Ok(Some(path));
-                }
+                sink.stop(encoder);
+            }
+            if self.stream_sink.is_none() {
+                self.stop_shared_encoders();
             }
             self.recording_conversion = None;
             return Ok(Some(path));
+        }
+        if self.shared_recording_paused {
+            self.shared_recording_paused = false;
+            if self.stream_sink.is_none() {
+                self.stop_shared_encoders();
+            }
         }
         Ok(None)
     }
@@ -128,6 +157,7 @@ impl OutputBackend for RealOutputBackend {
             if let Some(encoder) = self.shared_encoder.as_ref() {
                 sink.stop(encoder);
             }
+            self.shared_recording_paused = true;
             self.recording_conversion = None;
             return Ok(Some(path));
         }
@@ -149,6 +179,15 @@ impl OutputBackend for RealOutputBackend {
     }
 
     fn recording_error(&self) -> Option<String> {
+        if self.shared_recording.is_some() || self.shared_recording_paused {
+            if let Some(reason) = self
+                .shared_audio_encoder
+                .as_ref()
+                .and_then(SharedAudioEncoder::error)
+            {
+                return Some(reason);
+            }
+        }
         self.own_recording
             .as_ref()
             .and_then(OutputHandle::error)
@@ -176,18 +215,30 @@ impl OutputBackend for RealOutputBackend {
         if self.stream_active {
             return Err("Already streaming".to_string());
         }
-        if self.shared_encoder.is_none() {
+        let created_video = if self.shared_encoder.is_none() {
             let spec = VideoSpec::for_stream(profile);
             self.shared_encoder = Some(SharedVideoEncoder::new(spec)?);
+            true
+        } else {
+            false
+        };
+        if let Err(reason) = self.ensure_shared_audio(profile.stream.audio_bitrate_kbps) {
+            if created_video && self.shared_recording.is_none() {
+                if let Some(mut encoder) = self.shared_encoder.take() {
+                    encoder.finish();
+                }
+            }
+            return Err(reason);
         }
         let sink_id = self.next_sink_id();
         let handle = {
             let encoder = self.shared_encoder.as_ref().unwrap();
-            match output::spawn_stream_sink(profile, stream_key, encoder, sink_id) {
+            let audio = self.shared_audio_encoder.as_ref().unwrap();
+            match output::spawn_stream_sink(profile, stream_key, encoder, audio, sink_id) {
                 Ok(handle) => handle,
                 Err(e) => {
                     if self.shared_recording.is_none() {
-                        self.shared_encoder = None;
+                        self.stop_shared_encoders();
                     }
                     return Err(e);
                 }
@@ -197,12 +248,14 @@ impl OutputBackend for RealOutputBackend {
         let spec = encoder.spec().clone();
         let conversion = spec.conversion();
         let audio_txs = handle.audio_txs.clone();
+        let mixed_feed_id = self.shared_audio_encoder.as_ref().unwrap().feed_id();
         self.stream_sink = Some(handle);
         self.stream_conversion = Some(conversion);
         self.stream_active = true;
         Ok(StreamStart {
             conversion,
             audio_txs,
+            mixed_feed_id,
             stall_timeout: output::stream_stall_timeout(profile),
             bitrate_kbps: spec.bitrate_kbps,
             audio_bitrate_kbps: profile.stream.audio_bitrate_kbps,
@@ -217,28 +270,19 @@ impl OutputBackend for RealOutputBackend {
     ) -> Result<(), String> {
         self.stream_active = false;
         let sink = self.stream_sink.take();
-        if keep_encoder_for_recording {
-            if let Some(encoder) = self.shared_encoder.as_ref() {
-                if let Some(sink) = sink {
-                    if healthy {
-                        sink.stop(encoder);
-                    } else {
-                        sink.abort(encoder);
-                    }
-                }
-                return Ok(());
-            }
-        }
-        if let Some(mut encoder) = self.shared_encoder.take() {
-            encoder.finish();
+        if let Some(encoder) = self.shared_encoder.as_ref() {
             if let Some(sink) = sink {
                 if healthy {
-                    sink.stop(&encoder);
+                    sink.stop(encoder);
                 } else {
-                    sink.abort(&encoder);
+                    sink.abort(encoder);
                 }
             }
         }
+        if keep_encoder_for_recording && self.shared_encoder.is_some() {
+            return Ok(());
+        }
+        self.stop_shared_encoders();
         self.stream_conversion = None;
         Ok(())
     }
@@ -248,6 +292,13 @@ impl OutputBackend for RealOutputBackend {
         now: Instant,
         stall_timeout: Duration,
     ) -> Result<StreamSignals, String> {
+        if let Some(reason) = self
+            .shared_audio_encoder
+            .as_ref()
+            .and_then(SharedAudioEncoder::error)
+        {
+            return Err(reason);
+        }
         let Some(sink) = self.stream_sink.as_mut() else {
             return Err("stream sink missing".to_string());
         };
@@ -268,17 +319,21 @@ impl OutputBackend for RealOutputBackend {
         }
     }
 
-    fn reconnect_stream(
-        &mut self,
-        profile: &Profile,
-        key: &str,
-    ) -> Result<Vec<Sender<Vec<f32>>>, String> {
+    fn reconnect_stream(&mut self, profile: &Profile, key: &str) -> Result<StreamAudio, String> {
         let sink_id = self.next_sink_id();
-        let encoder = self
-            .shared_encoder
-            .as_ref()
-            .ok_or_else(|| "shared encoder unavailable".to_string())?;
-        let handle = output::spawn_stream_sink(profile, key, encoder, sink_id)?;
+        self.ensure_shared_audio(profile.stream.audio_bitrate_kbps)?;
+        let (handle, mixed_feed_id) = {
+            let encoder = self
+                .shared_encoder
+                .as_ref()
+                .ok_or_else(|| "shared encoder unavailable".to_string())?;
+            let audio = self
+                .shared_audio_encoder
+                .as_ref()
+                .ok_or_else(|| "shared audio encoder unavailable".to_string())?;
+            let handle = output::spawn_stream_sink(profile, key, encoder, audio, sink_id)?;
+            (handle, audio.feed_id())
+        };
         let audio_txs = handle.audio_txs.clone();
         if audio_txs.is_empty() {
             if let Some(encoder) = self.shared_encoder.as_ref() {
@@ -288,7 +343,10 @@ impl OutputBackend for RealOutputBackend {
         }
         self.stream_sink = Some(handle);
         self.stream_active = true;
-        Ok(audio_txs)
+        Ok(StreamAudio {
+            audio_txs,
+            mixed_feed_id,
+        })
     }
 
     fn change_stream_bitrate(
@@ -297,7 +355,7 @@ impl OutputBackend for RealOutputBackend {
         key: &str,
         bitrate_kbps: u32,
         respawn_sink: bool,
-    ) -> Result<Option<Vec<Sender<Vec<f32>>>>, String> {
+    ) -> Result<Option<StreamAudio>, String> {
         let old_encoder = self
             .shared_encoder
             .take()
@@ -313,9 +371,14 @@ impl OutputBackend for RealOutputBackend {
         if !respawn_sink {
             return Ok(None);
         }
+        self.ensure_shared_audio(profile.stream.audio_bitrate_kbps)?;
         let sink_id = self.next_sink_id();
-        let encoder = self.shared_encoder.as_ref().unwrap();
-        let handle = output::spawn_stream_sink(profile, key, encoder, sink_id)?;
+        let (handle, mixed_feed_id, conversion) = {
+            let encoder = self.shared_encoder.as_ref().unwrap();
+            let audio = self.shared_audio_encoder.as_ref().unwrap();
+            let handle = output::spawn_stream_sink(profile, key, encoder, audio, sink_id)?;
+            (handle, audio.feed_id(), encoder.spec().conversion())
+        };
         let audio_txs = handle.audio_txs.clone();
         if audio_txs.is_empty() {
             if let Some(encoder) = self.shared_encoder.as_ref() {
@@ -324,8 +387,11 @@ impl OutputBackend for RealOutputBackend {
             return Err("Stream audio pipeline missing".to_string());
         }
         self.stream_sink = Some(handle);
-        self.stream_conversion = Some(encoder.spec().conversion());
-        Ok(Some(audio_txs))
+        self.stream_conversion = Some(conversion);
+        Ok(Some(StreamAudio {
+            audio_txs,
+            mixed_feed_id,
+        }))
     }
 
     fn detach_shared_recording(&mut self) -> Result<Option<PathBuf>, String> {
@@ -348,11 +414,22 @@ impl OutputBackend for RealOutputBackend {
         _clock: Arc<dyn Clock>,
     ) -> Result<RecordingStart, String> {
         let sink_id = self.next_sink_id();
-        let encoder = self
-            .shared_encoder
-            .as_ref()
-            .ok_or_else(|| "Shared encoder unavailable".to_string())?;
-        let sink = output::start_shared_recording_sink(recording, tracks, encoder, sink_id)?;
+        let (sink, mixed_feed_id, conversion) = {
+            let encoder = self
+                .shared_encoder
+                .as_ref()
+                .ok_or_else(|| "Shared encoder unavailable".to_string())?;
+            let audio = self
+                .shared_audio_encoder
+                .as_ref()
+                .ok_or_else(|| "Shared audio encoder unavailable".to_string())?;
+            if let Some(reason) = audio.error() {
+                return Err(reason);
+            }
+            let sink =
+                output::start_shared_recording_sink(recording, tracks, encoder, audio, sink_id)?;
+            (sink, audio.feed_id(), encoder.spec().conversion())
+        };
         let path = sink.path.clone();
         let audio_txs = sink.audio_txs.clone();
         if audio_txs.is_empty() {
@@ -361,13 +438,14 @@ impl OutputBackend for RealOutputBackend {
             }
             return Err("Recording audio pipeline missing".to_string());
         }
-        let conversion = encoder.spec().conversion();
         self.shared_recording = Some(sink);
+        self.shared_recording_paused = false;
         self.recording_conversion = Some(conversion);
         Ok(RecordingStart {
             kind: OutputKind::Recording { path },
             conversion,
             audio_txs,
+            mixed_feed_id,
             uses_stream_encoder: true,
         })
     }
@@ -410,5 +488,74 @@ impl Drop for RealOutputBackend {
             encoder.finish();
             encoder.stop();
         }
+        if let Some(audio) = self.shared_audio_encoder.take() {
+            audio.shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtmp::test_server::{FakeRtmpServer, ServerMode};
+    use camerino_contracts::clock::system_clock;
+    use camerino_contracts::output::OutputBackend;
+    use std::fs;
+
+    #[test]
+    fn shared_audio_failure_stops_recording_and_reconnect_recreates_encoder() {
+        let dir = std::env::temp_dir().join(format!(
+            "camerino-shared-audio-error-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let server = FakeRtmpServer::start(ServerMode::Normal);
+        let mut profile = Profile::default();
+        profile.canvas.width = 320;
+        profile.canvas.height = 180;
+        profile.canvas.fps = 20;
+        profile.stream.url = server.url("app");
+        profile.stream.codec = "libx264".to_string();
+        profile.stream.bitrate_kbps = 500;
+        profile.stream.keyframe_seconds = 1;
+        profile.recording.directory = dir.to_string_lossy().into_owned();
+        profile.recording.filename_pattern = "shared-error.mp4".to_string();
+        let mut backend = RealOutputBackend::new();
+        let clock = system_clock();
+        let start = backend
+            .start_stream(&profile, "key", clock.clone())
+            .unwrap();
+        let rec = backend
+            .start_recording(&profile, Vec::new(), clock.clone())
+            .unwrap();
+        assert_eq!(rec.mixed_feed_id, start.mixed_feed_id);
+        let old_feed_id = rec.mixed_feed_id;
+        let frame = Arc::new(VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]));
+        for _ in 0..10 {
+            backend.send_video(&start.conversion, Arc::clone(&frame));
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        backend
+            .shared_audio_encoder
+            .as_ref()
+            .unwrap()
+            .inject_error("boom");
+        assert_eq!(backend.recording_error().as_deref(), Some("boom"));
+        assert!(backend
+            .stream_signals(Instant::now(), Duration::from_secs(5))
+            .is_err());
+        let _ = backend.stop_recording().unwrap();
+        backend.abort_stream_sink();
+        let reconnected = backend.reconnect_stream(&profile, "key").unwrap();
+        assert!(!reconnected.audio_txs.is_empty());
+        assert_ne!(reconnected.mixed_feed_id, old_feed_id);
+        assert!(backend
+            .shared_audio_encoder
+            .as_ref()
+            .unwrap()
+            .error()
+            .is_none());
+        backend.stop_stream(&profile, false, true).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

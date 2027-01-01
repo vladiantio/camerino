@@ -4,14 +4,21 @@ use camerino_contracts::capture::{
 use camerino_contracts::clock::Clock;
 use camerino_contracts::frame::VideoFrame;
 use camerino_contracts::output::{
-    OutputBackend, OutputKind, RecordingStart, StreamSignals, StreamStart,
+    OutputBackend, OutputKind, RecordingStart, StreamAudio, StreamSignals, StreamStart,
 };
 use camerino_model::config::{Profile, RecordingConfig, YuvConversionSpec};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static NEXT_FAKE_FEED_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_fake_feed_id() -> u64 {
+    NEXT_FAKE_FEED_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub use camerino_contracts::clock::ManualClock;
 
@@ -246,6 +253,7 @@ impl OutputBackend for FakeOutputBackend {
             kind: OutputKind::Recording { path },
             conversion,
             audio_txs,
+            mixed_feed_id: next_fake_feed_id(),
             uses_stream_encoder,
         })
     }
@@ -306,6 +314,7 @@ impl OutputBackend for FakeOutputBackend {
             kind: OutputKind::Recording { path },
             conversion,
             audio_txs,
+            mixed_feed_id: next_fake_feed_id(),
             uses_stream_encoder: true,
         }))
     }
@@ -343,6 +352,7 @@ impl OutputBackend for FakeOutputBackend {
         Ok(StreamStart {
             conversion,
             audio_txs: vec![tx],
+            mixed_feed_id: next_fake_feed_id(),
             stall_timeout: Duration::from_secs(5),
             bitrate_kbps: profile.stream.bitrate_kbps,
             audio_bitrate_kbps: profile.stream.audio_bitrate_kbps,
@@ -386,11 +396,7 @@ impl OutputBackend for FakeOutputBackend {
         // The fake keeps the logical stream active while its sink is detached.
     }
 
-    fn reconnect_stream(
-        &mut self,
-        _profile: &Profile,
-        key: &str,
-    ) -> Result<Vec<Sender<Vec<f32>>>, String> {
+    fn reconnect_stream(&mut self, _profile: &Profile, key: &str) -> Result<StreamAudio, String> {
         let mut state = self.state.lock().unwrap();
         state.reconnect_attempts += 1;
         if let Some(error) = state.reconnect_error.clone() {
@@ -402,7 +408,10 @@ impl OutputBackend for FakeOutputBackend {
         state.last_stream_key = Some(key.to_string());
         let (tx, rx) = mpsc::channel();
         self.keep_receivers.lock().unwrap().push(rx);
-        Ok(vec![tx])
+        Ok(StreamAudio {
+            audio_txs: vec![tx],
+            mixed_feed_id: next_fake_feed_id(),
+        })
     }
 
     fn change_stream_bitrate(
@@ -411,7 +420,7 @@ impl OutputBackend for FakeOutputBackend {
         _key: &str,
         bitrate_kbps: u32,
         respawn_sink: bool,
-    ) -> Result<Option<Vec<Sender<Vec<f32>>>>, String> {
+    ) -> Result<Option<StreamAudio>, String> {
         let mut state = self.state.lock().unwrap();
         state.bitrate_changes.push(bitrate_kbps);
         if !respawn_sink {
@@ -419,7 +428,10 @@ impl OutputBackend for FakeOutputBackend {
         }
         let (tx, rx) = mpsc::channel();
         self.keep_receivers.lock().unwrap().push(rx);
-        Ok(Some(vec![tx]))
+        Ok(Some(StreamAudio {
+            audio_txs: vec![tx],
+            mixed_feed_id: next_fake_feed_id(),
+        }))
     }
 
     fn detach_shared_recording(&mut self) -> Result<Option<PathBuf>, String> {
@@ -454,6 +466,7 @@ impl OutputBackend for FakeOutputBackend {
             kind: OutputKind::Recording { path },
             conversion,
             audio_txs,
+            mixed_feed_id: next_fake_feed_id(),
             uses_stream_encoder: true,
         })
     }

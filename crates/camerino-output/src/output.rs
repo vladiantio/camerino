@@ -165,6 +165,12 @@ pub fn validate_stream_url(profile: &Profile) -> Result<(), String> {
     rtmp::validate_url(&profile.stream.url)
 }
 
+static NEXT_AUDIO_FEED_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_audio_feed_id() -> u64 {
+    NEXT_AUDIO_FEED_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 const TS_CHUNK_QUEUE: usize = 64;
 /// Lowest video bitrate the adaptive controller will use.
 pub const ADAPTIVE_MIN_BITRATE_KBPS: u32 = 300;
@@ -482,6 +488,185 @@ impl Drop for SharedVideoEncoder {
     }
 }
 
+struct AudioChunk {
+    payload: Arc<Vec<u8>>,
+    timestamp_ms: u32,
+}
+
+struct AudioFanout {
+    sinks: HashMap<u64, Sender<Arc<AudioChunk>>>,
+}
+
+struct SharedAudioInner {
+    feed_id: u64,
+    bitrate_kbps: u32,
+    config: Vec<u8>,
+    frame_length: u32,
+    pcm_tx: Mutex<Option<Sender<Vec<f32>>>>,
+    sinks: Arc<Mutex<AudioFanout>>,
+    error: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SharedAudioInner {
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.pcm_tx.lock().unwrap().take();
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        self.sinks.lock().unwrap().sinks.clear();
+    }
+}
+
+impl Drop for SharedAudioInner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Clone)]
+pub struct SharedAudioEncoder {
+    inner: Arc<SharedAudioInner>,
+}
+
+impl SharedAudioEncoder {
+    pub fn new(bitrate_kbps: u32) -> Result<Self, String> {
+        let encoder = AacEncoder::new(bitrate_kbps)?;
+        let config = encoder.config().to_vec();
+        let frame_length = encoder.frame_length() as u32;
+        let feed_id = next_audio_feed_id();
+        let (pcm_tx, pcm_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let sinks = Arc::new(Mutex::new(AudioFanout {
+            sinks: HashMap::new(),
+        }));
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_sinks = sinks.clone();
+        let thread_error = error.clone();
+        let thread_stop = stop.clone();
+        let thread = thread::Builder::new()
+            .name("camerino-audio-encoder".into())
+            .spawn(move || {
+                let mut encoder = encoder;
+                let mut frame_index: u64 = 0;
+                loop {
+                    if thread_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let block = match pcm_rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(block) => block,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    match encoder.encode(&block) {
+                        Ok(frames) => {
+                            for frame in frames {
+                                let timestamp_ms =
+                                    (u128::from(frame_index) * u128::from(frame_length) * 1000
+                                        / u128::from(crate::aac::SAMPLE_RATE))
+                                        as u32;
+                                frame_index += 1;
+                                let chunk = Arc::new(AudioChunk {
+                                    payload: Arc::new(frame),
+                                    timestamp_ms,
+                                });
+                                broadcast_audio_chunk(&thread_sinks, chunk);
+                            }
+                        }
+                        Err(reason) => {
+                            log::error!("audio encoder error: {reason}");
+                            record_sink_error(
+                                &thread_error,
+                                format!("AAC encoding failed: {reason}"),
+                            );
+                            break;
+                        }
+                    }
+                }
+                thread_sinks.lock().unwrap().sinks.clear();
+            })
+            .map_err(|e| format!("thread spawn failed: {e}"))?;
+        Ok(Self {
+            inner: Arc::new(SharedAudioInner {
+                feed_id,
+                bitrate_kbps,
+                config,
+                frame_length,
+                pcm_tx: Mutex::new(Some(pcm_tx)),
+                sinks,
+                error,
+                stop,
+                thread: Mutex::new(Some(thread)),
+            }),
+        })
+    }
+
+    pub fn feed_id(&self) -> u64 {
+        self.inner.feed_id
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.inner.bitrate_kbps
+    }
+
+    fn config(&self) -> Vec<u8> {
+        self.inner.config.clone()
+    }
+
+    fn frame_length(&self) -> u32 {
+        self.inner.frame_length
+    }
+
+    pub fn pcm_sender(&self) -> Sender<Vec<f32>> {
+        self.inner
+            .pcm_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("shared audio encoder stopped")
+            .clone()
+    }
+
+    fn attach_sink(&self, id: u64) -> Receiver<Arc<AudioChunk>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.inner.sinks.lock().unwrap().sinks.insert(id, tx);
+        rx
+    }
+
+    fn detach_sink(&self, id: u64) {
+        self.inner.sinks.lock().unwrap().sinks.remove(&id);
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.inner.error.lock().unwrap().clone()
+    }
+
+    pub fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_error(&self, reason: &str) {
+        record_sink_error(&self.inner.error, reason.to_string());
+        self.inner.sinks.lock().unwrap().sinks.clear();
+    }
+}
+
+fn broadcast_audio_chunk(sinks: &Arc<Mutex<AudioFanout>>, chunk: Arc<AudioChunk>) {
+    let mut fanout = sinks.lock().unwrap();
+    let mut removed = Vec::new();
+    for (id, tx) in fanout.sinks.iter() {
+        if tx.send(chunk.clone()).is_err() {
+            removed.push(*id);
+        }
+    }
+    for id in removed {
+        fanout.sinks.remove(&id);
+    }
+}
+
 /// Minimum time without progress in the video pipe before a Stream sink is
 /// considered stalled and reconnected.
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -523,6 +708,7 @@ impl SinkProgress {
 
 pub struct StreamSinkHandle {
     sink_id: u64,
+    audio_encoder: SharedAudioEncoder,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     stop: Arc<AtomicBool>,
     progress: SinkProgress,
@@ -586,6 +772,7 @@ impl StreamSinkHandle {
         self.stop.store(true, Ordering::SeqCst);
         self.rtmp.shutdown();
         encoder.detach_sink(self.sink_id);
+        self.audio_encoder.detach_sink(self.sink_id);
         self.audio_txs.clear();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
@@ -598,9 +785,10 @@ pub fn spawn_stream_sink(
     profile: &Profile,
     stream_key: &str,
     encoder: &SharedVideoEncoder,
+    audio_encoder: &SharedAudioEncoder,
     sink_id: u64,
 ) -> Result<StreamSinkHandle, String> {
-    spawn_stream_sink_inner(profile, stream_key, encoder, sink_id, None)
+    spawn_stream_sink_inner(profile, stream_key, encoder, audio_encoder, sink_id, None)
 }
 
 #[cfg(test)]
@@ -608,16 +796,25 @@ fn spawn_stream_sink_with_database(
     profile: &Profile,
     stream_key: &str,
     encoder: &SharedVideoEncoder,
+    audio_encoder: &SharedAudioEncoder,
     sink_id: u64,
     database: &gio::TlsDatabase,
 ) -> Result<StreamSinkHandle, String> {
-    spawn_stream_sink_inner(profile, stream_key, encoder, sink_id, Some(database))
+    spawn_stream_sink_inner(
+        profile,
+        stream_key,
+        encoder,
+        audio_encoder,
+        sink_id,
+        Some(database),
+    )
 }
 
 fn spawn_stream_sink_inner(
     profile: &Profile,
     stream_key: &str,
     encoder: &SharedVideoEncoder,
+    audio_encoder: &SharedAudioEncoder,
     sink_id: u64,
     tls_database: Option<&gio::TlsDatabase>,
 ) -> Result<StreamSinkHandle, String> {
@@ -633,9 +830,7 @@ fn spawn_stream_sink_inner(
         is_hevc: spec.is_hevc(),
     };
     let metadata_payload = rtmp::metadata_payload(&metadata)?;
-    let aac = AacEncoder::new(stream.audio_bitrate_kbps)?;
-    let aac_config = aac.config().to_vec();
-    let aac_frame_length = aac.frame_length() as u64;
+    let aac_config = audio_encoder.config();
     let shared = Arc::new(RtmpShared::new(stream_key.trim().to_string()));
     let rtmp = rtmp::spawn_media_sink(target, metadata_payload, shared, tls_database.cloned())
         .map_err(|e| format!("thread spawn failed: {e}"))?;
@@ -695,7 +890,7 @@ fn spawn_stream_sink_inner(
             .map_err(|e| format!("thread spawn failed: {e}"))?,
     );
 
-    let (audio_tx, audio_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+    let audio_rx = audio_encoder.attach_sink(sink_id);
     let audio_sender = sender;
     let audio_gate = started.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -705,15 +900,14 @@ fn spawn_stream_sink_inner(
             .name("camerino-stream-audio".into())
             .spawn(move || {
                 let rx = audio_rx;
-                let mut encoder = aac;
                 let mut sequence_sent = false;
-                let mut frame_index: u64 = 0;
+                let mut base_timestamp: Option<u32> = None;
                 loop {
                     if audio_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let block = match rx.recv_timeout(Duration::from_millis(10)) {
-                        Ok(block) => block,
+                    let chunk = match rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(chunk) => chunk,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
@@ -730,32 +924,18 @@ fn spawn_stream_sink_inner(
                         }
                         sequence_sent = true;
                     }
-                    match encoder.encode(&block) {
-                        Ok(frames) => {
-                            let mut failed = false;
-                            for frame in frames {
-                                let timestamp =
-                                    (u128::from(frame_index) * u128::from(aac_frame_length) * 1000
-                                        / 48_000) as u32;
-                                let mut payload = Vec::with_capacity(2 + frame.len());
-                                payload.push(0xaf);
-                                payload.push(0x01);
-                                payload.extend_from_slice(&frame);
-                                if audio_sender.send_audio(timestamp, &payload).is_err() {
-                                    failed = true;
-                                    break;
-                                }
-                                frame_index += 1;
-                            }
-                            if failed {
-                                break;
-                            }
-                        }
-                        Err(reason) => {
-                            audio_sender.fail(&format!("AAC encoding failed: {reason}"));
-                            break;
-                        }
+                    let base = *base_timestamp.get_or_insert(chunk.timestamp_ms);
+                    let timestamp = chunk.timestamp_ms.saturating_sub(base);
+                    let mut payload = Vec::with_capacity(2 + chunk.payload.len());
+                    payload.push(0xaf);
+                    payload.push(0x01);
+                    payload.extend_from_slice(&chunk.payload);
+                    if audio_sender.send_audio(timestamp, &payload).is_err() {
+                        break;
                     }
+                }
+                if !audio_stop.load(Ordering::Relaxed) && !audio_sender.is_stopped() {
+                    audio_sender.fail("audio encoder stream ended");
                 }
             })
             .map_err(|e| format!("thread spawn failed: {e}"))?,
@@ -763,7 +943,8 @@ fn spawn_stream_sink_inner(
 
     Ok(StreamSinkHandle {
         sink_id,
-        audio_txs: vec![audio_tx],
+        audio_encoder: audio_encoder.clone(),
+        audio_txs: vec![audio_encoder.pcm_sender()],
         stop,
         progress,
         metrics,
@@ -788,6 +969,7 @@ pub struct RecordingSink {
     pub path: PathBuf,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
     sink_id: u64,
+    audio_encoder: Option<SharedAudioEncoder>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     mux_thread: Option<JoinHandle<()>>,
@@ -802,6 +984,9 @@ impl RecordingSink {
     pub fn stop(mut self, encoder: &SharedVideoEncoder) {
         self.stop.store(true, Ordering::SeqCst);
         encoder.detach_sink(self.sink_id);
+        if let Some(audio) = &self.audio_encoder {
+            audio.detach_sink(self.sink_id);
+        }
         self.audio_txs.clear();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
@@ -816,15 +1001,25 @@ pub fn start_shared_recording_sink(
     rec: &RecordingConfig,
     track_channels: Vec<(String, String)>,
     encoder: &SharedVideoEncoder,
+    audio_encoder: &SharedAudioEncoder,
     sink_id: u64,
 ) -> Result<RecordingSink, String> {
-    start_recording_sink(rec, track_channels, encoder, sink_id, None, true)
+    start_recording_sink(
+        rec,
+        track_channels,
+        encoder,
+        Some(audio_encoder),
+        sink_id,
+        None,
+        true,
+    )
 }
 
 fn start_recording_sink(
     rec: &RecordingConfig,
     track_channels: Vec<(String, String)>,
     encoder: &SharedVideoEncoder,
+    shared_audio: Option<&SharedAudioEncoder>,
     sink_id: u64,
     paused: Option<Arc<AtomicBool>>,
     wait_for_keyframe: bool,
@@ -843,9 +1038,26 @@ fn start_recording_sink(
     let audio_inputs = 1 + tracks.len();
     let mut encoders = Vec::with_capacity(audio_inputs);
     let mut audio_configs = Vec::with_capacity(audio_inputs);
-    let bitrate_bps = rec.audio_bitrate_kbps.saturating_mul(1000);
+    let track_bitrate_kbps = shared_audio
+        .map(SharedAudioEncoder::bitrate_kbps)
+        .unwrap_or(rec.audio_bitrate_kbps);
+    let bitrate_bps = track_bitrate_kbps.saturating_mul(1000);
     for index in 0..audio_inputs {
-        let aac = AacEncoder::new(rec.audio_bitrate_kbps)
+        if index == 0 {
+            if let Some(shared) = shared_audio {
+                audio_configs.push(AudioTrackConfig {
+                    sample_rate: crate::aac::SAMPLE_RATE,
+                    channels: crate::aac::CHANNELS as u16,
+                    frame_length: shared.frame_length(),
+                    bitrate_bps,
+                    config: shared.config(),
+                    title: None,
+                });
+                encoders.push(None);
+                continue;
+            }
+        }
+        let aac = AacEncoder::new(track_bitrate_kbps)
             .map_err(|e| format!("Recording audio track {index}: {e}"))?;
         let title = if index == 0 {
             None
@@ -860,7 +1072,7 @@ fn start_recording_sink(
             config: aac.config().to_vec(),
             title,
         });
-        encoders.push(aac);
+        encoders.push(Some(aac));
     }
     let spec = encoder.spec();
     let writer =
@@ -908,6 +1120,68 @@ fn start_recording_sink(
 
     let mut audio_txs = Vec::with_capacity(audio_inputs);
     for (track_index, aac) in encoders.into_iter().enumerate() {
+        if track_index == 0 {
+            if let Some(shared) = shared_audio {
+                let rx = shared.attach_sink(sink_id);
+                audio_txs.push(shared.pcm_sender());
+                let gate = gate.clone();
+                let audio_ready = audio_ready.clone();
+                let mux_tx = mux_tx.clone();
+                let error = error.clone();
+                let paused = paused.clone();
+                let audio_stop = stop.clone();
+                threads.push(
+                    thread::Builder::new()
+                        .name("camerino-shared-rec-audio-0".into())
+                        .spawn(move || {
+                            let mut ended_without_stop = false;
+                            loop {
+                                if audio_stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let chunk = match rx.recv_timeout(Duration::from_millis(10)) {
+                                    Ok(chunk) => chunk,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                        ended_without_stop = true;
+                                        break;
+                                    }
+                                };
+                                if paused
+                                    .as_ref()
+                                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                                {
+                                    continue;
+                                }
+                                if !audio_ready.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if wait_for_keyframe && !gate.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if mux_tx
+                                    .send(MuxEvent::Audio {
+                                        track: 0,
+                                        data: chunk.payload.to_vec(),
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            if ended_without_stop && !audio_stop.load(Ordering::Relaxed) {
+                                record_sink_error(
+                                    &error,
+                                    "shared audio encoder stopped".to_string(),
+                                );
+                            }
+                        })
+                        .map_err(|e| format!("thread spawn failed: {e}"))?,
+                );
+                continue;
+            }
+        }
+        let aac = aac.expect("own recording audio encoder");
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         audio_txs.push(tx);
         let gate = gate.clone();
@@ -1023,6 +1297,7 @@ fn start_recording_sink(
         path,
         audio_txs,
         sink_id,
+        audio_encoder: shared_audio.cloned(),
         stop,
         threads,
         mux_thread: Some(mux_thread),
@@ -1050,6 +1325,7 @@ pub fn start_recording_with_clock(
         &profile.recording,
         track_channels,
         &encoder,
+        None,
         0,
         Some(paused_flag.clone()),
         false,
@@ -1528,6 +1804,39 @@ mod tests {
         }
     }
 
+    fn spawn_stream_sink(
+        profile: &Profile,
+        stream_key: &str,
+        encoder: &SharedVideoEncoder,
+        sink_id: u64,
+    ) -> Result<StreamSinkHandle, String> {
+        let audio = SharedAudioEncoder::new(profile.stream.audio_bitrate_kbps)?;
+        super::spawn_stream_sink(profile, stream_key, encoder, &audio, sink_id)
+    }
+
+    fn spawn_stream_sink_with_database(
+        profile: &Profile,
+        stream_key: &str,
+        encoder: &SharedVideoEncoder,
+        sink_id: u64,
+        database: &gio::TlsDatabase,
+    ) -> Result<StreamSinkHandle, String> {
+        let audio = SharedAudioEncoder::new(profile.stream.audio_bitrate_kbps)?;
+        super::spawn_stream_sink_with_database(
+            profile, stream_key, encoder, &audio, sink_id, database,
+        )
+    }
+
+    fn start_shared_recording_sink(
+        rec: &RecordingConfig,
+        track_channels: Vec<(String, String)>,
+        encoder: &SharedVideoEncoder,
+        sink_id: u64,
+    ) -> Result<RecordingSink, String> {
+        let audio = SharedAudioEncoder::new(rec.audio_bitrate_kbps)?;
+        super::start_shared_recording_sink(rec, track_channels, encoder, &audio, sink_id)
+    }
+
     fn shared_test_spec() -> VideoSpec {
         VideoSpec {
             out_w: 320,
@@ -1593,6 +1902,67 @@ mod tests {
         drop(held_sender);
         joiner.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_recording_reuses_stream_audio_and_keeps_it_after_stream_stops() {
+        let dir =
+            std::env::temp_dir().join(format!("camerino-shared-audio-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let server = FakeRtmpServer::start(ServerMode::Normal);
+        let mut profile = stream_test_profile(server.url("app"));
+        profile.recording.directory = dir.to_string_lossy().into_owned();
+        profile.recording.filename_pattern = "shared-audio.mp4".to_string();
+        let video = SharedVideoEncoder::new(VideoSpec::for_stream(&profile)).unwrap();
+        let audio = SharedAudioEncoder::new(profile.stream.audio_bitrate_kbps).unwrap();
+        let stream_sink = super::spawn_stream_sink(&profile, "key", &video, &audio, 50).unwrap();
+        let rec_sink =
+            super::start_shared_recording_sink(&profile.recording, Vec::new(), &video, &audio, 51)
+                .unwrap();
+        let path = rec_sink.path.clone();
+        let frame = VideoFrame::new(vec![128u8; 320 * 180 * 3 / 2]);
+        let pcm = vec![0.1f32; 960 * 2];
+        for _ in 0..60 {
+            video.send_video(frame.clone());
+            let _ = stream_sink.audio_txs[0].send(pcm.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        stream_sink.stop(&video);
+        for _ in 0..60 {
+            video.send_video(frame.clone());
+            let _ = rec_sink.audio_txs[0].send(pcm.clone());
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert!(
+            wait_for(Duration::from_secs(5), || {
+                server
+                    .connections()
+                    .first()
+                    .is_some_and(|record| !record.audio.is_empty())
+            }),
+            "stream did not receive the shared encoded audio"
+        );
+        rec_sink.stop(&video);
+        audio.shutdown();
+        video.stop();
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let audio_streams = text.lines().filter(|l| l.trim() == "audio").count();
+        let video_streams = text.lines().filter(|l| l.trim() == "video").count();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(video_streams, 1, "expected one video stream: {text}");
+        assert_eq!(audio_streams, 1, "expected one audio stream: {text}");
     }
 
     #[test]

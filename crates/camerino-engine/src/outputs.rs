@@ -14,6 +14,7 @@ impl Engine {
     pub(crate) fn register_audio_sink(
         &mut self,
         audio_txs: &[Sender<Vec<f32>>],
+        mixed_feed_id: u64,
         tracks: &[(String, String)],
         missing_message: &str,
     ) -> Result<u64, String> {
@@ -23,7 +24,8 @@ impl Engine {
         let track_senders = Self::recording_track_senders(tracks, audio_txs);
         let sink_id = self.next_sink_id;
         self.next_sink_id += 1;
-        self.audio.add_output_sink(sink_id, mixed, track_senders);
+        self.audio
+            .add_output_sink(sink_id, mixed, mixed_feed_id, track_senders);
         Ok(sink_id)
     }
 
@@ -142,6 +144,7 @@ impl Engine {
                 .start_recording(&self.profile, tracks.clone(), self.clock.clone())?;
         let sink_id = match self.register_audio_sink(
             &start.audio_txs,
+            start.mixed_feed_id,
             &tracks,
             "Recording audio pipeline missing",
         ) {
@@ -267,6 +270,7 @@ impl Engine {
         };
         let sink_id = match self.register_audio_sink(
             &start.audio_txs,
+            start.mixed_feed_id,
             &tracks,
             "Recording audio pipeline missing",
         ) {

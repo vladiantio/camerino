@@ -17,7 +17,15 @@ pub struct RecordingStart {
     pub kind: OutputKind,
     pub conversion: YuvConversionSpec,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
+    pub mixed_feed_id: u64,
     pub uses_stream_encoder: bool,
+}
+
+/// Audio endpoints returned when a Stream sink is recreated.
+#[derive(Clone, Debug)]
+pub struct StreamAudio {
+    pub audio_txs: Vec<Sender<Vec<f32>>>,
+    pub mixed_feed_id: u64,
 }
 
 /// Snapshot of stream sink health signals for one poll.
@@ -32,6 +40,7 @@ pub struct StreamSignals {
 pub struct StreamStart {
     pub conversion: YuvConversionSpec,
     pub audio_txs: Vec<Sender<Vec<f32>>>,
+    pub mixed_feed_id: u64,
     pub stall_timeout: Duration,
     pub bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
@@ -79,18 +88,14 @@ pub trait OutputBackend: Send {
         stall_timeout: Duration,
     ) -> Result<StreamSignals, String>;
     fn abort_stream_sink(&mut self);
-    fn reconnect_stream(
-        &mut self,
-        profile: &Profile,
-        key: &str,
-    ) -> Result<Vec<Sender<Vec<f32>>>, String>;
+    fn reconnect_stream(&mut self, profile: &Profile, key: &str) -> Result<StreamAudio, String>;
     fn change_stream_bitrate(
         &mut self,
         profile: &Profile,
         key: &str,
         bitrate_kbps: u32,
         respawn_sink: bool,
-    ) -> Result<Option<Vec<Sender<Vec<f32>>>>, String>;
+    ) -> Result<Option<StreamAudio>, String>;
     fn detach_shared_recording(&mut self) -> Result<Option<PathBuf>, String>;
     fn attach_shared_recording(
         &mut self,

@@ -10,6 +10,7 @@ impl Engine {
             .start_stream(&self.profile, stream_key, self.clock.clone())?;
         let sink_id = match self.register_audio_sink(
             &start.audio_txs,
+            start.mixed_feed_id,
             &[],
             "Stream audio pipeline missing",
         ) {
@@ -126,8 +127,8 @@ impl Engine {
         let changed =
             self.output
                 .change_stream_bitrate(&self.profile, &key, new_bitrate, spawn_sink);
-        let audio_txs = match changed {
-            Ok(txs) => txs,
+        let stream_audio = match changed {
+            Ok(audio) => audio,
             Err(e) => {
                 if let Some(handle) = self.stream.as_mut() {
                     handle.sink_present = false;
@@ -142,9 +143,13 @@ impl Engine {
             handle.adjust_retry_at = None;
             handle.sink_present = false;
         }
-        if let Some(audio_txs) = audio_txs {
-            let sink_id =
-                self.register_audio_sink(&audio_txs, &[], "Stream audio pipeline missing")?;
+        if let Some(audio) = stream_audio {
+            let sink_id = self.register_audio_sink(
+                &audio.audio_txs,
+                audio.mixed_feed_id,
+                &[],
+                "Stream audio pipeline missing",
+            )?;
             if let Some(handle) = self.stream.as_mut() {
                 handle.audio_sink_id = Some(sink_id);
                 handle.sink_present = true;
@@ -162,6 +167,7 @@ impl Engine {
                 Ok(start) => {
                     let sink_id = self.register_audio_sink(
                         &start.audio_txs,
+                        start.mixed_feed_id,
                         &track_channels,
                         "Recording audio pipeline missing",
                     );
@@ -262,22 +268,26 @@ impl Engine {
         let Some(key) = self.stream.as_ref().map(|h| h.key.clone()) else {
             return;
         };
-        let audio_txs = match self.output.reconnect_stream(&self.profile, &key) {
-            Ok(txs) => txs,
+        let audio = match self.output.reconnect_stream(&self.profile, &key) {
+            Ok(audio) => audio,
             Err(e) => {
                 self.stream_reconnect_failed(now, &e);
                 return;
             }
         };
-        let sink_id =
-            match self.register_audio_sink(&audio_txs, &[], "stream audio pipeline missing") {
-                Ok(id) => id,
-                Err(e) => {
-                    self.output.abort_stream_sink();
-                    self.stream_reconnect_failed(now, &e);
-                    return;
-                }
-            };
+        let sink_id = match self.register_audio_sink(
+            &audio.audio_txs,
+            audio.mixed_feed_id,
+            &[],
+            "stream audio pipeline missing",
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                self.output.abort_stream_sink();
+                self.stream_reconnect_failed(now, &e);
+                return;
+            }
+        };
         if let Some(handle) = self.stream.as_mut() {
             handle.audio_sink_id = Some(sink_id);
             handle.sink_present = true;

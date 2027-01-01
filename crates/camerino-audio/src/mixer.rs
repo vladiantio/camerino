@@ -95,6 +95,9 @@ pub struct MixerState {
 pub struct OutputAudioSink {
     pub id: u64,
     pub mixed: Sender<Vec<f32>>,
+    /// Identifies a shared mixed PCM feed so multiple Outputs reusing the same
+    /// encoder receive each mixer block once.
+    pub mixed_feed_id: u64,
     pub tracks: Vec<(String, Sender<Vec<f32>>)>,
 }
 
@@ -413,11 +416,17 @@ impl AudioEngine {
         &self,
         id: u64,
         mixed: Sender<Vec<f32>>,
+        mixed_feed_id: u64,
         tracks: Vec<(String, Sender<Vec<f32>>)>,
     ) {
         let mut outputs = self.shared.outputs.lock().unwrap();
         outputs.retain(|o| o.id != id);
-        outputs.push(OutputAudioSink { id, mixed, tracks });
+        outputs.push(OutputAudioSink {
+            id,
+            mixed,
+            mixed_feed_id,
+            tracks,
+        });
     }
 
     pub fn remove_output_sink(&self, id: u64) {
@@ -684,11 +693,16 @@ fn mix_step(shared: &MixerShared, dsps: &mut HashMap<String, ChannelDsp>) {
         }
     }
 
-    // Feed outputs.
+    // Feed outputs. Outputs that reuse the same mixed encoder feed share a
+    // mixed_feed_id, so the block is sent once per distinct feed.
     {
         let outputs = shared.outputs.lock().unwrap();
+        let mut fed_mixed: Vec<u64> = Vec::new();
         for out in outputs.iter() {
-            let _ = out.mixed.send(mix.to_vec());
+            if !fed_mixed.contains(&out.mixed_feed_id) {
+                let _ = out.mixed.send(mix.to_vec());
+                fed_mixed.push(out.mixed_feed_id);
+            }
             for (channel_id, tx) in &out.tracks {
                 if let Some((_, block)) = processed_blocks.iter().find(|(id, _)| id == channel_id) {
                     let _ = tx.send(block.clone());
@@ -715,6 +729,33 @@ fn mix_step(shared: &MixerShared, dsps: &mut HashMap<String, ChannelDsp>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_mixed_feed_id_delivers_one_block_per_tick() {
+        let shared = MixerShared::new();
+        let (tx_one, rx_one) = mpsc::channel();
+        let (tx_two, rx_two) = mpsc::channel();
+        shared.outputs.lock().unwrap().push(OutputAudioSink {
+            id: 1,
+            mixed: tx_one,
+            mixed_feed_id: 7,
+            tracks: Vec::new(),
+        });
+        shared.outputs.lock().unwrap().push(OutputAudioSink {
+            id: 2,
+            mixed: tx_two,
+            mixed_feed_id: 7,
+            tracks: Vec::new(),
+        });
+        let mut dsps = HashMap::new();
+        mix_step(&shared, &mut dsps);
+        assert_eq!(rx_one.try_iter().count(), 1);
+        assert_eq!(rx_two.try_iter().count(), 0);
+
+        shared.outputs.lock().unwrap().retain(|out| out.id != 1);
+        mix_step(&shared, &mut dsps);
+        assert_eq!(rx_two.try_iter().count(), 1);
+    }
 
     #[test]
     fn audio_ring_roundtrip_and_padding() {

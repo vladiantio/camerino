@@ -612,7 +612,7 @@ pub(crate) fn open_preferences(app_rc: &Rc<RefCell<App>>) {
     rec_stream_row.append(&rec_stream);
     rec_grid.attach(&rec_stream_row, 0, 6, 2, 1);
     let rec_stream_note = gtk4::Label::new(Some(
-        "While a stream is active, recording reuses its video encoding and follows the stream's codec, bitrate, keyframe interval and encoder options.",
+        "While a stream is active, recording reuses its video and audio encoding and follows the stream's codec, bitrate, keyframe interval, encoder options and audio bitrate. Separate audio tracks are still encoded independently at the stream's audio bitrate.",
     ));
     rec_stream_note.set_xalign(0.0);
     rec_stream_note.set_hexpand(true);
